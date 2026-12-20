@@ -538,7 +538,9 @@ sudo chroot /mnt/lumia-root passwd <user>
 
 ### 10.5 USB networking (NCM gadget) *(needs patches 0001-0005)*
 
-The phone has no keyboard, so it should appear on the PC as a USB network adapter at boot. A script creates a USB gadget with an NCM function via configfs. `systemd-networkd` gives `usb0` a fixed address and hands out an address to the PC via DHCP.
+The phone has no keyboard, so it should appear on the PC as a USB network adapter at boot. A script creates a USB gadget with an NCM function via configfs. `systemd-networkd` gives `usb0` a fixed address and hands out a fixed address to the PC via DHCP.
+
+Both ends of the USB link get fixed MAC addresses (`02:…` = locally administered, `09:50` for 950): phone `02:09:50:00:00:01`, PC `02:09:50:00:00:02`. Without them they are random on every boot, the adapter name on the PC changes, and the PC gets a different address each time. With them the PC's adapter is always `enx020950000002` with `172.16.42.2`, and the phone can use the PC as its gateway (see [12.2](#122-internet-over-usb)).
 
 `/mnt/lumia-root/usr/local/sbin/usb-gadget.sh`:
 
@@ -561,6 +563,8 @@ echo "Lumia 950 XL" > strings/0x409/product
 mkdir -p configs/c.1/strings/0x409
 echo NCM > configs/c.1/strings/0x409/configuration
 mkdir -p functions/ncm.usb0
+echo 02:09:50:00:00:01 > functions/ncm.usb0/dev_addr
+echo 02:09:50:00:00:02 > functions/ncm.usb0/host_addr
 ln -s functions/ncm.usb0 configs/c.1/
 for i in $(seq 1 30); do
 UDC=$(ls /sys/class/udc 2>/dev/null | head -n1)
@@ -612,6 +616,10 @@ Name=usb0
 
 [Network]
 Address=172.16.42.1/24
+Gateway=172.16.42.2
+DNS=1.1.1.1
+DNS=9.9.9.9
+Domains=~.
 DHCPServer=yes
 
 [DHCPServer]
@@ -619,9 +627,15 @@ PoolOffset=10
 PoolSize=10
 EmitDNS=no
 EmitRouter=no
+
+[DHCPServerStaticLease]
+MACAddress=02:09:50:00:00:02
+Address=172.16.42.2
 ```
 
-`EmitRouter=no` keeps the phone from becoming the PC's default gateway.
+- `[DHCPServerStaticLease]`: the PC side (MAC `…:02`) always gets `172.16.42.2`, outside the normal pool `.11`-`.20`.
+- `Gateway=`, `DNS=`, `Domains=~.`: the phone sends internet traffic to the PC and resolves all names through these DNS servers (`systemd-resolved`). This only reaches the internet once the PC shares its connection ([12.2](#122-internet-over-usb)); until then SSH over USB works as before.
+- `EmitRouter=no` keeps the phone from becoming the PC's default gateway.
 
 Enable the services directly on the mounted rootfs:
 
@@ -684,6 +698,8 @@ Build and copy as in [6.1](#61-build-a-standalone-grub-linux) and [6.2](#62-copy
 
 ## 12. First boot
 
+### 12.1 Boot and log in
+
 1. Insert the SD card into the phone.
 2. Reboot → **Volume Down** → GRUB → "Debian (SD)".
 
@@ -698,18 +714,108 @@ Expected and harmless messages at this stage:
 | `Bluetooth: hci0: … tx timeout` / `Reading QCA version information failed (-110)` | Bluetooth not working yet. |
 | `Direct firmware load for qcadsp8994.mbn failed with error -2` | ADSP firmware not installed. |
 | `regulator: Not disabling unused regulators` | Effect of `regulator_ignore_unused`. |
-| Wrong date/time (e.g. April) | No RTC time and no network yet. |
+| Wrong date/time (e.g. April) | The hardware clock cannot be used (see [Known issues](#14-known-issues)). Fixed in [12.3](#123-time-systemd-timesyncd). |
 
-**SSH over USB:** connect the phone to the PC with the USB cable. About 40 seconds after the kernel starts, the PC shows a new network adapter (`dmesg`: `cdc_ncm … renamed from usb0`, the name starts with `enx`) and gets an address in `172.16.42.11`-`172.16.42.20` via DHCP. Then log in from the PC:
+**SSH over USB:** connect the phone to the PC with the USB cable. About 40 seconds after the kernel starts, the PC shows a new network adapter (`dmesg`: `cdc_ncm … enx020950000002: renamed from usb0`) and gets the address `172.16.42.2` via DHCP. Then log in from the PC:
 
 ```
 ip -br addr | grep 172.16.42
 ssh <user>@172.16.42.1
 ```
 
-The login takes a few seconds (the CPU runs at the firmware clocks, see [Known issues](#14-known-issues)). The adapter name on the PC changes with every boot, because the gadget gets a random MAC address.
+The login takes a few seconds (the CPU runs at the firmware clocks, see [Known issues](#14-known-issues)).
+
+Optional: log in with your SSH key instead of the password (asks for the password one last time):
+
+```
+ssh-copy-id <user>@172.16.42.1
+```
 
 **Shut down:** short-press the power key, or `sudo poweroff` over SSH. systemd-logind shuts the phone down cleanly.
+
+### 12.2 Internet over USB
+
+The phone has no other network yet. The PC can share its internet connection over the USB cable: it forwards the phone's traffic and replaces the sender address with its own (NAT). The phone side is already set up by the network file in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005) (gateway `172.16.42.2`, DNS). Only the PC needs the commands below, and they are temporary: run them again after every PC reboot.
+
+On the **PC**, find the interface the PC uses for the internet:
+
+```
+ip route show default
+```
+
+Below, `wlp0s20f3` stands for it (the word after `dev`). Replace it with yours.
+
+Check whether IP forwarding is already on (`1`); if it shows `0`, turn it on:
+
+```
+cat /proc/sys/net/ipv4/ip_forward
+sudo sysctl -w net.ipv4.ip_forward=1
+```
+
+Add a NAT rule in a table of its own, so it can be removed in one step:
+
+```
+sudo nft add table ip lumia-nat
+sudo nft add chain ip lumia-nat postrouting '{ type nat hook postrouting priority srcnat ; }'
+sudo nft add rule ip lumia-nat postrouting ip saddr 172.16.42.0/24 oifname "wlp0s20f3" masquerade
+```
+
+**If Docker runs on the PC**, it sets the forwarding policy to `DROP` (check: `sudo iptables -S FORWARD | head -n 1` shows `-P FORWARD DROP`). Allow the phone's traffic in Docker's chain for user rules:
+
+```
+sudo iptables -I DOCKER-USER -s 172.16.42.0/24 -o wlp0s20f3 -j ACCEPT
+sudo iptables -I DOCKER-USER -d 172.16.42.0/24 -i wlp0s20f3 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+```
+
+Test on the **phone**:
+
+```
+ping -c 3 deb.debian.org
+```
+
+To remove the PC side before the next PC reboot (run the `iptables -D` lines only if you added the Docker rules; leave `ip_forward` alone if it was already `1`):
+
+```
+sudo nft delete table ip lumia-nat
+sudo iptables -D DOCKER-USER -s 172.16.42.0/24 -o wlp0s20f3 -j ACCEPT
+sudo iptables -D DOCKER-USER -d 172.16.42.0/24 -i wlp0s20f3 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+```
+
+### 12.3 Time (systemd-timesyncd)
+
+The hardware clock cannot be used (see [Known issues](#14-known-issues)), so the time has to come from the network. `systemd-timesyncd` gets it from an NTP server whenever the phone has internet, and saves it regularly and at shutdown. On the next boot, systemd starts from the saved time instead of a fixed date months in the past; without network the clock is then behind by the time the phone was off.
+
+With internet over USB ([12.2](#122-internet-over-usb)), first set the time once from the PC, otherwise `apt` rejects the package lists as "not valid yet":
+
+```
+ssh -t <user>@172.16.42.1 "sudo date -u -s @$(date -u +%s)"
+```
+
+`$(date -u +%s)` is evaluated on the PC. Then on the phone:
+
+```
+sudo apt update
+sudo apt install systemd-timesyncd
+sudo timedatectl set-timezone Europe/Berlin
+timedatectl
+```
+
+Expected: `NTP service: active`, `System clock synchronized: yes`. `RTC time` stays in 1970; that is correct. Use your own time zone instead of `Europe/Berlin`.
+
+Once set up, the phone gets the exact time by itself on every boot, as soon as the PC shares its connection.
+
+### 12.4 Locales
+
+The `locales` package is already installed (step 9), but no locale is generated yet. Over SSH the PC passes its own `LANG` (for example `de_DE.UTF-8`), which then causes `setlocale` warnings. Generate English (system default, easier to search error messages) and your own language:
+
+```
+sudo sed -i -E 's/^# *(en_US\.UTF-8 UTF-8)/\1/; s/^# *(de_DE\.UTF-8 UTF-8)/\1/' /etc/locale.gen
+sudo locale-gen
+sudo update-locale LANG=en_US.UTF-8
+locale -a
+```
+
+Replace `de_DE` with your language. `locale -a` must list both. After logging in again over SSH, `locale` shows no warnings.
 
 ---
 
@@ -777,7 +883,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | ADSP / audio | ❌ Firmware missing, sound card deferred. |
 | CPU cores | ✅ All 8 cores online with `CONFIG_NR_CPUS=8` (see [8.4](#84-configure); `mmo_defconfig` has 6). Tested: a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature (`pm8994-thermal`) rose from 47 °C to 56 °C. There is no CPU temperature sensor yet, so the die temperature itself is unknown. |
 | CPU frequency | ⚠️ No CPU frequency scaling: the cores run at the clocks the Lumia UEFI sets. A shell loop runs about 25 times slower than on a desktop PC. linux-talkman tried a CPU clock driver on the Lumia 950 and dropped it (changing the A57 clock hangs the phone, A53-only scaling froze under load, small gain). |
-| Clock | ⚠️ Wrong date and time after every boot (no RTC time, no network time). |
+| Clock (RTC) | ⚠️ The PM8994 RTC is detected (`rtc-pm8xxx`) but counts from 1970, so the kernel cannot take the time from it. The Windows-on-Qualcomm offset in the UEFI variable `RTCInfo` (`qcom,uefi-rtc-info`) does not work: the variable does not exist, and Lumia UEFI does not keep UEFI variables across reboots (the counter variable `MTC` reads 1 after every boot). Setting the RTC directly is **not possible**: with `allow-set-time` in the device tree, `hwclock -w` reset the phone instantly, and the RTC was unchanged. Do not add `allow-set-time`. Without it the driver refuses writes before they reach the hardware. Workaround: `systemd-timesyncd`, see [12.3](#123-time-systemd-timesyncd). |
 | Power key | ✅ Clean shutdown. |
 | eMMC, microSD | ✅ Detected (`mmcblk1` eMMC, `mmcblk2` SD). |
 
