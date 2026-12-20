@@ -1,0 +1,817 @@
+# Debian on the Microsoft Lumia 950 XL (cityman)
+
+Step-by-step guide to boot mainline Linux (Debian trixie, arm64) on a Microsoft Lumia 950 XL.
+
+**Status:** Debian boots from microSD to a login prompt on the display (framebuffer console). Short-pressing the power key shuts the system down cleanly.
+USB networking works with the patches in `patches/`: the phone shows up on the PC as a USB network adapter (NCM) and you can log in over SSH. See [Known issues](#14-known-issues) for what does not work yet.
+Everything marked *(untested)* is planned but not yet verified on real hardware.
+
+## Repository layout
+
+| Path | Content |
+|---|---|
+| `README.md` | This guide |
+| `patches/` | Kernel patches, applied with `git am` on top of the tested kernel commit (see [step 8](#8-build-the-kernel)) |
+
+The kernel patches keep their original authors in the `From:` header. Patches 0001-0003 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)); patches 0004 and 0005 are from this repo (device tree for the Lumia 950 XL). You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
+
+Tested on: Lumia 950 XL **RM-1085** (single SIM). The dual-SIM RM-1116 should behave the same but has not been tested.
+
+> ⚠️ **Disclaimer:** You do all of this at your own risk. Unlocking the bootloader and editing the boot configuration can leave your phone unbootable. Read every step before you run it, and make the full eMMC backup in step 3.
+
+---
+
+## Contents
+
+1. [How the boot chain works](#1-how-the-boot-chain-works)
+2. [Requirements](#2-requirements)
+3. [Restore stock firmware, unlock, full backup](#3-restore-stock-firmware-unlock-full-backup)
+4. [Install BootShim and the UEFI on the EFIESP](#4-install-bootshim-and-the-uefi-on-the-efiesp)
+5. [Add a boot entry and map it to Volume Down](#5-add-a-boot-entry-and-map-it-to-volume-down)
+6. [Install GRUB (test menu)](#6-install-grub-test-menu)
+7. [Prepare and test the microSD card](#7-prepare-and-test-the-microsd-card)
+8. [Build the kernel](#8-build-the-kernel)
+9. [Build the Debian rootfs](#9-build-the-debian-rootfs)
+10. [Configure the rootfs](#10-configure-the-rootfs)
+11. [GRUB: Linux boot entries](#11-grub-linux-boot-entries)
+12. [First boot](#12-first-boot)
+13. [Debugging without a keyboard](#13-debugging-without-a-keyboard)
+14. [Known issues](#14-known-issues)
+15. [Hardware bring-up plan](#15-hardware-bring-up-plan)
+16. [Recovery](#16-recovery)
+17. [Credits](#17-credits)
+
+---
+
+## 1. How the boot chain works
+
+The phone keeps Windows 10 Mobile and its boot manager. A second boot entry starts our own chain:
+
+```
+Windows Boot Manager (bootarm.efi, ARM32)
+├── default after 5 s timeout → Windows 10 Mobile
+├── Volume Up                 → FFU Loader (flash mode)
+└── Volume Down               → BootShim.efi
+                                └── UEFI.elf (Lumia950XLPkg, AArch64 UEFI)
+                                    └── \EFI\boot\bootaa64.efi (GRUB, on the EFIESP)
+                                        └── /boot/Image + /boot/cityman.dtb (on microSD)
+                                            └── Debian rootfs (on microSD)
+```
+
+| Component | Where | Role |
+|---|---|---|
+| `bootarm.efi` | EFIESP `\EFI\boot\` | Stock Windows Phone boot manager. **Do not touch.** |
+| `BootShim.efi` | EFIESP root | Loads the AArch64 UEFI. The stock boot manager is ARM32 and cannot start ARM64 binaries directly. |
+| `UEFI.elf` | EFIESP root | AArch64 UEFI (Lumia950XLPkg). Starts `\EFI\boot\bootaa64.efi`. |
+| `bootaa64.efi` | EFIESP `\EFI\boot\` | GRUB with an embedded config. Finds the SD card and loads kernel and device tree. |
+| Kernel, DTB, rootfs | microSD | Debian. Kept off the eMMC during bring-up, so a broken build only costs you a re-flashed SD card. |
+
+The EFIESP is only 32 MB (about 20 MB free after this guide), so the kernel lives on the SD card, not on the EFIESP.
+
+---
+
+## 2. Requirements
+
+### Hardware
+
+- Microsoft Lumia 950 XL
+- USB cable (tested: USB-A to USB-C), plugged directly into a mainboard port, not a hub
+- microSD card from a known brand, A1/A2 rated. Test it first (step 7). **Do not use no-name cards** that came with other devices.
+- microSD card reader
+- Optional: USB-C OTG adapter + USB keyboard (host mode is untested)
+
+### Software
+
+- **Windows 10/11 PC:** [WPinternals](https://github.com/ReneLergner/WPinternals) (current version), `bcdedit` (built in)
+- **Linux PC** (this guide uses Debian trixie, x86-64) for imaging, GRUB, kernel and rootfs
+- Stock FFU for your exact model (RM-xxxx)
+
+---
+
+## 3. Restore stock firmware, unlock, full backup
+
+### 3.1 Restore stock firmware
+
+Flash the stock FFU for your model, for example with WPinternals. This gives a clean, known starting point with Windows 10 Mobile.
+
+### 3.2 Unlock the bootloader
+
+In WPinternals: **Unlock Bootloader**, then follow the prompts.
+
+- If it reports a failure and asks you to retry: let the phone boot fully into Windows 10 Mobile, then try again. This is a known safety fallback on the 950/950 XL, not a defect. A second attempt usually works.
+- After the unlock, the iris scanner no longer works. This is a limitation of the unlock method.
+- A new tiny partition `IS_UNLOCKED` appears at the end of the eMMC.
+
+### 3.3 Full eMMC backup (Linux)
+
+Boot Windows 10 Mobile, then in WPinternals: **Switch to Mass Storage Mode**. Plug the phone into the Linux PC.
+
+Identify the phone. It shows up as a ~29 GB disk with model `Phone MMC Stor` and partitions like `DPP`, `MODEM_FSG`, `EFIESP`, `MainOS`, `Data`, `IS_UNLOCKED`:
+
+```
+lsblk -o NAME,SIZE,MODEL,PARTLABEL,MOUNTPOINTS
+```
+
+Your desktop may auto-mount several partitions. Unmount them first. Replace `sdX` with the phone's device:
+
+```
+sudo umount /dev/sdX?*
+```
+
+Create the image (about 25 minutes over USB 2.0):
+
+```
+sudo dd if=/dev/sdX of=cityman-<IMEI>-stock-unlocked-<date>.img bs=4M status=progress conv=fsync
+sha256sum cityman-<IMEI>-stock-unlocked-<date>.img > cityman-<IMEI>-stock-unlocked-<date>.img.sha256
+sync
+udisksctl power-off -b /dev/sdX
+```
+
+Expected size: 31 268 536 320 bytes (29.1 GiB).
+
+> Keep this image permanently. It contains device-specific data (IMEI, MAC addresses, calibration) that an FFU cannot restore. An image of another 950 XL is **not** a substitute.
+
+---
+
+## 4. Install BootShim and the UEFI on the EFIESP
+
+### 4.1 Get the files
+
+| File | Source | Notes |
+|---|---|---|
+| `UEFI.elf` | [WOA-Project/Lumia950XLPkg releases](https://github.com/WOA-Project/Lumia950XLPkg/releases), version **2.24b** | Use the **MSM8994 / Lumia 950 XL** file, not MSM8992 (that is the Lumia 950). |
+| `BootShim.efi` | [LumiaWoA Azure pipeline, build 174](https://dev.azure.com/LumiaWoA/Boot%20Shim/_build/results?buildId=174&view=results) → "1 published" → artifact | Built from branch **`msm8994-pcie`** of [imbushuo/boot-shim](https://github.com/imbushuo/boot-shim/tree/msm8994-pcie), commit `fa123f79`. |
+
+> ⚠️ **Do not use the BootShim from the imbushuo/boot-shim GitHub releases page.** Those builds are older. With UEFI 2.24b they boot, but the UEFI stops with **"Preloader needs upgrade"**.
+
+The artifact also contains `BootShim.pdb` (debug symbols). You do not need it on the phone.
+
+### 4.2 Copy to the EFIESP (Windows)
+
+1. Put the phone into Mass Storage Mode (WPinternals) and connect it to the Windows PC. Cancel any "format this drive" prompts.
+2. Give the EFIESP a drive letter: run `diskmgmt.msc`, find the ~29 GB phone disk, right-click the **32 MB FAT** partition → *Change Drive Letter and Paths* → *Add* → `E:`. Check that you have the right partition:
+
+```
+dir E:\EFI\Microsoft\Boot\BCD
+```
+
+3. Copy both files to the **root** of the EFIESP:
+
+```
+copy "<path>\UEFI.elf" E:\
+copy "<path>\BootShim.efi" E:\
+dir E:\
+```
+
+`UEFI.elf` must be in the root, because BootShim loads it from there. The location of `BootShim.efi` only has to match the `path` in the boot entry (step 5).
+
+---
+
+## 5. Add a boot entry and map it to Volume Down
+
+All commands: Windows, Command Prompt **as Administrator**, EFIESP mounted as `E:`.
+
+### 5.1 Create the BootShim entry
+
+```
+bcdedit /store E:\EFI\Microsoft\Boot\BCD /create {18846b2c-4e4f-4504-9fcd-519f59901941} /application BOOTAPP /d "BootShim"
+bcdedit /store E:\EFI\Microsoft\Boot\BCD /set {18846b2c-4e4f-4504-9fcd-519f59901941} device partition=E:
+bcdedit /store E:\EFI\Microsoft\Boot\BCD /set {18846b2c-4e4f-4504-9fcd-519f59901941} path \BootShim.efi
+bcdedit /store E:\EFI\Microsoft\Boot\BCD /set {18846b2c-4e4f-4504-9fcd-519f59901941} nointegritychecks on
+```
+
+`nointegritychecks` is required because BootShim is not signed by Microsoft. This only works on an unlocked phone.
+
+### 5.2 Why the boot menu alone does not work
+
+You can show a boot menu (`displaybootmenu yes`, `timeout 5`, both entries in `displayorder`), but **you cannot move the selection**:
+
+- The phone sends Volume Up/Down as the keyboard arrow keys (scan codes `0x48` / `0x50`).
+- The stock BCD maps exactly these keys to "custom actions" (Volume Up → FFU Loader, Volume Down → Reset My Phone app). The boot manager runs these actions before the menu ever sees the key.
+- Setting `processcustomactionsfirst No` has **no effect** on this phone.
+
+Relevant part of the stock `{bootmgr}` entry:
+
+```
+customactions           0x1000048000001
+                        0x54000001
+                        0x1000050000001
+                        0x54000002
+custom:54000001         {0ff5f24a-3785-4aeb-b8fe-4226215b88c4}   FFU Loader (User Invoked)
+custom:54000002         {bd8951c4-eabd-4c6f-aafb-4ddb4eb0469b}   Reset My Phone Application
+```
+
+`custom:5400000x` are BCD elements of format 4 (object list), i.e. they hold the GUID of the entry to start (see Microsoft's `BcdElementType` documentation: 4 bits class, 4 bits format, 24 bits subtype).
+
+> ⚠️ On the stock phone, Volume Down in the boot menu opens the **"!" screen** of the Reset My Phone app. Do not press further key combinations there, or you may trigger a factory reset. Hold Power to reboot.
+
+### 5.3 Remap Volume Down to BootShim
+
+Point `custom:54000002` to BootShim instead of the reset app:
+
+```
+bcdedit /store E:\EFI\Microsoft\Boot\BCD /set {bootmgr} custom:54000002 {18846b2c-4e4f-4504-9fcd-519f59901941}
+```
+
+Optionally show the menu for a few seconds as a visual cue:
+
+```
+bcdedit /store E:\EFI\Microsoft\Boot\BCD /displayorder {18846b2c-4e4f-4504-9fcd-519f59901941} /addlast
+bcdedit /store E:\EFI\Microsoft\Boot\BCD /set {bootmgr} displaybootmenu yes
+bcdedit /store E:\EFI\Microsoft\Boot\BCD /set {bootmgr} timeout 5
+```
+
+Check the result:
+
+```
+bcdedit /store E:\EFI\Microsoft\Boot\BCD /enum {bootmgr}
+```
+
+Result:
+
+| Action at boot | Starts |
+|---|---|
+| nothing (timeout) | Windows 10 Mobile (unchanged default) |
+| Volume Up | Flash mode (unchanged) |
+| Volume Down | BootShim → UEFI |
+
+Windows 10 Mobile stays the default, so WPinternals from a running Windows 10 Mobile remains your recovery path.
+
+To restore the original Volume Down action:
+
+```
+bcdedit /store E:\EFI\Microsoft\Boot\BCD /set {bootmgr} custom:54000002 {bd8951c4-eabd-4c6f-aafb-4ddb4eb0469b}
+```
+
+### 5.4 Test
+
+Remove the drive letter, eject the phone safely, reboot. Press **Volume Down** in the boot menu.
+
+Expected: the **Lumia UEFI menu** with "Failed to boot OS: No useable Boot entry found". That is correct at this stage: there is nothing to boot yet.
+
+---
+
+## 6. Install GRUB (test menu)
+
+GRUB goes onto the EFIESP as `\EFI\boot\bootaa64.efi`, the default file name an AArch64 UEFI looks for.
+(The postmarketOS port for the Lumia 950 reports that systemd-boot does not start on this UEFI, so GRUB is used.)
+
+This first GRUB only shows a test menu, to verify the chain before the kernel is ready. The real entries follow in [step 11](#11-grub-linux-boot-entries).
+
+### 6.1 Build a standalone GRUB (Linux)
+
+```
+sudo apt install grub-efi-arm64-bin
+mkdir -p ~/lumia950xl/grub
+cd ~/lumia950xl/grub
+```
+
+Create `grub-embed.cfg`:
+
+```
+set timeout=15
+menuentry "Test: GRUB runs on the Lumia 950 XL" {
+echo "GRUB runs. Rebooting in 30 seconds."
+sleep 30
+reboot
+}
+menuentry "Reboot" {
+reboot
+}
+menuentry "Back to UEFI menu" {
+fwsetup
+}
+```
+
+Build it. `--install-modules` keeps the file small (about 1.3 MB instead of 11 MB). By default `grub-mkstandalone` embeds every module, font and locale, and the EFIESP has little space. The module list already contains what step 11 needs.
+
+```
+grub-mkstandalone -O arm64-efi -o bootaa64.efi --install-modules="part_gpt part_msdos fat ext2 normal echo sleep reboot efifwsetup linux fdt search search_fs_uuid search_label ls cat configfile test" --modules="part_gpt fat ext2 normal echo sleep reboot efifwsetup search search_label linux fdt" --locales="" --fonts="" --themes="" "boot/grub/grub.cfg=grub-embed.cfg"
+ls -lh bootaa64.efi
+```
+
+### 6.2 Copy to the EFIESP
+
+`bootaa64.efi` goes onto the phone's **EFIESP** (eMMC), not onto the SD card. The config is embedded in the file, so `grub-embed.cfg` does not need to be copied anywhere.
+
+Phone in Mass Storage Mode, connected to the Linux PC. The EFIESP is usually auto-mounted. The folder is called `boot` (lowercase):
+
+```
+ls -la /media/$USER/EFIESP/EFI/
+cp ~/lumia950xl/grub/bootaa64.efi /media/$USER/EFIESP/EFI/boot/
+ls -la /media/$USER/EFIESP/EFI/boot/
+df -h /media/$USER/EFIESP
+sync
+sudo umount /dev/sdX?*
+udisksctl power-off -b /dev/sdX
+```
+
+`EFI/boot/` should now contain `bootarm.efi` (unchanged) and `bootaa64.efi` (new). `umount` reports "not mounted" for most partitions; that is expected.
+
+### 6.3 Test
+
+Reboot, press **Volume Down**. Expected: the GRUB menu.
+
+In GRUB, **Volume Up/Down move the selection and Power selects**. No keyboard needed.
+
+---
+
+## 7. Prepare and test the microSD card
+
+Test every card, especially ones of unknown origin. In our tests, a no-name 64 GB card passed `f3probe` but **lost 240 KB** in the full `f3write`/`f3read` test (corrupted and overwritten sectors). Silent corruption like that makes debugging a port impossible.
+
+```
+sudo apt install f3
+lsblk -o NAME,SIZE,MODEL,TRAN,MOUNTPOINTS
+```
+
+Replace `sdX` with your **card**. Double-check: this erases the device.
+
+```
+sudo umount /dev/sdX?*
+sudo wipefs -a /dev/sdX
+```
+
+### 7.1 Quick check: real capacity (destructive, a few minutes)
+
+```
+sudo f3probe --destructive --time-ops /dev/sdX
+```
+
+Expect "Good news: The device ... is the real thing".
+
+Note: `--destructive` does not erase the whole card. It only skips restoring the blocks it overwrote. Old partitions can still be visible afterwards; remove them with `sudo wipefs -a /dev/sdX` before partitioning.
+
+### 7.2 Full test (hours, recommended for unknown cards)
+
+```
+sudo parted /dev/sdX --script mklabel gpt mkpart f3test ext4 1MiB 100%
+sudo mkfs.ext4 -L f3test /dev/sdX1
+sudo mkdir -p /mnt/f3test
+sudo mount /dev/sdX1 /mnt/f3test
+sudo f3write /mnt/f3test
+sudo f3read /mnt/f3test
+sudo umount /mnt/f3test
+sudo rmdir /mnt/f3test
+```
+
+`Data LOST` must be `0.00 Byte`. Otherwise, do not use the card.
+
+### 7.3 Partition for the rootfs
+
+One GPT partition. Its **GPT partition name** and its **filesystem label** are both `lumia-root`:
+
+- The kernel finds the root partition by the GPT partition name (`root=PARTLABEL=lumia-root`).
+- GRUB (`search --label`) and fstab (`LABEL=`) find it by the filesystem label.
+
+```
+sudo wipefs -a /dev/sdX
+sudo parted /dev/sdX --script mklabel gpt mkpart lumia-root ext4 1MiB 100%
+sudo mkfs.ext4 -L lumia-root /dev/sdX1
+lsblk -o NAME,SIZE,PARTLABEL,LABEL,FSTYPE /dev/sdX
+```
+
+---
+
+## 8. Build the kernel
+
+Base: [Android4Lumia950/linux](https://github.com/Android4Lumia950/linux), kernel **7.3.0-rc2**.
+It contains the device trees `msm8994-msft-lumia-octagon-cityman.dts` (950 XL), `msm8992-msft-lumia-octagon-talkman.dts` (950) and the shared `msm8994-msft-lumia-octagon.dtsi`, plus a full config `arch/arm64/configs/mmo_defconfig`.
+
+**Tested commit:** `eb871dc826f40143a644e782148adae3fb08f331`. The repository is a moving target; the patches in `patches/` are made for exactly this commit.
+
+### 8.1 Toolchain
+
+```
+sudo apt install gcc-aarch64-linux-gnu build-essential bc bison flex libssl-dev libelf-dev cpio kmod rsync dwarves
+```
+
+### 8.2 Sources at the tested commit
+
+Fetch only this one commit (a full clone of the kernel history would be several GB):
+
+```
+mkdir -p ~/lumia950xl/kernel
+cd ~/lumia950xl/kernel
+git init
+git remote add origin https://github.com/Android4Lumia950/linux.git
+git fetch --depth 1 origin eb871dc826f40143a644e782148adae3fb08f331
+git checkout -b cityman FETCH_HEAD
+make kernelversion
+```
+
+### 8.3 Apply the patches
+
+`git am` needs a git identity for the commits it creates (it is only stored locally):
+
+```
+git config user.name "<your name>"
+git config user.email "<your email>"
+git am <path-to-this-repo>/patches/*.patch
+git log --format='%h %an: %s' -5
+```
+
+| Patch | Author | What it does |
+|---|---|---|
+| 0001 | Ankit | dwc3-qcom-legacy: initialise the MSM8994/8992 Synopsys USB2 PHY through QSCRATCH and drive the D+ pull-up |
+| 0002 | Ankit | dwc3-qcom-legacy: wake the USB2 PHY via its CSR block (the firmware can leave it parked) |
+| 0003 | Ankit | dwc3-qcom-legacy: route the primary USB port to DWC3 via TCSR |
+| 0004 | this repo | Lumia 950 XL device tree: PHY rails, PHY CSR/TCSR regs, tuning value, extra clocks |
+| 0005 | this repo | Lumia 950 XL device tree: do not advertise USB2 LPM in gadget mode (`snps,usb2-gadget-lpm-disable`), see [Known issues](#14-known-issues) |
+
+0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL.
+
+The applied commits make the kernel version string change (git commit hash in `kernel.release`). Always install the modules of the kernel you copy to the SD card (step 10.1).
+
+### 8.4 Configure
+
+Build out of tree (`O=../build`) to keep the source tree clean.
+
+```
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build mmo_defconfig
+```
+
+`mmo_defconfig` is a complete saved config (not a fragment). It already contains what the stock arm64 `defconfig` lacks for this phone:
+
+| Option | Purpose |
+|---|---|
+| `PINCTRL_MSM8994` | Pin control (SD card, I2C, …) |
+| `SYSFB_SIMPLEFB`, `FB_SIMPLE`, `FRAMEBUFFER_CONSOLE` | Text console on the display that the UEFI already turned on (GOP framebuffer) |
+| `MMC_SDHCI_MSM` | eMMC and SD card |
+| `MSM_GCC_8994` | Clock controller |
+| `USB_DWC3`, `USB_CONFIGFS`, `USB_CONFIGFS_NCM` | USB gadget (networking to the PC) |
+
+Not enabled: `TYPEC` (so the UC120 Type-C driver `TYPEC_UC120` is not built either).
+
+Check:
+
+```
+grep -E "CONFIG_FB_SIMPLE=|CONFIG_SYSFB_SIMPLEFB=|CONFIG_FRAMEBUFFER_CONSOLE=|CONFIG_PINCTRL_MSM8994=" ../build/.config
+```
+
+### 8.5 Build
+
+```
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build -j$(nproc) Image dtbs modules
+ls -lh ../build/arch/arm64/boot/Image
+ls -lh ../build/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dtb
+```
+
+Outputs: `Image` (about 29 MB) and `msm8994-msft-lumia-octagon-cityman.dtb` (about 43 KB).
+
+### Notes on the device tree
+
+- `sdhc1` (eMMC) is enabled and limited to HS200 on purpose: some batches have a Samsung eMMC (`BGND3R`) with an HS400 quirk.
+- `sdhc2` (microSD) is enabled. `vqmmc-supply` is `vreg_l13a_2p95`, so the card probably runs in High Speed mode (no 1.8 V switching for UHS-I). *(unverified)*
+- The USB controller (`usb3_dwc3`) is fixed to `dr_mode = "peripheral"`, limited to high-speed, and has **no PHY node**. Without patches 0001-0004 the Synopsys USB2 PHY stays uninitialised on Lumia UEFI. Patch 0005 adds `snps,usb2-gadget-lpm-disable` (see [Known issues](#14-known-issues)).
+
+---
+
+## 9. Build the Debian rootfs
+
+```
+sudo apt install debootstrap qemu-user-static binfmt-support
+sudo mkdir -p /mnt/lumia-root
+sudo mount /dev/sdX1 /mnt/lumia-root
+sudo debootstrap --arch=arm64 --include=dbus,openssh-server,sudo,systemd-resolved,locales,ca-certificates,nano trixie /mnt/lumia-root http://deb.debian.org/debian
+```
+
+`qemu-user-static` + `binfmt-support` run the ARM64 package scripts on an x86 PC.
+
+> ⚠️ **Include `dbus` explicitly.** Without it, `systemd-resolved` fails to configure ("depends on default-dbus-system-bus | dbus-system-bus"), because debootstrap does not resolve this virtual dependency for `--include` packages. If that happened, reformat the partition and start over (`sudo mkfs.ext4 -F -L lumia-root /dev/sdX1`) rather than repairing a half-configured system.
+
+Expected end of output: `Base system installed successfully`.
+
+---
+
+## 10. Configure the rootfs
+
+The SD card stays mounted at `/mnt/lumia-root` for this whole step.
+
+### 10.1 Kernel modules
+
+```
+cd ~/lumia950xl/kernel
+sudo make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build INSTALL_MOD_PATH=/mnt/lumia-root INSTALL_MOD_STRIP=1 modules_install
+cat ../build/include/config/kernel.release
+ls /mnt/lumia-root/lib/modules/
+```
+
+The directory under `/lib/modules/` must match `kernel.release`.
+
+### 10.2 Kernel and device tree
+
+Fixed, short names keep the GRUB config simple. For a new kernel, just overwrite both files.
+
+```
+sudo cp ../build/arch/arm64/boot/Image /mnt/lumia-root/boot/Image
+sudo cp ../build/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dtb /mnt/lumia-root/boot/cityman.dtb
+```
+
+### 10.3 Hostname, hosts, fstab
+
+```
+echo lumia950xl | sudo tee /mnt/lumia-root/etc/hostname
+printf '127.0.0.1\tlocalhost\n127.0.1.1\tlumia950xl\n' | sudo tee /mnt/lumia-root/etc/hosts
+printf 'LABEL=lumia-root\t/\text4\tdefaults,noatime\t0\t1\n' | sudo tee /mnt/lumia-root/etc/fstab
+```
+
+`LABEL=` is fine in fstab, because systemd resolves it. Only the kernel's `root=` parameter needs `PARTLABEL=` (see step 11). `noatime` avoids a write on every read access.
+
+### 10.4 User
+
+Runs inside a chroot through qemu. Pick your own user name:
+
+```
+sudo chroot /mnt/lumia-root useradd -m -s /bin/bash -G sudo <user>
+sudo chroot /mnt/lumia-root passwd <user>
+```
+
+### 10.5 USB networking (NCM gadget) *(needs patches 0001-0005)*
+
+The phone has no keyboard, so it should appear on the PC as a USB network adapter at boot. A script creates a USB gadget with an NCM function via configfs. `systemd-networkd` gives `usb0` a fixed address and hands out an address to the PC via DHCP.
+
+`/mnt/lumia-root/usr/local/sbin/usb-gadget.sh`:
+
+```
+#!/bin/sh
+set -e
+modprobe libcomposite 2>/dev/null || true
+G=/sys/kernel/config/usb_gadget/lumia
+[ -d "$G" ] && exit 0
+mkdir -p "$G"
+cd "$G"
+echo 0x1d6b > idVendor
+echo 0x0104 > idProduct
+echo 0x0100 > bcdDevice
+echo 0x0200 > bcdUSB
+mkdir -p strings/0x409
+echo lumia950xl > strings/0x409/serialnumber
+echo Debian > strings/0x409/manufacturer
+echo "Lumia 950 XL" > strings/0x409/product
+mkdir -p configs/c.1/strings/0x409
+echo NCM > configs/c.1/strings/0x409/configuration
+mkdir -p functions/ncm.usb0
+ln -s functions/ncm.usb0 configs/c.1/
+for i in $(seq 1 30); do
+UDC=$(ls /sys/class/udc 2>/dev/null | head -n1)
+[ -n "$UDC" ] && break
+sleep 1
+done
+[ -n "$UDC" ] || { echo "usb-gadget: no UDC found" >&2; exit 1; }
+echo "$UDC" > UDC
+
+# Workaround: when the gadget is bound at boot, DWC3 stays "not attached"
+# (DCTL RUN_STOP = 0). A soft disconnect/connect starts it. Cause unknown.
+sleep 2
+if [ "$(cat /sys/class/udc/$UDC/state)" = "not attached" ]; then
+echo disconnect > /sys/class/udc/$UDC/soft_connect
+sleep 1
+echo connect > /sys/class/udc/$UDC/soft_connect
+fi
+```
+
+The last block works around a controller that does not start by itself after the gadget is bound at boot (see [Known issues](#14-known-issues)). It only acts if the UDC is still `not attached` two seconds after binding.
+
+```
+sudo chmod 755 /mnt/lumia-root/usr/local/sbin/usb-gadget.sh
+```
+
+`/mnt/lumia-root/etc/systemd/system/usb-gadget.service`:
+
+```
+[Unit]
+Description=USB NCM gadget
+After=sys-kernel-config.mount
+Requires=sys-kernel-config.mount
+Before=systemd-networkd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/usb-gadget.sh
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`/mnt/lumia-root/etc/systemd/network/50-usb0.network`:
+
+```
+[Match]
+Name=usb0
+
+[Network]
+Address=172.16.42.1/24
+DHCPServer=yes
+
+[DHCPServer]
+PoolOffset=10
+PoolSize=10
+EmitDNS=no
+EmitRouter=no
+```
+
+`EmitRouter=no` keeps the phone from becoming the PC's default gateway.
+
+Enable the services directly on the mounted rootfs:
+
+```
+sudo systemctl --root=/mnt/lumia-root enable usb-gadget.service systemd-networkd.service ssh.service
+```
+
+### 10.6 Unmount
+
+```
+sync
+sudo umount /mnt/lumia-root
+udisksctl power-off -b /dev/sdX
+```
+
+---
+
+## 11. GRUB: Linux boot entries
+
+Replace `~/lumia950xl/grub/grub-embed.cfg`:
+
+```
+set timeout=10
+search --no-floppy --label lumia-root --set=root
+menuentry "Debian (SD)" {
+linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused initcall_blacklist=qcom_iommu_init,msm_drm_register
+devicetree /boot/cityman.dtb
+}
+menuentry "Debian (SD, debug)" {
+linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 loglevel=8 ignore_loglevel clk_ignore_unused pd_ignore_unused regulator_ignore_unused initcall_blacklist=qcom_iommu_init,msm_drm_register initcall_debug
+devicetree /boot/cityman.dtb
+}
+menuentry "Reboot" {
+reboot
+}
+menuentry "Back to UEFI menu" {
+fwsetup
+}
+```
+
+### Kernel parameters
+
+| Parameter | Why |
+|---|---|
+| `root=PARTLABEL=lumia-root` | Root by **GPT partition name**. ⚠️ `root=LABEL=…` does **not** work without an initramfs: the kernel cannot resolve filesystem labels and panics with `VFS: Unable to mount root fs on unknown-block(0,0)`. |
+| `rootwait` | Wait until the SD card is detected. |
+| `rw` | Mount root read-write. |
+| `acpi=no` | Use the device tree, not the Windows ACPI tables provided by the UEFI. |
+| `console=tty0` | Kernel messages on the framebuffer console. |
+| `clk_ignore_unused`, `pd_ignore_unused`, `regulator_ignore_unused` | Do not switch off clocks, power domains and regulators that no driver claims. The UEFI's display (and possibly other hardware) relies on them. |
+| `initcall_blacklist=qcom_iommu_init` | Skips the Qualcomm IOMMU driver. Otherwise enabling the IOMMU clocks fails (`Failed to enable clk …: -16`, `clk_branch_toggle` warnings in `qcom_iommu` probe) and the phone **hard-resets** about 30 s into boot. `CONFIG_PANIC_TIMEOUT=0`, so this reset does not come from a kernel panic. |
+| `initcall_blacklist=…,msm_drm_register` | Skips the MSM display/GPU driver family (MDSS, MDP, DSI, DSI PHY, Adreno). Otherwise the boot **hangs** during deferred probing right after `msm_dsi_phy`. The display keeps working through the UEFI framebuffer (simplefb). |
+| `loglevel=8 ignore_loglevel initcall_debug` | Debug entry only: print every initcall with its return value. Shows exactly where a boot hangs. |
+
+`search --label` in GRUB works with filesystem labels; that is how GRUB finds `/boot/Image` on the SD card.
+
+Build and copy as in [6.1](#61-build-a-standalone-grub-linux) and [6.2](#62-copy-to-the-efiesp).
+
+---
+
+## 12. First boot
+
+1. Insert the SD card into the phone.
+2. Reboot → **Volume Down** → GRUB → "Debian (SD)".
+
+Expected: kernel messages, then `Debian GNU/Linux 13 lumia950xl tty1` and a login prompt on the display. The UEFI's Microsoft logo stays in the background.
+
+Expected and harmless messages at this stage:
+
+| Message | Meaning |
+|---|---|
+| `sync_state() pending due to …gpu / …iommu / …mdss` | Clock and interconnect drivers keep their state because the blacklisted consumers never probe. Intended. |
+| `… returned -517` / `deferred probe pending` | "Try again later"; some drivers wait for others (e.g. sound). |
+| `Bluetooth: hci0: … tx timeout` / `Reading QCA version information failed (-110)` | Bluetooth not working yet. |
+| `Direct firmware load for qcadsp8994.mbn failed with error -2` | ADSP firmware not installed. |
+| `regulator: Not disabling unused regulators` | Effect of `regulator_ignore_unused`. |
+| Wrong date/time (e.g. April) | No RTC time and no network yet. |
+
+**SSH over USB:** connect the phone to the PC with the USB cable. About 40 seconds after the kernel starts, the PC shows a new network adapter (`dmesg`: `cdc_ncm … renamed from usb0`, the name starts with `enx`) and gets an address in `172.16.42.11`-`172.16.42.20` via DHCP. Then log in from the PC:
+
+```
+ip -br addr | grep 172.16.42
+ssh <user>@172.16.42.1
+```
+
+The login takes a few seconds (the CPU runs at the firmware clocks, see [Known issues](#14-known-issues)). The adapter name on the PC changes with every boot, because the gadget gets a random MAC address.
+
+**Shut down:** short-press the power key, or `sudo poweroff` over SSH. systemd-logind shuts the phone down cleanly.
+
+---
+
+## 13. Debugging without a keyboard
+
+### Film the screen
+
+Boot messages scroll too fast to read. Film the screen with another phone and step through the video frame by frame:
+
+```
+mpv --pause <video>
+```
+
+`.` = next frame, `,` = previous frame.
+
+### Read the journal offline
+
+Debian keeps a persistent journal in `/var/log/journal`. Shut the phone down (power key), put the SD card into the PC and read it there:
+
+```
+sudo mount /dev/sdX1 /mnt/lumia-root
+sudo journalctl -D /mnt/lumia-root/var/log/journal --list-boots
+sudo journalctl -D /mnt/lumia-root/var/log/journal -b -0 --no-pager
+sudo journalctl -D /mnt/lumia-root/var/log/journal -b -0 -k --no-pager
+```
+
+`-b -0` is the last boot in that journal, `-k` shows kernel messages only.
+
+### Temporary diagnostic services
+
+To get runtime state (sysfs, debugfs) out of the phone, add a temporary oneshot service that prints it to the journal, then read the journal offline.
+Example used for USB (`/usr/local/sbin/usb-debug.sh` + `usb-debug.service`, `After=usb-gadget.service`):
+
+```
+#!/bin/sh
+sleep 20
+echo "== udc =="
+ls /sys/class/udc
+for u in /sys/class/udc/*; do echo "$u state: $(cat $u/state)"; echo "$u speed: $(cat $u/current_speed)"; done
+echo "== dwc3 mode (debugfs) =="
+mount -t debugfs none /sys/kernel/debug 2>/dev/null
+cat /sys/kernel/debug/usb/*/mode 2>&1
+echo "== extcon =="
+for e in /sys/class/extcon/*; do echo "$e: $(cat $e/name 2>&1) $(cat $e/state 2>&1)"; done
+echo "== usb0 =="
+ip -br addr show usb0 2>&1
+```
+
+Remove such services again once the issue is solved (`systemctl --root=/mnt/lumia-root disable …`, then delete the unit and the script).
+
+---
+
+## 14. Known issues
+
+| Area | Status |
+|---|---|
+| USB gadget / networking | ✅ With patches 0001-0005 (see [8.3](#83-apply-the-patches)) and the gadget script in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005). Background: Lumia UEFI leaves the Synopsys USB2 PHY uninitialised (no D+ pull-up) and the primary USB port is not routed to DWC3, so without 0001-0004 the UDC stays `not attached` and the PC sees nothing. We diagnosed this independently; the fix comes from the Lumia 950 port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman). |
+| USB: controller does not start at boot | ⚠️ Workaround. After the gadget is bound at boot, the UDC stays `not attached` (`DCTL.RUN_STOP = 0`), although runtime PM is off for the controller. `echo disconnect`, then `echo connect` to `/sys/class/udc/f9200000.usb/soft_connect` starts it; the gadget script does this. Cause unknown. |
+| USB: SSH extremely slow (fixed) | ✅ Fixed by patch 0005. Symptom: an SSH login took 50 s to 3 min, while `ping` was fast. A capture (`tcpdump`) showed that packets written by programs (sshd) stuck on the phone until the PC sent something again, often a TCP retransmission seconds later. Cause: the phone advertised USB2 LPM (Link Power Management), the PC put the idle link to sleep, and the phone did not wake it up. Proof: `echo n \| sudo tee /sys/bus/usb/devices/<port>/power/usb2_hardware_lpm` on the PC made the login take seconds. Patch 0005 stops the phone from advertising LPM, so no setting on the PC is needed. |
+| Flash mode via Volume Up | Phone shows up as `QUALCOMM MSM DEVICE` (`USB\VID_045E&PID_062A`) without a matching driver on Windows 11, WPinternals does not detect it. Keep Windows 10 Mobile as the default boot entry and use WPinternals from there. |
+| IOMMU (`qcom_iommu`) | ❌ Hard reset during probe. Disabled via `initcall_blacklist`. |
+| Display/GPU (`msm_drm`) | ❌ Hangs during probe. Disabled via `initcall_blacklist`. Console via simplefb works. |
+| Type-C (UC120) | Driver exists (`drivers/usb/typec/uc120.c`, CC PHY only), but `CONFIG_TYPEC` is off, also in `mmo_defconfig`. Not needed for USB-A-to-C cables. |
+| Bluetooth | ❌ QCA chip does not answer. |
+| ADSP / audio | ❌ Firmware missing, sound card deferred. |
+| CPU cores | ⚠️ 6 of 8 cores online: `mmo_defconfig` sets `CONFIG_NR_CPUS=6` (the config is shared with the Lumia 950, which has 6 cores). The device tree has all 8. Not yet tested with 8. |
+| CPU frequency | ⚠️ No CPU frequency scaling: the cores run at the clocks the Lumia UEFI sets. A shell loop runs about 25 times slower than on a desktop PC. linux-talkman tried a CPU clock driver on the Lumia 950 and dropped it (changing the A57 clock hangs the phone, A53-only scaling froze under load, small gain). |
+| Clock | ⚠️ Wrong date and time after every boot (no RTC time, no network time). |
+| Power key | ✅ Clean shutdown. |
+| eMMC, microSD | ✅ Detected (`mmcblk1` eMMC, `mmcblk2` SD). |
+
+---
+
+## 15. Hardware bring-up plan
+
+1. Debug channel: framebuffer console ✅, USB networking/SSH ✅
+2. Basics: eMMC/SD ✅, PMIC (PM8994/PMI8994), regulators, RPM, CPU frequency, thermal
+3. Display (MDSS/DSI panel), touch (RMI4), GPU (Adreno 430, freedreno), IOMMUs
+4. Wi-Fi, Bluetooth
+5. Charging (SMBCHG), fuel gauge, suspend, Type-C (UC120)
+6. Audio (WCD9330, amplifiers)
+7. Modem (MSS remoteproc, rmtfs, QMI, ModemManager)
+8. Camera (CAMSS, IMX230)
+9. GPS, NFC, vibrator, sensors
+
+---
+
+## 16. Recovery
+
+| Situation | Way back |
+|---|---|
+| Linux/GRUB broken, Windows 10 Mobile still the default | Just let the timeout run, Windows boots. Fix things via WPinternals → Mass Storage Mode. |
+| Broken rootfs | Take out the SD card and fix or rebuild it on the PC. The eMMC is not involved. |
+| Undo the Volume Down mapping | `bcdedit ... /set {bootmgr} custom:54000002 {bd8951c4-eabd-4c6f-aafb-4ddb4eb0469b}` |
+| Remove GRUB | Delete `\EFI\boot\bootaa64.efi` on the EFIESP. **Never delete `bootarm.efi`.** |
+| Anything else | Mass Storage Mode → write back your full image with `dd` |
+
+---
+
+## 17. Credits
+
+- [WOA-Project / LumiaWOA](https://github.com/WOA-Project): Lumia950XLPkg UEFI, BootShim builds
+- Ben Wang (imbushuo): boot-shim, original Lumia 950 XL UEFI work
+- Konrad Dybcio, Gustave Monce: mainline device trees and USB support for MSM8994 / Lumia 950 (XL)
+- [Android4Lumia950](https://github.com/Android4Lumia950): mainline kernel work, UC120 driver
+- Ankit ([linux-talkman](https://github.com/ankitsagwekar/linux-talkman), postmarketOS port for the Lumia 950): USB2 PHY init, D+ pull-up, PHY CSR wake and TCSR port routing (patches 0001-0003 in this repo) and the device tree changes that patch 0004 adapts
+- René Lergner (HeathCliff74): [WPinternals](https://github.com/ReneLergner/WPinternals)
+
+## License
+
+This repository is licensed under the **GNU General Public License v2.0** (see `LICENSE`), the same license as the Linux kernel.
+
+- `patches/`: changes to the Linux kernel, licensed under GPL-2.0 like the files they modify. Each patch keeps its original author.
+- Guide, scripts and configuration snippets: GPL-2.0.

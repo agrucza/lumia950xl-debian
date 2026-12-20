@@ -1,0 +1,104 @@
+From cb3232d267d57d079dd04d46487a0b6d0614926a Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Sun, 20 Dec 2026 15:50:15 +0100
+Subject: [PATCH 4/4] arm64: dts: qcom: lumia-octagon: enable USB device mode
+ on cityman
+
+Lumia UEFI leaves the Synopsys USB2 PHY of MSM8994 uninitialised, so the
+UDC stays "not attached" although the charger detects an SDP port.
+
+Device tree side of the USB device-mode fix for the Lumia 950 XL (cityman):
+- keep PM8994 L6 (vdda18) and L24 (vdda33) of the USB HS PHY on
+- add the USB2 PHY CSR block and the TCSR primary USB port select as
+  second and third reg of the glue node
+- set the device-mode PHY tuning value (qcom,hsphy-init), which also
+  enables the PHY init in dwc3-qcom-legacy
+- enable the LN_BB_CLK and DIV_CLK3 clocks (PM8994 GPIO 17) that Windows
+  keeps on while USB is active
+
+Adapted from linux-talkman (Lumia 950 postmarketOS port) patches
+0008, 0009, 0011 and 0012 by Ankit <ankits@outlook.sg>:
+https://github.com/ankitsagwekar/linux-talkman
+---
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  | 44 +++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+index f8203f18a..21a5ddfeb 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+@@ -570,6 +570,18 @@ qca6174_bt: bluetooth {
+ };
+ 
+ &pm8994_gpios {
++	/* PM8994 GPIO 17 = DIV_CLK3 output, kept on by Windows while USB is active */
++	divclk3_usb_default: divclk3-usb-state {
++		pinconf {
++			pins = "gpio17";
++			function = PMIC_GPIO_FUNC_FUNC2;
++			power-source = <PM8994_GPIO_S4>;
++			qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
++			output-low;
++			bias-disable;
++		};
++	};
++
+ 	bt_en_gpios: bt-en-gpios-state {
+ 		pinconf {
+ 			pins = "gpio19";
+@@ -640,6 +652,32 @@ &pmi8994_smbchg {
+ 	status = "okay";
+ };
+ 
++&usb3 {
++	/*
++	 * Primary USB port in device mode on Lumia UEFI, which leaves the
++	 * Synopsys USB2 PHY uninitialised. Based on the Lumia 950 (talkman)
++	 * postmarketOS port, patches 0008/0009/0011/0012.
++	 *
++	 * Extra clocks: CXO buffer LN_BB_CLK and PMIC DIV_CLK3, kept on by
++	 * Windows while USB is active. The glue driver enables all listed clocks.
++	 */
++	clocks = <&gcc GCC_USB30_MASTER_CLK>,
++		 <&gcc GCC_SYS_NOC_USB3_AXI_CLK>,
++		 <&gcc GCC_USB30_SLEEP_CLK>,
++		 <&gcc GCC_USB30_MOCK_UTMI_CLK>,
++		 <&rpmcc RPM_SMD_LN_BB_CLK>,
++		 <&rpmcc RPM_SMD_DIV_CLK3>;
++	clock-names = "core", "iface", "sleep", "mock_utmi", "xo", "div3";
++	pinctrl-names = "default";
++	pinctrl-0 = <&divclk3_usb_default>;
++
++	/* QSCRATCH, USB2 PHY CSR block, TCSR primary USB port select */
++	reg = <0xf92f8800 0x400>, <0xf9b3a000 0x110>, <0xfd4ab000 0x4>;
++
++	/* Device-mode USB2 PHY tuning; also enables the PHY init in the glue */
++	qcom,hsphy-init = <0x00d1d9a4>;
++};
++
+ &usb3_dwc3 {
+ 	usb-psy-name = "qcom-smbchg-usb";
+ };
+@@ -782,6 +820,9 @@ vreg_l6a_1p8: l6 {
+ 			regulator-max-microvolt = <1800000>;
+ 			regulator-allow-set-load;
+ 			regulator-system-load = <1000>;
++			/* USB HS PHY vdda18 */
++			regulator-always-on;
++			regulator-boot-on;
+ 		};
+ 
+ 		/* L7 is inaccessible from RPM */
+@@ -905,6 +946,9 @@ vreg_l24a_3p075: l24 {
+ 			regulator-max-microvolt = <3150000>;
+ 			regulator-allow-set-load;
+ 			regulator-system-load = <5800>;
++			/* USB HS PHY vdda33 (D+ pull-up) */
++			regulator-always-on;
++			regulator-boot-on;
+ 		};
+ 
+ 		vreg_l25a_1p1: l25 {
+-- 
+2.47.3
+

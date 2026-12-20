@@ -1,0 +1,59 @@
+From 26d69ad0df1d428c5578af2c641804a2e9dc7151 Mon Sep 17 00:00:00 2001
+From: Ankit <ankits@outlook.sg>
+Date: Sun, 20 Dec 2026 14:31:15 +0000
+Subject: [PATCH 3/4] usb: dwc3: qcom-legacy: route the primary USB port to
+ DWC3 (TCSR)
+
+On MSM8994/8992 a TCSR register (0xFD4AB000 on MSM8992) selects which
+controller owns the primary USB port; after reset it is the USB2 HS
+controller. Downstream dwc3-msm.c writes 1 ("Enable USB3 on the primary
+USB port"). Without it DWC3 and its PHY configure fine but the host
+never sees the device (UDC stays "not attached").
+
+Also vote LN_BB_CLK and DIV_CLK3 (+PMIC GPIO17) as Windows does for USB,
+configuration that was active when USB first worked on the Lumia 950.
+
+[Lumia 950 XL / cityman: driver part only. The Lumia 950 device tree
+changes of the original patch are replaced by the cityman DT adaptation
+in a later patch of this series.
+Original: https://github.com/ankitsagwekar/linux-talkman]
+---
+ drivers/usb/dwc3/dwc3-qcom-legacy.c | 22 ++++++++++++++++++++++
+ 1 file changed, 22 insertions(+)
+
+diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+index 676d183b5..11085ac08 100644
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -915,6 +915,28 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 
+ 			qcom->snps_hsphy = true;
+ 
++			/*
++			 * Optional third reg: TCSR primary USB port select.
++			 * Downstream dwc3-msm.c: "Enable USB3 on the primary
++			 * USB port". After reset the port belongs to the USB2
++			 * HS controller, so the DWC3 and its PHY configure
++			 * fine but the host never sees the device.
++			 */
++			res = platform_get_resource(pdev, IORESOURCE_MEM, 2);
++			if (res) {
++				void __iomem *tcsr = devm_ioremap(dev, res->start,
++							resource_size(res));
++
++				if (tcsr) {
++					writel(0x1, tcsr);
++					readl(tcsr);	/* flush before touching USB regs */
++					dev_info(dev, "USB port routed to DWC3 (TCSR %pa = 0x%x)\n",
++						 &res->start, readl(tcsr));
++				} else {
++					dev_warn(dev, "cannot map TCSR USB port select\n");
++				}
++			}
++
+ 			/* Optional second reg: the USB2 PHY CSR block */
+ 			res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+ 			if (res) {
+-- 
+2.47.3
+

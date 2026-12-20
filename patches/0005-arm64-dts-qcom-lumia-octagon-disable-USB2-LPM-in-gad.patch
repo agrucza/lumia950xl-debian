@@ -1,0 +1,43 @@
+From f4405428fff2738375734a3276d631e546802e37 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Sun, 20 Dec 2026 16:03:26 +0000
+Subject: [PATCH] arm64: dts: qcom: lumia-octagon: disable USB2 LPM in gadget
+ mode
+
+With USB2 Link Power Management advertised, the PC puts the idle
+link into L1 a few microseconds after each transfer. Data the phone
+queues afterwards (for example a reply that sshd writes after a short
+computation) is not sent until the host resumes the link, which in
+practice happens only when the PC sends something again, often a TCP
+retransmission seconds later. An SSH login took about 50-90 s.
+
+Packets the kernel sends straight from the receive path (ping replies,
+TCP ACKs) were not affected, because the link is still awake then.
+
+Disabling LPM on the PC for this device (usb2_hardware_lpm = n) brought
+the login down to a few seconds. Set snps,usb2-gadget-lpm-disable so
+the phone does not advertise LPM and every host behaves the same.
+---
+ arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+index 21a5ddfeb..dbec4ac73 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+@@ -680,6 +680,13 @@ &usb3 {
+ 
+ &usb3_dwc3 {
+ 	usb-psy-name = "qcom-smbchg-usb";
++
++	/*
++	 * With USB2 LPM the host puts the idle link into L1, and IN data queued
++	 * by the phone then waits until the host resumes the link (seconds,
++	 * e.g. on a TCP retransmit). Do not advertise LPM in gadget mode.
++	 */
++	snps,usb2-gadget-lpm-disable;
+ };
+ 
+ &pmi8994_gpios {
+-- 
+2.43.0
