@@ -624,10 +624,8 @@ Name=usb0
 
 [Network]
 Address=172.16.42.1/24
-Gateway=172.16.42.2
 DNS=1.1.1.1
 DNS=9.9.9.9
-Domains=~.
 DHCPServer=yes
 
 [DHCPServer]
@@ -639,10 +637,16 @@ EmitRouter=no
 [DHCPServerStaticLease]
 MACAddress=02:09:50:00:00:02
 Address=172.16.42.2
+
+[Route]
+Gateway=172.16.42.2
+Metric=1024
 ```
 
 - `[DHCPServerStaticLease]`: the PC side (MAC `…:02`) always gets `172.16.42.2`, outside the normal pool `.11`-`.20`.
-- `Gateway=`, `DNS=`, `Domains=~.`: the phone sends internet traffic to the PC and resolves all names through these DNS servers (`systemd-resolved`). This only reaches the internet once the PC shares its connection ([12.2](#122-internet-over-usb)); until then SSH over USB works as before.
+- `[Route]` with `Metric=1024`: internet over USB through the PC, as a fallback. Wi-Fi ([12.5](#125-wi-fi)) gets metric 600 from NetworkManager and wins whenever it is connected. Without `Metric=`, networkd uses 0 and USB would always win. SSH over USB to `172.16.42.1` uses the direct route `172.16.42.0/24` and works either way.
+- `DNS=`: DNS servers for when the phone is on USB only. Do **not** add `Domains=~.`: it would send every DNS query over `usb0` only, and since the gadget does not notice when the cable is unplugged (see [Known issues](#14-known-issues)), name resolution then fails on Wi-Fi.
+- This only reaches the internet once the PC shares its connection ([12.2](#122-internet-over-usb)); until then SSH over USB works as before.
 - `EmitRouter=no` keeps the phone from becoming the PC's default gateway.
 
 Enable the services directly on the mounted rootfs:
@@ -743,7 +747,7 @@ ssh-copy-id <user>@172.16.42.1
 
 ### 12.2 Internet over USB
 
-The phone has no other network yet. The PC can share its internet connection over the USB cable: it forwards the phone's traffic and replaces the sender address with its own (NAT). The phone side is already set up by the network file in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005) (gateway `172.16.42.2`, DNS). Only the PC needs the commands below, and they are temporary: run them again after every PC reboot.
+The phone has no other network yet. The PC can share its internet connection over the USB cable: it forwards the phone's traffic and replaces the sender address with its own (NAT). The phone side is already set up by the network file in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005) (gateway `172.16.42.2` with metric 1024, DNS). Once Wi-Fi works ([12.5](#125-wi-fi)) this is only needed when there is no Wi-Fi. Only the PC needs the commands below, and they are temporary: run them again after every PC reboot.
 
 On the **PC**, find the interface the PC uses for the internet:
 
@@ -825,6 +829,63 @@ locale -a
 
 Replace `de_DE` with your language. `locale -a` must list both. After logging in again over SSH, `locale` shows no warnings.
 
+### 12.5 Wi-Fi
+
+The QCA6174 comes up by itself at boot (PCIe, `ath10k_pci`) and shows up as `wlP1p1s0`. It needs firmware, and a program that joins networks. NetworkManager is used for that, because desktop and phone shells (GNOME, KDE, Phosh, `nm-applet`) talk to it. `usb0` stays with systemd-networkd ([10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005)). All steps on the phone, with internet over USB ([12.2](#122-internet-over-usb)).
+
+**Firmware.** It is in `firmware-atheros`, in Debian's `non-free-firmware` section, which `debootstrap` does not enable. Check the sources first:
+
+```
+cat /etc/apt/sources.list
+```
+
+If it is the single line `deb http://deb.debian.org/debian trixie main`:
+
+```
+sudo sed -i 's/ trixie main$/ trixie main non-free-firmware/' /etc/apt/sources.list
+sudo apt update
+sudo apt install firmware-atheros
+```
+
+**NetworkManager.** First tell it to leave `usb0` alone, *before* installing it: it starts right after installation and would otherwise take over `usb0` and break the USB connection.
+
+```
+sudo mkdir -p /etc/NetworkManager/conf.d
+printf '[keyfile]\nunmanaged-devices=interface-name:usb0\n' | sudo tee /etc/NetworkManager/conf.d/10-usb0-unmanaged.conf
+printf '[connection]\nwifi.powersave = 2\n' | sudo tee /etc/NetworkManager/conf.d/20-wifi-powersave-off.conf
+sudo apt install network-manager iw
+nmcli dev status
+```
+
+Expected: `usb0` as `unmanaged`, `wlP1p1s0` as `wifi`, `disconnected`.
+
+`wifi.powersave = 2` turns Wi-Fi power saving off. **This is required:** with power saving on, the phone misses broadcast frames (ARP requests), so other devices in the network cannot find it (`Destination Host Unreachable`, no SSH over Wi-Fi), and pings take 300-1000 ms. Internet access from the phone works anyway, which hides the problem.
+
+**Join a network.** `--ask` asks for the password, so it does not end up in the shell history. NetworkManager saves the network and reconnects after every reboot.
+
+```
+nmcli dev wifi list
+sudo nmcli dev wifi connect "YOUR-SSID" --ask
+```
+
+Getting an address via DHCP takes a few seconds. Then:
+
+```
+ip -4 addr show wlP1p1s0
+ip route
+sudo iw dev wlP1p1s0 get power_save
+```
+
+Expected: an address from your network, a default route via `wlP1p1s0` with metric 600 (before `usb0` with 1024), `Power save: off`. `iw` is in `/usr/sbin`, so as a normal user it needs `sudo`.
+
+**SSH over Wi-Fi** from the PC, with the address from above:
+
+```
+ssh <user>@<phone-wifi-address>
+```
+
+The USB cable can be unplugged now.
+
 ---
 
 ## 13. Debugging without a keyboard
@@ -884,7 +945,8 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | USB: controller does not start at boot | ⚠️ Workaround. After the gadget is bound at boot, the UDC stays `not attached` (`DCTL.RUN_STOP = 0`), although runtime PM is off for the controller. `echo disconnect`, then `echo connect` to `/sys/class/udc/f9200000.usb/soft_connect` starts it; the gadget script does this. Cause unknown. |
 | USB: SSH extremely slow (fixed) | ✅ Fixed by patch 0005. Symptom: an SSH login took 50 s to 3 min, while `ping` was fast. A capture (`tcpdump`) showed that packets written by programs (sshd) stuck on the phone until the PC sent something again, often a TCP retransmission seconds later. Cause: the phone advertised USB2 LPM (Link Power Management), the PC put the idle link to sleep, and the phone did not wake it up. Proof: `echo n \| sudo tee /sys/bus/usb/devices/<port>/power/usb2_hardware_lpm` on the PC made the login take seconds. Patch 0005 stops the phone from advertising LPM, so no setting on the PC is needed. |
 | Flash mode via Volume Up | Phone shows up as `QUALCOMM MSM DEVICE` (`USB\VID_045E&PID_062A`) without a matching driver on Windows 11, WPinternals does not detect it. Keep Windows 10 Mobile as the default boot entry and use WPinternals from there. |
-| Wi-Fi (QCA6174) | ⚠️ Hardware works: PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` finds the chip (`qca6174 hw3.2`), loads its firmware (`firmware-atheros`) and creates `wlP1p1s0`. Connecting to a network is not set up yet. Notes: the chip has no subsystem ID, so `board-2.bin` has no entry for it and the generic board file is used; the MAC address `00:03:7f:50:00:01` looks like a driver default, not a per-device address *(unverified)*. |
+| Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving must be off** (`wifi.powersave = 2`): with it on, broadcasts such as ARP requests are lost and pings take 300-1000 ms. Notes: the chip has no subsystem ID, so `board-2.bin` has no entry for it and the generic board file is used; the MAC address `00:03:7f:50:00:01` looks like a driver default, not a per-device address, so two such phones in one network may clash *(unverified)*. |
+| USB: cable unplug not noticed | ⚠️ After unplugging, `usb0` stays `UP,LOWER_UP` and its routes stay. Probably because the glue driver forces "VBUS valid" in `HS_PHY_CTRL` (needed to start the controller), so the controller never sees VBUS go away *(unverified)*. Effect so far: see the DNS note in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005). |
 | IOMMU (`qcom_iommu`) | ❌ Hard reset during probe (seen with the previous Android4Lumia kernel). Still disabled via `initcall_blacklist`, not retested with this kernel. |
 | Display/GPU (`msm_drm`) | ❌ Hung during probe (previous kernel). Still disabled via `initcall_blacklist`, not retested with this kernel. Console via simplefb works. |
 | Type-C (UC120) | Not needed for USB-A-to-C cables. Not checked with this kernel. |
@@ -903,7 +965,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 1. Debug channel: framebuffer console ✅, USB networking/SSH ✅
 2. Basics: eMMC/SD ✅, PMIC (PM8994/PMI8994), regulators, RPM, CPU frequency, thermal
 3. Display (MDSS/DSI panel), touch (RMI4), GPU (Adreno 430, freedreno), IOMMUs
-4. Wi-Fi, Bluetooth
+4. Wi-Fi ✅, Bluetooth
 5. Charging (SMBCHG), fuel gauge, suspend, Type-C (UC120)
 6. Audio (WCD9330, amplifiers)
 7. Modem (MSS remoteproc, rmtfs, QMI, ModemManager)
