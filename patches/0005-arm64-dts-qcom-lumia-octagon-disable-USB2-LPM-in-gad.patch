@@ -1,8 +1,8 @@
-From f4405428fff2738375734a3276d631e546802e37 Mon Sep 17 00:00:00 2001
+From 1a8d6dc38ff83daadb31e9c4dc6c48b5b8729a5c Mon Sep 17 00:00:00 2001
 From: agrucza <a.grucza@gmx.net>
 Date: Sun, 20 Dec 2026 16:03:26 +0000
-Subject: [PATCH] arm64: dts: qcom: lumia-octagon: disable USB2 LPM in gadget
- mode
+Subject: [PATCH 5/7] arm64: dts: qcom: lumia-octagon: disable USB2 LPM in
+ gadget mode
 
 With USB2 Link Power Management advertised, the PC puts the idle
 link into L1 a few microseconds after each transfer. Data the phone
@@ -22,10 +22,10 @@ the phone does not advertise LPM and every host behaves the same.
  1 file changed, 7 insertions(+)
 
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
-index 21a5ddfeb..dbec4ac73 100644
+index 7a7be7975..e6b0b9b77 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
 +++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
-@@ -680,6 +680,13 @@ &usb3 {
+@@ -942,6 +942,13 @@
  
  &usb3_dwc3 {
  	usb-psy-name = "qcom-smbchg-usb";
@@ -41,3 +41,4 @@ index 21a5ddfeb..dbec4ac73 100644
  &pmi8994_gpios {
 -- 
 2.43.0
+

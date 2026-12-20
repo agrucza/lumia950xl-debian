@@ -13,7 +13,7 @@ Everything marked *(untested)* is planned but not yet verified on real hardware.
 | `README.md` | This guide |
 | `patches/` | Kernel patches, applied with `git am` on top of the tested kernel commit (see [step 8](#8-build-the-kernel)) |
 
-The kernel patches keep their original authors in the `From:` header. Patches 0001-0003 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)); patches 0004 and 0005 are from this repo (device tree for the Lumia 950 XL). You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
+The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They keep their original authors in the `From:` header: 0001-0003 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0004 and 0005 are from this repo (device tree for the Lumia 950 XL), 0006 and 0007 are PCIe fixes from linux-talkman. You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
 
 Tested on: Lumia 950 XL **RM-1085** (single SIM). The dual-SIM RM-1116 should behave the same but has not been tested.
 
@@ -375,10 +375,12 @@ lsblk -o NAME,SIZE,PARTLABEL,LABEL,FSTYPE /dev/sdX
 
 ## 8. Build the kernel
 
-Base: [Android4Lumia950/linux](https://github.com/Android4Lumia950/linux), kernel **7.3.0-rc2**.
-It contains the device trees `msm8994-msft-lumia-octagon-cityman.dts` (950 XL), `msm8992-msft-lumia-octagon-talkman.dts` (950) and the shared `msm8994-msft-lumia-octagon.dtsi`, plus a full config `arch/arm64/configs/mmo_defconfig`.
+Base: [EpicLPer/linux](https://github.com/EpicLPer/linux), branch `octagon-next`, kernel **7.2.0**.
+It contains the device trees `msm8994-msft-lumia-octagon-cityman.dts` (950 XL), `msm8992-msft-lumia-octagon-talkman.dts` (950) and the shared `msm8994-msft-lumia-octagon.dtsi`, plus the config `arch/arm64/configs/mmo_defconfig`. Compared to plain mainline it already has, for the 950 XL: PCIe and the QCA6174 Wi-Fi, charger (SMBCHG) and fuel gauge with a BV-T4D battery profile, audio, and work-in-progress display support.
 
-**Tested commit:** `eb871dc826f40143a644e782148adae3fb08f331`. The repository is a moving target; the patches in `patches/` are made for exactly this commit.
+**Tested commit:** `e276e3582379718492cdbc8d861271c89a9e720a`. The repository is a moving target; the patches in `patches/` are made for exactly this commit.
+
+> Earlier versions of this guide used [Android4Lumia950/linux](https://github.com/Android4Lumia950/linux) (7.3.0-rc2). It has no PCIe support for MSM8994, so no Wi-Fi; see the git history of this repo for that setup.
 
 ### 8.1 Toolchain
 
@@ -394,8 +396,8 @@ Fetch only this one commit (a full clone of the kernel history would be several 
 mkdir -p ~/lumia950xl/kernel
 cd ~/lumia950xl/kernel
 git init
-git remote add origin https://github.com/Android4Lumia950/linux.git
-git fetch --depth 1 origin eb871dc826f40143a644e782148adae3fb08f331
+git remote add origin https://github.com/EpicLPer/linux.git
+git fetch --depth 1 origin e276e3582379718492cdbc8d861271c89a9e720a
 git checkout -b cityman FETCH_HEAD
 make kernelversion
 ```
@@ -408,7 +410,7 @@ make kernelversion
 git config user.name "<your name>"
 git config user.email "<your email>"
 git am <path-to-this-repo>/patches/*.patch
-git log --format='%h %an: %s' -5
+git log --format='%h %an: %s' -8
 ```
 
 | Patch | Author | What it does |
@@ -418,8 +420,10 @@ git log --format='%h %an: %s' -5
 | 0003 | Ankit | dwc3-qcom-legacy: route the primary USB port to DWC3 via TCSR |
 | 0004 | this repo | Lumia 950 XL device tree: PHY rails, PHY CSR/TCSR regs, tuning value, extra clocks |
 | 0005 | this repo | Lumia 950 XL device tree: do not advertise USB2 LPM in gadget mode (`snps,usb2-gadget-lpm-disable`), see [Known issues](#14-known-issues) |
+| 0006 | linux-talkman (author line: Claude) | PCIe: keep the root port awake while the controller is brought up a second time (avoids a crash) |
+| 0007 | linux-talkman (author line: Claude) | PCIe: wait up to 10 s for the slow QCA6174 link |
 
-0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL.
+0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL. 0006 and 0007 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
 The applied commits make the kernel version string change (git commit hash in `kernel.release`). Always install the modules of the kernel you copy to the SD card (step 10.1).
 
@@ -431,32 +435,35 @@ Build out of tree (`O=../build`) to keep the source tree clean.
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build mmo_defconfig
 ```
 
-`mmo_defconfig` is a complete saved config (not a fragment). It already contains what the stock arm64 `defconfig` lacks for this phone:
+`mmo_defconfig` already contains what the stock arm64 `defconfig` lacks for this phone, among others:
 
 | Option | Purpose |
 |---|---|
-| `PINCTRL_MSM8994` | Pin control (SD card, I2C, …) |
-| `SYSFB_SIMPLEFB`, `FB_SIMPLE`, `FRAMEBUFFER_CONSOLE` | Text console on the display that the UEFI already turned on (GOP framebuffer) |
+| `PINCTRL_MSM8994`, `MSM_GCC_8994` | Pin control, clock controller |
+| `SYSFB_SIMPLEFB`, `FB_SIMPLE` | Text console on the display that the UEFI already turned on (GOP framebuffer) |
 | `MMC_SDHCI_MSM` | eMMC and SD card |
-| `MSM_GCC_8994` | Clock controller |
 | `USB_DWC3`, `USB_CONFIGFS`, `USB_CONFIGFS_NCM` | USB gadget (networking to the PC) |
+| `PCIE_QCOM`, `PHY_QCOM_QMP_PCIE_8994`, `ATH10K_PCI` | PCIe and the QCA6174 Wi-Fi |
+| `NR_CPUS=8` | All 8 cores (4× Cortex-A53, 4× Cortex-A57) |
 
-Not enabled: `TYPEC` (so the UC120 Type-C driver `TYPEC_UC120` is not built either).
-
-`mmo_defconfig` limits the kernel to 6 CPU cores (`CONFIG_NR_CPUS=6`); it is shared with the Lumia 950, which has 6. The 950 XL has 8 (4× Cortex-A53, 4× Cortex-A57), and the device tree describes all of them. Raise the limit:
+Turn off two things:
 
 ```
-./scripts/config --file ../build/.config --set-val NR_CPUS 8
+./scripts/config --file ../build/.config --disable QCOM_CLK_CPU_MSM8994 --disable CPUFREQ_DT
+./scripts/config --file ../build/.config --disable USB_ETH --disable USB_MASS_STORAGE --disable USB_G_SERIAL --disable USB_G_ACM_MS
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 ```
+
+- **CPU frequency scaling** (`QCOM_CLK_CPU_MSM8994`, `CPUFREQ_DT`): linux-talkman removed the same scaling on the Lumia 950 because the phone froze with it (see [Known issues](#14-known-issues)). Without it the cores keep the clocks the UEFI sets. Not tested with scaling on the 950 XL.
+- **Legacy USB gadgets** (`USB_ETH`, `USB_MASS_STORAGE`, `USB_G_SERIAL`, `USB_G_ACM_MS`): built in, they take the USB controller at boot (the PC sees an "RNDIS/Ethernet Gadget"), and the configfs gadget of [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005) cannot bind. Configfs functions (NCM, ACM, mass storage, …) stay available.
 
 Check:
 
 ```
-grep -E "CONFIG_FB_SIMPLE=|CONFIG_SYSFB_SIMPLEFB=|CONFIG_FRAMEBUFFER_CONSOLE=|CONFIG_PINCTRL_MSM8994=|CONFIG_NR_CPUS=" ../build/.config
+grep -E "CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI" ../build/.config
 ```
 
-`CONFIG_NR_CPUS` must be `8`.
+Expected: `is not set` for the six disabled options, `=y` for `USB_CONFIGFS_NCM` and `ATH10K_PCI`, `CONFIG_NR_CPUS=8`.
 
 ### 8.5 Build
 
@@ -466,13 +473,14 @@ ls -lh ../build/arch/arm64/boot/Image
 ls -lh ../build/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dtb
 ```
 
-Outputs: `Image` (about 29 MB) and `msm8994-msft-lumia-octagon-cityman.dtb` (about 43 KB).
+Outputs: `Image` (about 29 MB) and `msm8994-msft-lumia-octagon-cityman.dtb`. A few `.ko` modules for other Qualcomm SoCs are built too; the phone never loads them.
 
 ### Notes on the device tree
 
 - `sdhc1` (eMMC) is enabled and limited to HS200 on purpose: some batches have a Samsung eMMC (`BGND3R`) with an HS400 quirk.
 - `sdhc2` (microSD) is enabled. `vqmmc-supply` is `vreg_l13a_2p95`, so the card probably runs in High Speed mode (no 1.8 V switching for UHS-I). *(unverified)*
 - The USB controller (`usb3_dwc3`) is fixed to `dr_mode = "peripheral"`, limited to high-speed, and has **no PHY node**. Without patches 0001-0004 the Synopsys USB2 PHY stays uninitialised on Lumia UEFI. Patch 0005 adds `snps,usb2-gadget-lpm-disable` (see [Known issues](#14-known-issues)).
+- PCIe controller `pcie1` with the QCA6174 Wi-Fi, display (MDSS, both DSI links) and GPU are enabled. IOMMU and display are still kept off at boot by `initcall_blacklist` (step 11).
 
 ---
 
@@ -876,13 +884,14 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | USB: controller does not start at boot | ⚠️ Workaround. After the gadget is bound at boot, the UDC stays `not attached` (`DCTL.RUN_STOP = 0`), although runtime PM is off for the controller. `echo disconnect`, then `echo connect` to `/sys/class/udc/f9200000.usb/soft_connect` starts it; the gadget script does this. Cause unknown. |
 | USB: SSH extremely slow (fixed) | ✅ Fixed by patch 0005. Symptom: an SSH login took 50 s to 3 min, while `ping` was fast. A capture (`tcpdump`) showed that packets written by programs (sshd) stuck on the phone until the PC sent something again, often a TCP retransmission seconds later. Cause: the phone advertised USB2 LPM (Link Power Management), the PC put the idle link to sleep, and the phone did not wake it up. Proof: `echo n \| sudo tee /sys/bus/usb/devices/<port>/power/usb2_hardware_lpm` on the PC made the login take seconds. Patch 0005 stops the phone from advertising LPM, so no setting on the PC is needed. |
 | Flash mode via Volume Up | Phone shows up as `QUALCOMM MSM DEVICE` (`USB\VID_045E&PID_062A`) without a matching driver on Windows 11, WPinternals does not detect it. Keep Windows 10 Mobile as the default boot entry and use WPinternals from there. |
-| IOMMU (`qcom_iommu`) | ❌ Hard reset during probe. Disabled via `initcall_blacklist`. |
-| Display/GPU (`msm_drm`) | ❌ Hangs during probe. Disabled via `initcall_blacklist`. Console via simplefb works. |
-| Type-C (UC120) | Driver exists (`drivers/usb/typec/uc120.c`, CC PHY only), but `CONFIG_TYPEC` is off, also in `mmo_defconfig`. Not needed for USB-A-to-C cables. |
-| Bluetooth | ❌ QCA chip does not answer. |
-| ADSP / audio | ❌ Firmware missing, sound card deferred. |
-| CPU cores | ✅ All 8 cores online with `CONFIG_NR_CPUS=8` (see [8.4](#84-configure); `mmo_defconfig` has 6). Tested: a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature (`pm8994-thermal`) rose from 47 °C to 56 °C. There is no CPU temperature sensor yet, so the die temperature itself is unknown. |
-| CPU frequency | ⚠️ No CPU frequency scaling: the cores run at the clocks the Lumia UEFI sets. A shell loop runs about 25 times slower than on a desktop PC. linux-talkman tried a CPU clock driver on the Lumia 950 and dropped it (changing the A57 clock hangs the phone, A53-only scaling froze under load, small gain). |
+| Wi-Fi (QCA6174) | ⚠️ Hardware works: PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` finds the chip (`qca6174 hw3.2`), loads its firmware (`firmware-atheros`) and creates `wlP1p1s0`. Connecting to a network is not set up yet. Notes: the chip has no subsystem ID, so `board-2.bin` has no entry for it and the generic board file is used; the MAC address `00:03:7f:50:00:01` looks like a driver default, not a per-device address *(unverified)*. |
+| IOMMU (`qcom_iommu`) | ❌ Hard reset during probe (seen with the previous Android4Lumia kernel). Still disabled via `initcall_blacklist`, not retested with this kernel. |
+| Display/GPU (`msm_drm`) | ❌ Hung during probe (previous kernel). Still disabled via `initcall_blacklist`, not retested with this kernel. Console via simplefb works. |
+| Type-C (UC120) | Not needed for USB-A-to-C cables. Not checked with this kernel. |
+| Bluetooth | ❌ QCA chip did not answer (previous kernel). Not rechecked. |
+| ADSP / audio | ❌ Firmware missing, sound card deferred (previous kernel). Not rechecked. |
+| CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. There is no CPU temperature sensor reading yet, so the die temperature itself is unknown. |
+| CPU frequency | ⚠️ No CPU frequency scaling: the cores run at the clocks the Lumia UEFI sets. A shell loop runs about 25 times slower than on a desktop PC. This kernel has a CPU clock driver (`QCOM_CLK_CPU_MSM8994`) with `cpufreq-dt`, but it is turned off in [8.4](#84-configure): linux-talkman used the same kind of driver on the Lumia 950 and dropped it (changing the A57 clock hangs the phone, A53-only scaling froze under load, small gain). Not tested on the 950 XL. |
 | Clock (RTC) | ⚠️ The PM8994 RTC is detected (`rtc-pm8xxx`) but counts from 1970, so the kernel cannot take the time from it. The Windows-on-Qualcomm offset in the UEFI variable `RTCInfo` (`qcom,uefi-rtc-info`) does not work: the variable does not exist, and Lumia UEFI does not keep UEFI variables across reboots (the counter variable `MTC` reads 1 after every boot). Setting the RTC directly is **not possible**: with `allow-set-time` in the device tree, `hwclock -w` reset the phone instantly, and the RTC was unchanged. Do not add `allow-set-time`. Without it the driver refuses writes before they reach the hardware. Workaround: `systemd-timesyncd`, see [12.3](#123-time-systemd-timesyncd). |
 | Power key | ✅ Clean shutdown. |
 | eMMC, microSD | ✅ Detected (`mmcblk1` eMMC, `mmcblk2` SD). |
@@ -920,8 +929,9 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 - [WOA-Project / LumiaWOA](https://github.com/WOA-Project): Lumia950XLPkg UEFI, BootShim builds
 - Ben Wang (imbushuo): boot-shim, original Lumia 950 XL UEFI work
 - Konrad Dybcio, Gustave Monce: mainline device trees and USB support for MSM8994 / Lumia 950 (XL)
-- [Android4Lumia950](https://github.com/Android4Lumia950): mainline kernel work, UC120 driver
-- Ankit ([linux-talkman](https://github.com/ankitsagwekar/linux-talkman), postmarketOS port for the Lumia 950): USB2 PHY init, D+ pull-up, PHY CSR wake and TCSR port routing (patches 0001-0003 in this repo) and the device tree changes that patch 0004 adapts
+- EpicLPer ([EpicLPer/linux](https://github.com/EpicLPer/linux)): the kernel this guide builds on (`octagon-next`), with PCIe and QCA6174 Wi-Fi, charger, fuel gauge and audio for the Lumia 950 XL
+- [Android4Lumia950](https://github.com/Android4Lumia950): mainline kernel work, UC120 driver (kernel base of earlier versions of this guide)
+- Ankit ([linux-talkman](https://github.com/ankitsagwekar/linux-talkman), postmarketOS port for the Lumia 950): USB2 PHY init, D+ pull-up, PHY CSR wake and TCSR port routing (patches 0001-0003 in this repo), the device tree changes that patch 0004 adapts, and the PCIe fixes in patches 0006-0007
 - René Lergner (HeathCliff74): [WPinternals](https://github.com/ReneLergner/WPinternals)
 
 ## License

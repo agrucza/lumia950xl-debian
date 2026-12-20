@@ -1,0 +1,38 @@
+From 711ebe4c6c44bc0310cc95bff6bd6c17b34d1bd9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 18:24:50 +0000
+Subject: [PATCH 7/7] PCI: qcom: msm8994: wait up to 10 s for the QCA6174 link
+
+dw_pcie_wait_for_link() gives up after about 1 s, but the QCA6174 on this
+platform trains a bit later than that (a manual rescan seconds afterwards
+finds it). Keep polling before declaring the endpoint missing.
+
+[Ported from linux-talkman patch 0015 (Linux 6.18) to EpicLPer octagon-next
+ (Linux 7.2): same change, without the QTRACE line of patch 0013.]
+---
+ drivers/pci/controller/dwc/pcie-qcom.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index 1ff83b95e..2f6206720 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1095,6 +1095,15 @@ static void qcom_pcie_host_post_msm8994(struct qcom_pcie *pcie)
+ 		qcom_pcie_start_link(pci);
+ 
+ 		ret = dw_pcie_wait_for_link(pci);
++		if (ret) {
++			/* the QCA6174 trains slowly: keep polling for up to 10 s */
++			int tries;
++
++			for (tries = 0; tries < 100 && !dw_pcie_link_up(pci); tries++)
++				msleep(100);
++			if (dw_pcie_link_up(pci))
++				ret = 0;
++		}
+ 		if (ret) {
+ 			dev_err(pci->dev, "endpoint did not answer (%d)\n", ret);
+ 			return;
+-- 
+2.43.0
+

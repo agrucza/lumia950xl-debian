@@ -1,7 +1,7 @@
-From 26d69ad0df1d428c5578af2c641804a2e9dc7151 Mon Sep 17 00:00:00 2001
+From dcefaa94279e07942406ec232eb57dbd201a6339 Mon Sep 17 00:00:00 2001
 From: Ankit <ankits@outlook.sg>
 Date: Sun, 20 Dec 2026 14:31:15 +0000
-Subject: [PATCH 3/4] usb: dwc3: qcom-legacy: route the primary USB port to
+Subject: [PATCH 3/7] usb: dwc3: qcom-legacy: route the primary USB port to
  DWC3 (TCSR)
 
 On MSM8994/8992 a TCSR register (0xFD4AB000 on MSM8992) selects which
@@ -22,10 +22,10 @@ Original: https://github.com/ankitsagwekar/linux-talkman]
  1 file changed, 22 insertions(+)
 
 diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
-index 676d183b5..11085ac08 100644
+index 1675958bb..df9077718 100644
 --- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
 +++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
-@@ -915,6 +915,28 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+@@ -935,6 +935,28 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
  
  			qcom->snps_hsphy = true;
  
@@ -55,5 +55,5 @@ index 676d183b5..11085ac08 100644
  			res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
  			if (res) {
 -- 
-2.47.3
+2.43.0
 

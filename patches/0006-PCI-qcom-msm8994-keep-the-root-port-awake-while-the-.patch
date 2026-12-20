@@ -1,0 +1,45 @@
+From 1e7bfc5b857641cab2675844d26654fb53df6c8c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 18:24:49 +0000
+Subject: [PATCH 6/7] PCI: qcom: msm8994: keep the root port awake while the RC
+ is reinitialised
+
+The second bring-up pass tears the root complex down (clocks and PHY off)
+while the root port is still registered. If the PM core runtime-suspends the
+root port in that window, pci_pm_runtime_suspend() -> pci_save_state() reads
+its config space, which on an unclocked DWC core is a synchronous external
+abort: the kworker dies with irqs disabled and the phone freezes.
+
+Forbid runtime PM on the root port before the teardown.
+
+[Ported from linux-talkman patch 0014 (Linux 6.18) to EpicLPer octagon-next
+ (Linux 7.2): same change, without the QTRACE lines of patch 0013.]
+---
+ drivers/pci/controller/dwc/pcie-qcom.c | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index 5dbaef5b4..1ff83b95e 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -1058,6 +1058,17 @@ static void qcom_pcie_host_post_msm8994(struct qcom_pcie *pcie)
+ 	if (!dw_pcie_link_up(pci)) {
+ 		dev_info(pci->dev, "first pass trained no link, redoing it powered\n");
+ 
++		{
++			/* runtime suspend would read config space with the RC off */
++			struct pci_dev *rp = pci_get_slot(pp->bridge->bus,
++							  PCI_DEVFN(0, 0));
++
++			if (rp) {
++				pm_runtime_forbid(&rp->dev);
++				pci_dev_put(rp);
++			}
++		}
++
+ 		qcom_pcie_host_deinit(pp);
+ 
+ 		/*
+-- 
+2.43.0
+

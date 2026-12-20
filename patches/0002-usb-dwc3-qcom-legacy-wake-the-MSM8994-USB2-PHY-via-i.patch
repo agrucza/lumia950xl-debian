@@ -1,7 +1,7 @@
-From 5f4bf32fbce0873f42bb0024e1d65aefa1ea60c1 Mon Sep 17 00:00:00 2001
+From 5dff9b1d6fd150c393e3bfb9b0d8a6d03bd8fc52 Mon Sep 17 00:00:00 2001
 From: Ankit <ankits@outlook.sg>
 Date: Sun, 20 Dec 2026 14:31:14 +0000
-Subject: [PATCH 2/4] usb: dwc3: qcom-legacy: wake the MSM8994 USB2 PHY via its
+Subject: [PATCH 2/7] usb: dwc3: qcom-legacy: wake the MSM8994 USB2 PHY via its
  CSR block
 
 The firmware can leave the USB2 PHY parked through its CSR overrides
@@ -19,10 +19,10 @@ Original: https://github.com/ankitsagwekar/linux-talkman]
  1 file changed, 63 insertions(+)
 
 diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
-index 0afd7879b..676d183b5 100644
+index c22dd0861..1675958bb 100644
 --- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
 +++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
-@@ -53,6 +53,20 @@
+@@ -54,6 +54,20 @@
  #define HSPHY_COMMON_CLKCORE			BIT(14)
  #define HSPHY_COMMON_PLLBTUNE			BIT(15)
  
@@ -43,7 +43,7 @@ index 0afd7879b..676d183b5 100644
  #define QSCRATCH_SS_PHY_CTRL			0x30
  #define LANE0_PWR_PRESENT			BIT(24)
  
-@@ -162,6 +176,40 @@ static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
+@@ -163,6 +177,40 @@ static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
  	}
  }
  
@@ -84,7 +84,7 @@ index 0afd7879b..676d183b5 100644
  /* Downstream phy-msm-hsusb.c msm_hsphy_init() + resume, device mode */
  static void dwc3_qcom_snps_hsphy_init(struct dwc3_qcom *qcom, u32 init_seq)
  {
-@@ -863,7 +911,22 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+@@ -883,7 +931,22 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
  
  		if (!device_property_read_u32(dev, "qcom,hsphy-init",
  					      &hsphy_init)) {
@@ -108,5 +108,5 @@ index 0afd7879b..676d183b5 100644
  		}
  	}
 -- 
-2.47.3
+2.43.0
 

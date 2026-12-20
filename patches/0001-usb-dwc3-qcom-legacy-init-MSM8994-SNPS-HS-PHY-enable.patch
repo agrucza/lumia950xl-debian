@@ -1,7 +1,7 @@
-From 7eed6d470653ea36009940715e21ef4d44b4e81c Mon Sep 17 00:00:00 2001
+From 3b29d3214fa346b2c79ccce896c6a9830f508a62 Mon Sep 17 00:00:00 2001
 From: Ankit <ankits@outlook.sg>
 Date: Sun, 20 Dec 2026 14:31:14 +0000
-Subject: [PATCH 1/4] usb: dwc3: qcom-legacy: init MSM8994 SNPS HS PHY, enable
+Subject: [PATCH 1/7] usb: dwc3: qcom-legacy: init MSM8994 SNPS HS PHY, enable
  D+ pull-up
 
 MSM8994/8992 have a Synopsys USB2 PHY controlled through QSCRATCH, with
@@ -22,10 +22,10 @@ Original: https://github.com/ankitsagwekar/linux-talkman]
  1 file changed, 77 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
-index d3fad0fcf..0afd7879b 100644
+index 0661b23c2..c22dd0861 100644
 --- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
 +++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
-@@ -29,6 +29,30 @@
+@@ -30,6 +30,30 @@
  #define UTMI_OTG_VBUS_VALID			BIT(20)
  #define SW_SESSVLD_SEL				BIT(28)
  
@@ -56,7 +56,7 @@ index d3fad0fcf..0afd7879b 100644
  #define QSCRATCH_SS_PHY_CTRL			0x30
  #define LANE0_PWR_PRESENT			BIT(24)
  
-@@ -86,6 +110,7 @@ struct dwc3_qcom {
+@@ -87,6 +111,7 @@ struct dwc3_qcom {
  	struct notifier_block	host_nb;
  
  	enum usb_dr_mode	mode;
@@ -64,7 +64,7 @@ index d3fad0fcf..0afd7879b 100644
  	bool			is_suspended;
  	bool			pm_suspended;
  	struct icc_path		*icc_path_ddr;
-@@ -119,18 +144,58 @@ static inline void dwc3_qcom_clrbits(void __iomem *base, u32 offset, u32 val)
+@@ -120,18 +145,58 @@ static inline void dwc3_qcom_clrbits(void __iomem *base, u32 offset, u32 val)
  static void dwc3_qcom_vbus_override_enable(struct dwc3_qcom *qcom, bool enable)
  {
  	if (enable) {
@@ -125,7 +125,7 @@ index d3fad0fcf..0afd7879b 100644
  static int dwc3_qcom_vbus_notifier(struct notifier_block *nb,
  				   unsigned long event, void *ptr)
  {
-@@ -793,6 +858,16 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+@@ -813,6 +878,16 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
  	if (ignore_pipe_clk)
  		dwc3_qcom_select_utmi_clk(qcom);
  
@@ -143,5 +143,5 @@ index d3fad0fcf..0afd7879b 100644
  	if (ret) {
  		dev_err(dev, "failed to register DWC3 Core, err=%d\n", ret);
 -- 
-2.47.3
+2.43.0
 
