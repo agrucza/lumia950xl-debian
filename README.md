@@ -950,9 +950,12 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | IOMMU (`qcom_iommu`) | ❌ Hard reset during probe (seen with the previous Android4Lumia kernel). Still disabled via `initcall_blacklist`, not retested with this kernel. |
 | Display/GPU (`msm_drm`) | ❌ Hung during probe (previous kernel). Still disabled via `initcall_blacklist`, not retested with this kernel. Console via simplefb works. |
 | Type-C (UC120) | Not needed for USB-A-to-C cables. Not checked with this kernel. |
-| Bluetooth | ❌ QCA chip did not answer (previous kernel). Not rechecked. |
+| Bluetooth | ⚠️ `hci0` is detected with this kernel (it did not answer with the previous one). Scanning and pairing not tested yet. |
 | ADSP / audio | ❌ Firmware missing, sound card deferred (previous kernel). Not rechecked. |
-| CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. There is no CPU temperature sensor reading yet, so the die temperature itself is unknown. |
+| CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
+| Temperature sensors | ✅ `/sys/class/thermal`: one sensor per CPU core (`cpu0-thermal` … `cpu7-thermal`), GPU, eMMC, PMIC, battery and others. `pa-therm1` and `quiet-therm` read -40 °C (not connected). |
+| Battery (fuel gauge) | ✅ `/sys/class/power_supply/battery`: capacity, voltage, current, temperature, with the BV-T4D 3340 mAh profile (`microsoft_bvt4d_3340mah`). Current is negative while discharging (about -0.53 A at idle with display and Wi-Fi on). |
+| Charging (SMBCHG) | ✅ On a wall charger: `qcom-smbchg-usb` `online=1`, battery `Charging` at about +1.35 A; plugging and unplugging are detected within seconds. Not yet tested: charging from a PC port, charging up to full. |
 | CPU frequency | ⚠️ No CPU frequency scaling: the cores run at the clocks the Lumia UEFI sets. A shell loop runs about 25 times slower than on a desktop PC. This kernel has a CPU clock driver (`QCOM_CLK_CPU_MSM8994`) with `cpufreq-dt`, but it is turned off in [8.4](#84-configure): linux-talkman used the same kind of driver on the Lumia 950 and dropped it (changing the A57 clock hangs the phone, A53-only scaling froze under load, small gain). Not tested on the 950 XL. |
 | Clock (RTC) | ⚠️ The PM8994 RTC is detected (`rtc-pm8xxx`) but counts from 1970, so the kernel cannot take the time from it. The Windows-on-Qualcomm offset in the UEFI variable `RTCInfo` (`qcom,uefi-rtc-info`) does not work: the variable does not exist, and Lumia UEFI does not keep UEFI variables across reboots (the counter variable `MTC` reads 1 after every boot). Setting the RTC directly is **not possible**: with `allow-set-time` in the device tree, `hwclock -w` reset the phone instantly, and the RTC was unchanged. Do not add `allow-set-time`. Without it the driver refuses writes before they reach the hardware. Workaround: `systemd-timesyncd`, see [12.3](#123-time-systemd-timesyncd). |
 | Power key | ✅ Clean shutdown. |
@@ -963,10 +966,10 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 ## 15. Hardware bring-up plan
 
 1. Debug channel: framebuffer console ✅, USB networking/SSH ✅
-2. Basics: eMMC/SD ✅, PMIC (PM8994/PMI8994), regulators, RPM, CPU frequency, thermal
+2. Basics: eMMC/SD ✅, 8 cores ✅, thermal sensors ✅, battery gauge ✅, charging ✅ (wall charger), CPU frequency ❌
 3. Display (MDSS/DSI panel), touch (RMI4), GPU (Adreno 430, freedreno), IOMMUs
 4. Wi-Fi ✅, Bluetooth
-5. Charging (SMBCHG), fuel gauge, suspend, Type-C (UC120)
+5. Suspend, charge limit, Type-C (UC120)
 6. Audio (WCD9330, amplifiers)
 7. Modem (MSS remoteproc, rmtfs, QMI, ModemManager)
 8. Camera (CAMSS, IMX230)
