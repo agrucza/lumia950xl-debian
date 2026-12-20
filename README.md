@@ -443,11 +443,20 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build mmo_defconfig
 
 Not enabled: `TYPEC` (so the UC120 Type-C driver `TYPEC_UC120` is not built either).
 
+`mmo_defconfig` limits the kernel to 6 CPU cores (`CONFIG_NR_CPUS=6`); it is shared with the Lumia 950, which has 6. The 950 XL has 8 (4× Cortex-A53, 4× Cortex-A57), and the device tree describes all of them. Raise the limit:
+
+```
+./scripts/config --file ../build/.config --set-val NR_CPUS 8
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
+```
+
 Check:
 
 ```
-grep -E "CONFIG_FB_SIMPLE=|CONFIG_SYSFB_SIMPLEFB=|CONFIG_FRAMEBUFFER_CONSOLE=|CONFIG_PINCTRL_MSM8994=" ../build/.config
+grep -E "CONFIG_FB_SIMPLE=|CONFIG_SYSFB_SIMPLEFB=|CONFIG_FRAMEBUFFER_CONSOLE=|CONFIG_PINCTRL_MSM8994=|CONFIG_NR_CPUS=" ../build/.config
 ```
+
+`CONFIG_NR_CPUS` must be `8`.
 
 ### 8.5 Build
 
@@ -766,7 +775,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | Type-C (UC120) | Driver exists (`drivers/usb/typec/uc120.c`, CC PHY only), but `CONFIG_TYPEC` is off, also in `mmo_defconfig`. Not needed for USB-A-to-C cables. |
 | Bluetooth | ❌ QCA chip does not answer. |
 | ADSP / audio | ❌ Firmware missing, sound card deferred. |
-| CPU cores | ⚠️ 6 of 8 cores online: `mmo_defconfig` sets `CONFIG_NR_CPUS=6` (the config is shared with the Lumia 950, which has 6 cores). The device tree has all 8. Not yet tested with 8. |
+| CPU cores | ✅ All 8 cores online with `CONFIG_NR_CPUS=8` (see [8.4](#84-configure); `mmo_defconfig` has 6). Tested: a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature (`pm8994-thermal`) rose from 47 °C to 56 °C. There is no CPU temperature sensor yet, so the die temperature itself is unknown. |
 | CPU frequency | ⚠️ No CPU frequency scaling: the cores run at the clocks the Lumia UEFI sets. A shell loop runs about 25 times slower than on a desktop PC. linux-talkman tried a CPU clock driver on the Lumia 950 and dropped it (changing the A57 clock hangs the phone, A53-only scaling froze under load, small gain). |
 | Clock | ⚠️ Wrong date and time after every boot (no RTC time, no network time). |
 | Power key | ✅ Clean shutdown. |
