@@ -436,6 +436,8 @@ git log --format='%h %an: %s' -8
 | 0019 | this repo | `hci_qca`: power a ROME without `enable-gpios` through the power sequencer, as for the WCN chips |
 | 0020 | this repo | Lumia device tree (`octagon.dtsi`): Bluetooth power, sleep clock and BT_EN through `wcn_pmu`. Before, Bluetooth's first power-on always timed out because only the WLAN side switched the module LDO on |
 | 0021 | this repo | GPU SMMU (`qcom_iommu`): do not power the SMMU before the GPU rails are on (they are switched on when the GPU is first opened). Before, every resume at boot tried to start the GFX3D clock and logged `oxili_gfx3d_clk status stuck at 'off'` with a backtrace (6 times per boot) |
+| 0022 | this repo | Display (`mdp5`): restore the MDSS secure configuration (`restore_sec_cfg`, device 1) every time the MDSS power domain powers up, as the vendor kernel of the Nexus 6P (same SoC) does from its GDSC notifier and Windows does on every power-up of the display. When the display is turned off, the power domain switches off and the configuration is lost; the next access to the display SMMU then crashed the kernel (`synchronous external abort` in `qcom_iommu_program_ctx`) |
+| 0023 | this repo | Display (`msm`): do not touch the hardware for screens that are off (as `drm_atomic_helper_commit_tail_rpm()`). Before, every console update while the display was off powered the display hardware up and waited in vain for the panel (`pp done time out`, about eight times a second) |
 
 0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL. 0006 and 0007 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -1070,6 +1072,17 @@ sudo dmesg | grep -i -E "context fault|unhandled"
 sudo dmesg | grep "fsr=" | grep -v "fsr=00000000"
 ```
 
+**Turning the display off and on** *(needs patches 0022 and 0023)*. `setterm --blank force` blanks the console until it is explicitly unblanked (key presses do not wake it):
+
+```
+sudo sh -c 'TERM=linux setterm --blank force </dev/tty1 >/dev/tty1'
+sleep 10
+sudo sh -c 'TERM=linux setterm --blank poke </dev/tty1 >/dev/tty1'
+sudo dmesg | grep -c "pp done time out"
+```
+
+Expected: the display stays black for 10 seconds and comes back with the console, and the count is `0`. While the display is off, the display hardware is powered down; it is powered up again, including the TrustZone restore of its secure configuration, only when the display is turned on. (`echo 4 > /sys/class/graphics/fb0/blank` works as well, but any key event, e.g. from the power or volume keys, turns the console back on.)
+
 ### 12.7 Bluetooth
 
 *(needs patches 0017-0020 and Bluetooth as modules, see [8.4](#84-configure))*
@@ -1228,7 +1241,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving is off** (`wifi.powersave = 2`): with it on, the firmware fetches buffered frames only about once a second (pings 150-800 ms); it would save about 100 mA. Cause open, see [12.5](#125-wi-fi). Notes: it uses the phone's own board data (patch 0016 and `board-2.bin`, see [12.5](#125-wi-fi)); the phone's own MAC address comes from the DPP partition (see [12.5](#125-wi-fi)). |
 | USB: cable unplug not noticed | ⚠️ After unplugging, `usb0` stays `UP,LOWER_UP` and its routes stay. Probably because the glue driver forces "VBUS valid" in `HS_PHY_CTRL` (needed to start the controller), so the controller never sees VBUS go away *(unverified)*. Effect so far: see the DNS note in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005). |
 | IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0009). The GPU SMMU starts only once the GPU is first used (patch 0021); before that it logged `oxili_gfx3d_clk status stuck at 'off'` warnings at every boot. |
-| Display (`msm`) | ✅ With patches 0008-0015, loaded at boot ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. |
+| Display (`msm`) | ✅ With patches 0008-0015, loaded at boot ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. Turning the display off and on works with 0022 and 0023 (tested several times, also together with the GPU). |
 | Display: boot console stops updating | ✅ Fixed by patch 0014. The display SMMU probes before the boot framebuffer and switched the MDSS AHB/AXI clocks off when it went idle, so the panel sometimes froze (half or whole screen) before `msm` was loaded. |
 | Type-C (UC120) | Not needed for USB-A-to-C cables. Not checked with this kernel. |
 | Bluetooth | ✅ With patches 0017-0020: `hci0` comes up on the first try, loads its firmware and uses the phone's own address from the DPP; scanning (BR/EDR and LE) and pairing work ([12.7](#127-bluetooth)). Tested: pairing with a phone (Secure Simple Pairing). Audio over Bluetooth not tested (no sound card yet). ⚠️ Seen once: after the firmware setup the controller did not answer the next `HCI_Reset` (`Bluetooth: hci0: Opcode 0x0c03 failed: -110`), so there was no controller (`btmgmt info`: `Index list with 0 items`); after a reboot it worked. Cause unknown. |

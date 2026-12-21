@@ -1,0 +1,132 @@
+From 1bb6d374809671e200a2986bab72bf68e8ea450a Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 20:45:21 +0000
+Subject: [PATCH] drm/msm: leave the hardware alone for CRTCs that are off
+
+msm_atomic_commit_tail() powered the display up, wrote the planes,
+flushed and waited for every CRTC in a commit, active or not. With the
+display blanked, every fbdev damage or cursor commit therefore powered
+the MDSS up (on MSM8994 including a TZ restore of its secure
+configuration), programmed planes on the stopped pipe and waited 60 ms
+for a ping-pong done that never comes on a command mode panel:
+
+  msm_mdp fd901000.mdp: pp done time out, lm=0/1 seen=00000000 mask=00000300 status=00000000
+
+about eight times a second. The commit that turns a CRTC on or off
+also waited for a ping-pong done of the CRTC that is off.
+
+Do what drm_atomic_helper_commit_tail_rpm() does for runtime PM
+hardware: write planes only on CRTCs that are active after the commit
+(DRM_PLANE_COMMIT_ACTIVE_ONLY), and skip the hardware entirely when no
+CRTC of the commit is active before or after it. Such commits carry no
+event, since drm_atomic_crtc_check() rejects events on inactive CRTCs;
+a CRTC that is turned off sends its event from its atomic_disable.
+Wait for earlier flushes only on CRTCs that were active, and flush and
+wait only on CRTCs that are active after the commit.
+---
+ drivers/gpu/drm/msm/msm_atomic.c | 53 ++++++++++++++++++++++++++++----
+ 1 file changed, 47 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/msm_atomic.c b/drivers/gpu/drm/msm/msm_atomic.c
+index a8babf1db..24022f126 100644
+--- a/drivers/gpu/drm/msm/msm_atomic.c
++++ b/drivers/gpu/drm/msm/msm_atomic.c
+@@ -181,6 +181,25 @@ static unsigned get_crtc_mask(struct drm_atomic_commit *state)
+ 	return mask;
+ }
+ 
++/*
++ * CRTCs that are active before (@old) or after (!@old) this commit. Only
++ * those have anything in the hardware to wait for or to flush.
++ */
++static unsigned get_active_crtc_mask(struct drm_atomic_commit *state, bool old)
++{
++	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
++	struct drm_crtc *crtc;
++	unsigned i, mask = 0;
++
++	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
++				      new_crtc_state, i) {
++		if (old ? old_crtc_state->active : new_crtc_state->active)
++			mask |= drm_crtc_mask(crtc);
++	}
++
++	return mask;
++}
++
+ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
+ {
+ 	struct msm_drm_private *priv = dev->dev_private;
+@@ -217,19 +236,34 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	struct msm_kms *kms = priv->kms;
+ 	struct drm_crtc *async_crtc = NULL;
+ 	unsigned crtc_mask = get_crtc_mask(state);
++	unsigned old_active_mask = get_active_crtc_mask(state, true);
++	unsigned new_active_mask = get_active_crtc_mask(state, false);
+ 	bool async = can_do_async(state, &async_crtc);
+ 
+ 	trace_msm_atomic_commit_tail_start(async, crtc_mask);
+ 
++	/*
++	 * No CRTC of this commit is active before or after it, e.g. fbdev
++	 * damage while the display is blanked: nothing reaches the
++	 * hardware, so do not power it up for it. Such commits carry no
++	 * event (drm_atomic_crtc_check() rejects events on inactive CRTCs).
++	 */
++	if (!(old_active_mask | new_active_mask)) {
++		drm_atomic_helper_commit_hw_done(state);
++		drm_atomic_helper_cleanup_planes(dev, state);
++		trace_msm_atomic_commit_tail_finish(async, crtc_mask);
++		return;
++	}
++
+ 	kms->funcs->enable_commit(kms);
+ 
+ 	/*
+ 	 * Ensure any previous (potentially async) commit has
+-	 * completed:
++	 * completed; only a CRTC that was active can have one:
+ 	 */
+ 	lock_crtcs(kms, crtc_mask);
+ 	trace_msm_atomic_wait_flush_start(crtc_mask);
+-	kms->funcs->wait_flush(kms, crtc_mask);
++	kms->funcs->wait_flush(kms, crtc_mask & old_active_mask);
+ 	trace_msm_atomic_wait_flush_finish(crtc_mask);
+ 
+ 	atomic_set(&kms->fault_snapshot_capture, 0);
+@@ -245,7 +279,13 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	 * Push atomic updates down to hardware:
+ 	 */
+ 	drm_atomic_helper_commit_modeset_disables(dev, state);
+-	drm_atomic_helper_commit_planes(dev, state, 0);
++	/*
++	 * Planes of CRTCs that are off after this commit are not written:
++	 * the CRTC is powered down, and its disable has stopped the pipe
++	 * (same as drm_atomic_helper_commit_tail_rpm()).
++	 */
++	drm_atomic_helper_commit_planes(dev, state,
++					DRM_PLANE_COMMIT_ACTIVE_ONLY);
+ 	drm_atomic_helper_commit_modeset_enables(dev, state);
+ 
+ 	if (async) {
+@@ -301,13 +341,14 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	 * Flush hardware updates:
+ 	 */
+ 	trace_msm_atomic_flush_commit(crtc_mask);
+-	kms->funcs->flush_commit(kms, crtc_mask);
++	kms->funcs->flush_commit(kms, crtc_mask & new_active_mask);
+ 	unlock_crtcs(kms, crtc_mask);
+ 	/*
+-	 * Wait for flush to complete:
++	 * Wait for flush to complete (nothing was flushed on a CRTC that
++	 * is off now):
+ 	 */
+ 	trace_msm_atomic_wait_flush_start(crtc_mask);
+-	kms->funcs->wait_flush(kms, crtc_mask);
++	kms->funcs->wait_flush(kms, crtc_mask & new_active_mask);
+ 	trace_msm_atomic_wait_flush_finish(crtc_mask);
+ 
+ 	vblank_put(kms, crtc_mask);
+-- 
+2.43.0
+

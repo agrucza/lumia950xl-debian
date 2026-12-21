@@ -1,0 +1,193 @@
+From 1ce369cb7e1e5bd1bf844a97b5df59dd5210bef3 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 20:19:53 +0000
+Subject: [PATCH] drm/msm/mdp5: restore the MSM8994 MDSS secure config whenever
+ the GDSC powers up
+
+When the MDSS GDSC powers off (display blanked), the MDSS loses the
+secure configuration TZ keeps for it. The next MDP runtime resume then
+takes a synchronous external abort in the MDP SMMU context programming
+(qcom_iommu_resume() -> qcom_iommu_program_ctx()), and with that
+skipped, an asynchronous SError on the following commit flush, because
+restore_sec_cfg(MDSS) only ran in mdp5_dsi_link_up(), long after the
+first MDSS access.
+
+Both references restore it right when the display power comes back,
+before any register access: the 3.10 vendor kernel for MSM8994 from a
+GDSC regulator notifier with the MDSS AHB, AXI and core clocks on
+(mdss_mdp_gdsc_notifier_call()), Windows (qcdxkm8994.sys) on every
+power-up of its display power components.
+
+Do the same: watch the MDSS GDSC through a genpd notifier and on
+GENPD_NOTIFY_ON enable the AHB, AXI and core clocks, issue
+restore_sec_cfg(MDSS) and drop the clocks again. mdp5_dsi_link_up()
+now only restores it for the display the firmware left running, whose
+GDSC has not cycled since boot.
+---
+ drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c | 85 +++++++++++++++++++++---
+ drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h |  9 +++
+ 2 files changed, 86 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+index 225c51996..9e14dc005 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+@@ -11,6 +11,7 @@
+ #include <linux/of.h>
+ #include <linux/of_irq.h>
+ #include <linux/of_platform.h>
++#include <linux/pm_domain.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/soc/qcom/smd-rpm.h>
+ 
+@@ -40,6 +41,50 @@ void qcom_iommu_mdp_kickoff_done(struct device *master);
+  */
+ #define MDP5_SCM_MDSS_DEV_ID	1
+ 
++/*
++ * MSM8994: when the MDSS GDSC powers off, the MDSS loses the secure
++ * configuration TZ keeps for it (MDP SMMU), and every access to the MDP
++ * SMMU or the fetch path takes an external abort until restore_sec_cfg
++ * runs again. As the 3.10 vendor kernel does (mdss_mdp_gdsc_notifier_call()
++ * in mdss_mdp.c), restore it as soon as the GDSC is back on, with the
++ * MDSS AHB, AXI and core clocks running, before any MDSS register access.
++ * Windows (qcdxkm8994.sys) likewise restores it on every power-up of the
++ * display.
++ */
++static int mdp5_mdss_gdsc_notify(struct notifier_block *nb,
++				 unsigned long action, void *data)
++{
++	struct mdp5_kms *mdp5_kms =
++		container_of(nb, struct mdp5_kms, mdss_gdsc_nb);
++	int ret;
++
++	switch (action) {
++	case GENPD_NOTIFY_ON:
++		clk_prepare_enable(mdp5_kms->ahb_clk);
++		clk_prepare_enable(mdp5_kms->axi_clk);
++		clk_prepare_enable(mdp5_kms->core_clk);
++
++		ret = qcom_scm_restore_sec_cfg(MDP5_SCM_MDSS_DEV_ID, 0);
++		if (ret)
++			dev_err(&mdp5_kms->pdev->dev,
++				"restore_sec_cfg(mdss) after GDSC on failed: %d\n",
++				ret);
++		WRITE_ONCE(mdp5_kms->sec_cfg_restored, !ret);
++
++		clk_disable_unprepare(mdp5_kms->core_clk);
++		clk_disable_unprepare(mdp5_kms->axi_clk);
++		clk_disable_unprepare(mdp5_kms->ahb_clk);
++		break;
++	case GENPD_NOTIFY_OFF:
++		WRITE_ONCE(mdp5_kms->sec_cfg_restored, false);
++		break;
++	default:
++		break;
++	}
++
++	return NOTIFY_OK;
++}
++
+ /*
+  * 3.10 msm8994-mdss.dtsi xin-id + vbif-qos-rt-setting. Written by
+  * mdss_mdp_qos_vbif_remapper_setup on every pipe; mdp5 never did.
+@@ -714,12 +759,11 @@ static void mdp5_kms_destroy(struct msm_kms *kms)
+  * MSM8994 (Lumia 950 XL): until TZ restores the MDSS secure config
+  * (restore_sec_cfg, device 1), the MDP SMMU passes the stream through
+  * untranslated, so every MDSS DMA (DSI command buffer, scanout) reads
+- * its IOVA as a physical address. TZ resets the SoC if the call comes
+- * before the DSI link clocks run, e.g. in mdp5_hw_reset_after_pc().
+- * Windows (qcdxkm8994.sys) issues it with the whole display component
+- * powered. The DSI manager calls this after powering the DSI host(s)
+- * and before the first command DMA. TZ may rewrite SMMU state, so
+- * reprogram the context bank afterwards.
++ * its IOVA as a physical address. After a GDSC power-up
++ * mdp5_mdss_gdsc_notify() has restored it already; the display the
++ * firmware left running (GDSC on since boot) gets it here, once the
++ * DSI host(s) run and before the first command DMA. TZ may rewrite
++ * SMMU state, so reprogram the context bank afterwards.
+  */
+ static void mdp5_dsi_link_up(struct msm_kms *kms)
+ {
+@@ -731,6 +775,14 @@ static void mdp5_dsi_link_up(struct msm_kms *kms)
+ 	    !qcom_iommu_mdp_sec_cfg_by_master(dev))
+ 		return;
+ 
++	/*
++	 * Restored by mdp5_mdss_gdsc_notify() when the GDSC came up. Only
++	 * the display the firmware left running (GDSC never cycled since
++	 * boot) still needs it here.
++	 */
++	if (READ_ONCE(mdp5_kms->sec_cfg_restored))
++		return;
++
+ 	ret = pm_runtime_resume_and_get(dev);
+ 	if (ret < 0) {
+ 		DRM_DEV_ERROR(dev, "cannot power MDP for restore_sec_cfg: %d\n", ret);
+@@ -738,10 +790,12 @@ static void mdp5_dsi_link_up(struct msm_kms *kms)
+ 	}
+ 
+ 	ret = qcom_scm_restore_sec_cfg(MDP5_SCM_MDSS_DEV_ID, 0);
+-	if (ret)
++	if (ret) {
+ 		DRM_DEV_ERROR(dev, "restore_sec_cfg(mdss) failed: %d\n", ret);
+-	else
++	} else {
++		WRITE_ONCE(mdp5_kms->sec_cfg_restored, true);
+ 		qcom_iommu_restore_ctx_after_pc(dev);
++	}
+ 
+ 	pm_runtime_put(dev);
+ }
+@@ -1188,6 +1242,8 @@ static int mdp5_kms_init(struct drm_device *dev)
+ 
+ static void mdp5_destroy(struct mdp5_kms *mdp5_kms)
+ {
++	if (mdp5_kms->mdss_gdsc_nb_registered)
++		dev_pm_genpd_remove_notifier(mdp5_kms->pdev->dev.parent);
+ 	if (mdp5_kms->rpm_enabled)
+ 		pm_runtime_disable(&mdp5_kms->pdev->dev);
+ 	dev_pm_domain_detach_list(mdp5_kms->pd_list);
+@@ -1364,6 +1420,19 @@ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev)
+ 	pm_runtime_enable(&pdev->dev);
+ 	mdp5_kms->rpm_enabled = true;
+ 
++	if (qcom_scm_restore_sec_cfg_available() &&
++	    qcom_iommu_mdp_sec_cfg_by_master(&pdev->dev)) {
++		mdp5_kms->mdss_gdsc_nb.notifier_call = mdp5_mdss_gdsc_notify;
++		ret = dev_pm_genpd_add_notifier(pdev->dev.parent,
++						&mdp5_kms->mdss_gdsc_nb);
++		if (ret) {
++			DRM_DEV_ERROR(&pdev->dev,
++				      "cannot watch the MDSS GDSC: %d\n", ret);
++			goto fail;
++		}
++		mdp5_kms->mdss_gdsc_nb_registered = true;
++	}
++
+ 	read_mdp_hw_revision(mdp5_kms, &major, &minor);
+ 
+ 	mdp5_kms->cfg = mdp5_cfg_init(mdp5_kms, major, minor);
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
+index 050b02d9a..af675cb7f 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
+@@ -81,6 +81,15 @@ struct mdp5_kms {
+ 	bool rpm_enabled;
+ 	struct dev_pm_domain_list *pd_list;
+ 
++	/*
++	 * MSM8994: watches the MDSS GDSC to restore the TZ secure config
++	 * of the MDSS after every power-up (see mdp5_mdss_gdsc_notify()).
++	 */
++	struct notifier_block mdss_gdsc_nb;
++	bool mdss_gdsc_nb_registered;
++	/* secure config restored since the MDSS GDSC last powered up */
++	bool sec_cfg_restored;
++
+ 	struct mdp_irq error_handler;
+ 
+ 	int enable_count;
+-- 
+2.43.0
+
