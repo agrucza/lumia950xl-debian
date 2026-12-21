@@ -13,7 +13,7 @@ Everything marked *(untested)* is planned but not yet verified on real hardware.
 | `README.md` | This guide |
 | `patches/` | Kernel patches, applied with `git am` on top of the tested kernel commit (see [step 8](#8-build-the-kernel)) |
 
-The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They keep their original authors in the `From:` header: 0001-0003 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0004 and 0005 are from this repo (device tree for the Lumia 950 XL), 0006 and 0007 are PCIe fixes from linux-talkman, 0008-0015 are from this repo (display). You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
+The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They keep their original authors in the `From:` header: 0001-0003 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0004 and 0005 are from this repo (device tree for the Lumia 950 XL), 0006 and 0007 are PCIe fixes from linux-talkman, 0008-0015 are from this repo (display), 0016 is from this repo (Wi-Fi board data). You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
 
 Tested on: Lumia 950 XL **RM-1085** (single SIM). The dual-SIM RM-1116 should behave the same but has not been tested.
 
@@ -430,6 +430,7 @@ git log --format='%h %an: %s' -8
 | 0013 | this repo | DSI PLL (20 nm): take over the PLL the UEFI left running (port of `pll_20nm_vco_handoff()` from the 3.10 vendor kernel), so the clock framework's counts match when the boot framebuffer hands over to `msm` |
 | 0014 | this repo | Clock controller: hold the display bus and core clocks the UEFI left on (MDSS AHB/AXI, MMSS_MISC_AHB, MDP, VSYNC) until all consumers have bound, so the display SMMU probe does not switch them off under the boot framebuffer. The DSI link clocks (byte, pixel, escape) are left to `msm`, which must reprogram them while they are off |
 | 0015 | this repo | DSI: keep the DSI interrupt sources masked while the host IRQ is still off. Link errors latched during the takeover otherwise caused an interrupt storm in the MDSS interrupt handler (about 1 in 4 takeovers: green stripes, system hang) |
+| 0016 | this repo | Lumia 950 XL device tree: describe the Wi-Fi chip with `qcom,calibration-variant = "MS_Lumia_950XL"`, so ath10k can load the phone's own board data ([12.5](#125-wi-fi)) |
 
 0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL. 0006 and 0007 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -902,6 +903,47 @@ sudo update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstrea
 
 After the next boot, `sudo dmesg | grep regulatory` must not show `loaded regulatory.db is malformed or signature is missing/invalid`. Without it, only the restrictive world rules apply.
 
+**Board data.** The QCA6174 reports no PCI subsystem IDs and has no board ID in its OTP, so `board-2.bin` from `firmware-atheros` has no entry for it, and ath10k falls back to the generic `board.bin`. The board data the phone was designed with is `bdwlan30.bin` from the Windows driver (8124 bytes, customer field `RM1085…`). It is not in this repository, because it is part of Microsoft's/Qualcomm's driver: take it from your own phone's MainOS partition. Patch 0016 gives the chip the variant `MS_Lumia_950XL`; a small `board-2.bin` with one entry under that name goes to `/lib/firmware/updates/`, which the firmware loader searches before `/lib/firmware`, so the package's files stay untouched.
+
+On the PC, with the full eMMC image from [3.3](#33-full-emmc-backup-linux). Find the MainOS partition (`PARTLABEL` `MainOS`) and mount it read-only:
+
+```
+sudo losetup -r -P -f --show cityman-<IMEI>-stock-unlocked-<date>.img
+lsblk -o NAME,SIZE,PARTLABEL /dev/loopN
+mkdir /tmp/lumia-bd /tmp/lumia-bd/mainos
+sudo mount -o ro /dev/loopNpM /tmp/lumia-bd/mainos
+```
+
+(`loopN` is the device `losetup` printed, `pM` the MainOS partition from `lsblk`.) Build `board-2.bin` with `ath10k-bdencoder` from qca-swiss-army-knife:
+
+```
+cd /tmp/lumia-bd
+git clone -q --depth 1 https://github.com/qca/qca-swiss-army-knife.git
+cp mainos/Windows/System32/Drivers/bdwlan30.bin .
+printf '[\n    {"names": ["bus=pci,vendor=168c,device=003e,subsystem-vendor=0000,subsystem-device=0000,variant=MS_Lumia_950XL"], "data": "bdwlan30.bin"}\n]\n' > board-2.json
+python3 qca-swiss-army-knife/tools/scripts/ath10k/ath10k-bdencoder -c board-2.json -o board-2.bin
+python3 qca-swiss-army-knife/tools/scripts/ath10k/ath10k-bdencoder -i board-2.bin
+```
+
+Expected: one board, `BoardLength[0]: 8124`, `BoardCRC32[0]: 0385862e`. Copy it to the phone, then clean up on the PC:
+
+```
+scp board-2.bin <user>@172.16.42.1:~/
+cd ~
+sudo umount /tmp/lumia-bd/mainos
+sudo losetup -d /dev/loopN
+rm -rf /tmp/lumia-bd
+```
+
+On the phone:
+
+```
+sudo mkdir -p /lib/firmware/updates/ath10k/QCA6174/hw3.0
+sudo mv ~/board-2.bin /lib/firmware/updates/ath10k/QCA6174/hw3.0/board-2.bin
+```
+
+After the next boot, `sudo dmesg | grep board_file` shows `board_file api 2` (the CRC there is the one of the whole `board-2.bin`, not of the board data) and no `failed to fetch board data` line before it.
+
 **NetworkManager.** First tell it to leave `usb0` alone, *before* installing it: it starts right after installation and would otherwise take over `usb0` and break the USB connection.
 
 ```
@@ -1028,7 +1070,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | USB: controller does not start at boot | ⚠️ Workaround. After the gadget is bound at boot, the UDC stays `not attached` (`DCTL.RUN_STOP = 0`), although runtime PM is off for the controller. `echo disconnect`, then `echo connect` to `/sys/class/udc/f9200000.usb/soft_connect` starts it; the gadget script does this. Cause unknown. |
 | USB: SSH extremely slow (fixed) | ✅ Fixed by patch 0005. Symptom: an SSH login took 50 s to 3 min, while `ping` was fast. A capture (`tcpdump`) showed that packets written by programs (sshd) stuck on the phone until the PC sent something again, often a TCP retransmission seconds later. Cause: the phone advertised USB2 LPM (Link Power Management), the PC put the idle link to sleep, and the phone did not wake it up. Proof: `echo n \| sudo tee /sys/bus/usb/devices/<port>/power/usb2_hardware_lpm` on the PC made the login take seconds. Patch 0005 stops the phone from advertising LPM, so no setting on the PC is needed. |
 | Flash mode via Volume Up | Phone shows up as `QUALCOMM MSM DEVICE` (`USB\VID_045E&PID_062A`) without a matching driver on Windows 11, WPinternals does not detect it. Keep Windows 10 Mobile as the default boot entry and use WPinternals from there. |
-| Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving must be off** (`wifi.powersave = 2`): with it on, broadcasts such as ARP requests are lost and pings take 300-1000 ms. Notes: the chip has no subsystem ID, so `board-2.bin` has no entry for it and the generic board file is used; the MAC address `00:03:7f:50:00:01` looks like a driver default, not a per-device address, so two such phones in one network may clash *(unverified)*. |
+| Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving must be off** (`wifi.powersave = 2`): with it on, broadcasts such as ARP requests are lost and pings take 300-1000 ms. Notes: it uses the phone's own board data (patch 0016 and `board-2.bin`, see [12.5](#125-wi-fi)); the MAC address `00:03:7f:50:00:01` looks like a driver default, not a per-device address, so two such phones in one network may clash *(unverified)*. |
 | USB: cable unplug not noticed | ⚠️ After unplugging, `usb0` stays `UP,LOWER_UP` and its routes stay. Probably because the glue driver forces "VBUS valid" in `HS_PHY_CTRL` (needed to start the controller), so the controller never sees VBUS go away *(unverified)*. Effect so far: see the DNS note in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005). |
 | IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0009). The GPU SMMU logs `oxili_gfx3d_clk status stuck at 'off'` warnings at probe; GPU not tested yet. |
 | Display (`msm`) | ✅ With patches 0008-0015, loaded at boot ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. |

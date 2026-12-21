@@ -1,0 +1,54 @@
+From d2a193193fc38351486cf9d98ccb198720a3d5aa Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 15:53:38 +0000
+Subject: [PATCH] arm64: dts: qcom: msm8994-cityman: describe the Wi-Fi with
+ its board data variant
+
+The QCA6174 hw3.2 on the Lumia 950 XL reports no PCI subsystem IDs
+(sub 0000:0000) and has no board ID in OTP (bmi_id N/A). ath10k
+therefore finds no entry in board-2.bin and falls back to the generic
+board.bin from linux-firmware instead of the board data the phone was
+designed with (bdwlan30.bin of the Windows driver, customer field
+"RM1085HW1520...").
+
+Describe the device under the root port and give it a
+qcom,calibration-variant, so ath10k looks up
+"bus=pci,vendor=168c,device=003e,subsystem-vendor=0000,
+subsystem-device=0000,variant=MS_Lumia_950XL" (at most 15
+characters: ath10k builds the PCI board name in a 100-byte buffer). Without a
+matching board-2.bin entry it still falls back as before.
+
+Signed-off-by: agrucza <a.grucza@gmx.net>
+---
+ .../qcom/msm8994-msft-lumia-octagon-cityman.dts   | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+index 49bacd4be..a3344c217 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+@@ -522,6 +522,21 @@ &pcie1 {
+ 	 */
+ 	pcie@0 {
+ 		reset-gpios = <&tlmm 35 GPIO_ACTIVE_LOW>;
++
++		/*
++		 * QCA6174 hw3.2. It reports no PCI subsystem IDs and has no
++		 * board ID in OTP, so ath10k can only tell it apart from other
++		 * QCA6174 designs by this variant; it then picks the Lumia 950
++		 * XL board data (bdwlan30.bin of the Windows driver) from
++		 * board-2.bin. Keep the variant at 15 characters or less:
++		 * ath10k builds the PCI board name in a 100-byte buffer, and
++		 * the fixed part takes 84 of them.
++		 */
++		wifi@0 {
++			compatible = "pci168c,3e";
++			reg = <0x10000 0x0 0x0 0x0 0x0>;
++			qcom,calibration-variant = "MS_Lumia_950XL";
++		};
+ 	};
+ };
+ 
+-- 
+2.43.0
+
