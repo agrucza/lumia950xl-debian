@@ -1,0 +1,150 @@
+From 9a52caddc16035c1d91935828b045cc5b450af1a Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 10:29:47 +0000
+Subject: [PATCH 11/12] drm/msm/mdp5: take over the firmware display before the
+ boot framebuffer goes
+
+msm_drm_kms_init() removes the boot framebuffer before mdp5_kms_init()
+stops the pipeline the firmware left running. If the boot framebuffer
+held the MDSS clocks and power domain, they can drop in between while
+the MDP is still fetching. On the Lumia 950 XL (UEFI command mode with
+autorefresh) the MDP SMMU's runtime suspend then gates AHB/AXI mid-fetch
+and the SoC hangs.
+
+Hold the MDSS (parent runtime PM) and the MDP AHB, AXI, core and vsync
+clocks from probe, which runs before the boot framebuffer is removed,
+and release them in mdp5_kms_init() once the firmware pipeline is
+stopped. Stopping it now also turns off command mode autorefresh on
+every ping-pong, the command mode counterpart of the INTF timing engine
+disable already done there.
+---
+ drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c | 82 ++++++++++++++++++++++++
+ drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h |  3 +
+ 2 files changed, 85 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+index 5121913f7..225c51996 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+@@ -1039,6 +1039,72 @@ static int get_clk(struct platform_device *pdev, struct clk **clkp,
+ 	return 0;
+ }
+ 
++/*
++ * The firmware may leave the display pipeline scanning out of the boot
++ * framebuffer; on MSM8994 Lumias the UEFI runs the panel in DSI command
++ * mode with autorefresh, so the MDP fetches continuously. The boot
++ * framebuffer (simple-framebuffer) holds the MDSS clocks and power domain
++ * until msm_drm_kms_init() removes it, which happens before
++ * mdp5_kms_init() has stopped that pipeline. If the clocks drop in
++ * between (e.g. because the MDP SMMU is runtime suspended), the MDP loses
++ * them mid-fetch and the bus hangs. Take them over at probe, before the
++ * boot framebuffer is removed, and release them once the firmware
++ * pipeline is stopped.
++ */
++static int mdp5_fw_display_hold(struct mdp5_kms *mdp5_kms)
++{
++	struct device *mdss = mdp5_kms->pdev->dev.parent;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(mdss);
++	if (ret < 0)
++		return ret;
++
++	ret = clk_prepare_enable(mdp5_kms->ahb_clk);
++	if (ret)
++		goto err_rpm;
++	ret = clk_prepare_enable(mdp5_kms->axi_clk);
++	if (ret)
++		goto err_ahb;
++	ret = clk_prepare_enable(mdp5_kms->core_clk);
++	if (ret)
++		goto err_axi;
++	ret = clk_prepare_enable(mdp5_kms->vsync_clk);
++	if (ret)
++		goto err_core;
++
++	mdp5_kms->fw_display_held = true;
++	return 0;
++
++err_core:
++	clk_disable_unprepare(mdp5_kms->core_clk);
++err_axi:
++	clk_disable_unprepare(mdp5_kms->axi_clk);
++err_ahb:
++	clk_disable_unprepare(mdp5_kms->ahb_clk);
++err_rpm:
++	pm_runtime_put(mdss);
++	return ret;
++}
++
++static void mdp5_fw_display_release(struct mdp5_kms *mdp5_kms)
++{
++	if (!mdp5_kms->fw_display_held)
++		return;
++
++	clk_disable_unprepare(mdp5_kms->vsync_clk);
++	clk_disable_unprepare(mdp5_kms->core_clk);
++	clk_disable_unprepare(mdp5_kms->axi_clk);
++	clk_disable_unprepare(mdp5_kms->ahb_clk);
++	pm_runtime_put(mdp5_kms->pdev->dev.parent);
++	mdp5_kms->fw_display_held = false;
++}
++
++static void mdp5_fw_display_release_action(void *data)
++{
++	mdp5_fw_display_release(data);
++}
++
+ static int mdp5_init(struct platform_device *pdev, struct drm_device *dev);
+ 
+ static int mdp5_kms_init(struct drm_device *dev)
+@@ -1080,8 +1146,14 @@ static int mdp5_kms_init(struct drm_device *dev)
+ 
+ 		mdp5_write(mdp5_kms, REG_MDP5_INTF_FRAME_LINE_COUNT_EN(i), 0x3);
+ 	}
++	/* command mode equivalent: stop autorefresh on every ping-pong */
++	for (i = 0; i < config->hw->pp.count; i++)
++		mdp5_write(mdp5_kms, REG_MDP5_PP_AUTOREFRESH_CONFIG(i), 0);
+ 	mdelay(16);
+ 
++	/* the firmware pipeline is stopped; its resources may drop now */
++	mdp5_fw_display_release(mdp5_kms);
++
+ 	vm = msm_kms_init_vm(mdp5_kms->dev, pdev->dev.parent);
+ 	if (IS_ERR(vm)) {
+ 		ret = PTR_ERR(vm);
+@@ -1438,6 +1510,16 @@ static int mdp5_dev_probe(struct platform_device *pdev)
+ 	get_clk(pdev, &mdp5_kms->tbu_clk, "tbu", false);
+ 	get_clk(pdev, &mdp5_kms->tbu_rt_clk, "tbu_rt", false);
+ 
++	ret = mdp5_fw_display_hold(mdp5_kms);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "cannot hold the firmware display\n");
++	ret = devm_add_action_or_reset(&pdev->dev,
++				       mdp5_fw_display_release_action,
++				       mdp5_kms);
++	if (ret)
++		return ret;
++
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+ 		return dev_err_probe(&pdev->dev, irq, "failed to get irq\n");
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
+index 6500f59fd..050b02d9a 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.h
+@@ -61,6 +61,9 @@ struct mdp5_kms {
+ 	struct clk *tbu_rt_clk;
+ 	struct clk *vsync_clk;
+ 
++	/* clocks + MDSS held from probe until the firmware display is stopped */
++	bool fw_display_held;
++
+ 	/*
+ 	 * 3.10 msm-bus num-paths = 2 (masters 22/23). Re-vote after
+ 	 * GDSC; probe-time icc_set_bw is not enough once RPM drops
+-- 
+2.43.0
+

@@ -1,0 +1,49 @@
+From 3927dfb5cda65dc65e40085e5ab3be04d35ddbb5 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 10:38:45 +0000
+Subject: [PATCH 12/12] clk: qcom: mmcc-msm8994: keep MDSS_GDSC on until
+ sync_state on MSM8994
+
+The Lumia 950 XL UEFI leaves the display pipeline scanning out of its
+boot framebuffer (DSI command mode with autorefresh). With
+GENPD_FLAG_NO_STAY_ON, genpd powers MDSS_GDSC off as soon as its first
+consumer, the MDP SMMU, runtime suspends after probe. That happens
+before the boot framebuffer has claimed the domain, so the MDSS and the
+DSI PLL lose power under the running pipeline: the picture is gone and
+the byte/pclk branches can no longer be enabled (-EBUSY).
+
+Drop the flag for the MSM8994 MDSS_GDSC, so genpd keeps the domain on
+until sync_state, i.e. until msm has bound and taken the pipeline over.
+Idle power collapse afterwards is unchanged. MSM8992 keeps the flag.
+---
+ drivers/clk/qcom/mmcc-msm8994.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/clk/qcom/mmcc-msm8994.c b/drivers/clk/qcom/mmcc-msm8994.c
+index 7b165f348..6e7c120cc 100644
+--- a/drivers/clk/qcom/mmcc-msm8994.c
++++ b/drivers/clk/qcom/mmcc-msm8994.c
+@@ -2330,6 +2330,12 @@ static struct gdsc mdss_gdsc = {
+  * phyreset 0x108) before MDSS GDSC off. Cityman idle PC does
+  * that on LP2 blank. Leave GDSC off-capable; core_power_ctrl
+  * keeps it on only if clamp failed (driver skip of clk-off).
++ *
++ * No GENPD_FLAG_NO_STAY_ON: the UEFI leaves the display pipeline
++ * scanning out (command mode autorefresh). The domain has to stay
++ * on until sync_state, i.e. until msm has bound and taken the
++ * pipeline over; otherwise the first consumer to runtime suspend
++ * (the MDP SMMU) powers the MDSS off under it.
+  */
+ static struct gdsc mdss_gdsc_8994 = {
+ 	.gdscr = 0x2304,
+@@ -2337,7 +2343,6 @@ static struct gdsc mdss_gdsc_8994 = {
+ 	.cxc_count = 2,
+ 	.pd = {
+ 		.name = "mdss_gdsc",
+-		.flags = GENPD_FLAG_NO_STAY_ON,
+ 	},
+ 	.pwrsts = PWRSTS_OFF_ON,
+ };
+-- 
+2.43.0
+

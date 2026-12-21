@@ -1,0 +1,235 @@
+From 3848b03b7f6401fd3d6d97ea3721d8b5656fbbf3 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 10:07:22 +0000
+Subject: [PATCH 09/12] drm/msm/mdp5, iommu/qcom: msm8994: restore the MDSS
+ secure config once the DSI link is up
+
+On the Lumia 950 XL (MSM8994), TZ leaves the MDP SMMU in bypass
+until restore_sec_cfg is issued for the MDSS (TZ device 1). In bypass
+every MDSS DMA, both the DSI command buffer and the scanout, reads its
+IOVA as a physical address: panel commands and the picture are garbage.
+
+Issued from the SMMU (domain init, runtime resume) or from
+mdp5_hw_reset_after_pc(), the same call resets the SoC. Windows
+(qcdxkm8994.sys) issues it only with the whole display component
+powered, including the DSI pclk, byte and esc clocks. Issued with the
+DSI link running, it returns 0, the stream is routed to context bank 0
+and the MDP scans out the real framebuffer through our page table.
+
+Add an optional msm_kms_funcs.dsi_link_up hook that the DSI manager
+calls after powering the DSI host(s) and before the first DSI command.
+MDP5 uses it on MSM8994 to issue restore_sec_cfg(MDSS, 0) and then
+reprogram the MDP context bank, since TZ may rewrite SMMU state. The
+MSM8994 MDP SMMU no longer issues the call itself, and
+mdp5_hw_reset_after_pc() skips it there. Other SoCs are unchanged.
+---
+ drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c | 42 +++++++++++++++++++++++-
+ drivers/gpu/drm/msm/dsi/dsi_manager.c    |  5 +++
+ drivers/gpu/drm/msm/msm_kms.h            | 10 ++++++
+ drivers/iommu/arm/arm-smmu/qcom_iommu.c  | 37 +++++++++++++++++++--
+ 4 files changed, 91 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+index 0baddf190..5121913f7 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+@@ -27,6 +27,7 @@
+ #include "mdp5_kms.h"
+ 
+ void qcom_iommu_restore_ctx_after_pc(struct device *master);
++bool qcom_iommu_mdp_sec_cfg_by_master(struct device *master);
+ void qcom_iommu_dump_mdp_hang(struct device *master);
+ void qcom_iommu_mdp_hold(struct device *master);
+ void qcom_iommu_mdp_release(struct device *master);
+@@ -372,7 +373,9 @@ void mdp5_hw_reset_after_pc(struct mdp5_kms *mdp5_kms)
+ 
+ 	hw = mdp5_cfg_get_hw_config(mdp5_kms->cfg);
+ 
+-	if (qcom_scm_restore_sec_cfg_available()) {
++	/* MSM8994: done in mdp5_dsi_link_up() once the DSI link runs. */
++	if (qcom_scm_restore_sec_cfg_available() &&
++	    !qcom_iommu_mdp_sec_cfg_by_master(&mdp5_kms->pdev->dev)) {
+ 		ret = qcom_scm_restore_sec_cfg(MDP5_SCM_MDSS_DEV_ID, 0);
+ 		pr_info("talkman-mdss: restore_sec_cfg mdss ret=%d\n", ret);
+ 	}
+@@ -707,6 +710,42 @@ static void mdp5_kms_destroy(struct msm_kms *kms)
+ 	mdp5_destroy(mdp5_kms);
+ }
+ 
++/*
++ * MSM8994 (Lumia 950 XL): until TZ restores the MDSS secure config
++ * (restore_sec_cfg, device 1), the MDP SMMU passes the stream through
++ * untranslated, so every MDSS DMA (DSI command buffer, scanout) reads
++ * its IOVA as a physical address. TZ resets the SoC if the call comes
++ * before the DSI link clocks run, e.g. in mdp5_hw_reset_after_pc().
++ * Windows (qcdxkm8994.sys) issues it with the whole display component
++ * powered. The DSI manager calls this after powering the DSI host(s)
++ * and before the first command DMA. TZ may rewrite SMMU state, so
++ * reprogram the context bank afterwards.
++ */
++static void mdp5_dsi_link_up(struct msm_kms *kms)
++{
++	struct mdp5_kms *mdp5_kms = to_mdp5_kms(to_mdp_kms(kms));
++	struct device *dev = &mdp5_kms->pdev->dev;
++	int ret;
++
++	if (!qcom_scm_restore_sec_cfg_available() ||
++	    !qcom_iommu_mdp_sec_cfg_by_master(dev))
++		return;
++
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret < 0) {
++		DRM_DEV_ERROR(dev, "cannot power MDP for restore_sec_cfg: %d\n", ret);
++		return;
++	}
++
++	ret = qcom_scm_restore_sec_cfg(MDP5_SCM_MDSS_DEV_ID, 0);
++	if (ret)
++		DRM_DEV_ERROR(dev, "restore_sec_cfg(mdss) failed: %d\n", ret);
++	else
++		qcom_iommu_restore_ctx_after_pc(dev);
++
++	pm_runtime_put(dev);
++}
++
+ static const struct mdp_kms_funcs kms_funcs = {
+ 	.base = {
+ 		.hw_init         = mdp5_hw_init,
+@@ -723,6 +762,7 @@ static const struct mdp_kms_funcs kms_funcs = {
+ 		.wait_flush      = mdp5_wait_flush,
+ 		.complete_commit = mdp5_complete_commit,
+ 		.destroy         = mdp5_kms_destroy,
++		.dsi_link_up     = mdp5_dsi_link_up,
+ 	},
+ 	.set_irqmask         = mdp5_set_irqmask,
+ };
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_manager.c b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+index 35b8b2cf8..9caab038c 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_manager.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+@@ -251,6 +251,7 @@ static int dsi_mgr_bridge_power_on(struct drm_bridge *bridge)
+ 	struct msm_dsi *msm_dsi1 = dsi_mgr_get_dsi(DSI_1);
+ 	struct mipi_dsi_host *host = msm_dsi->host;
+ 	struct msm_dsi_phy_shared_timings phy_shared_timings[DSI_MAX];
++	struct msm_drm_private *priv = msm_dsi->dev->dev_private;
+ 	bool is_bonded_dsi = IS_BONDED_DSI();
+ 	int ret;
+ 
+@@ -286,6 +287,10 @@ static int dsi_mgr_bridge_power_on(struct drm_bridge *bridge)
+ 		pr_info("talkman-mdss: bridge_host1_ok id=%d\n", id);
+ 	}
+ 
++	/* DSI link clocks run; let the KMS finish setup before command DMA. */
++	if (priv->kms && priv->kms->funcs->dsi_link_up)
++		priv->kms->funcs->dsi_link_up(priv->kms);
++
+ 	/*
+ 	 * Enable before preparing the panel, disable after unpreparing, so
+ 	 * that the panel can communicate over the DSI link.
+diff --git a/drivers/gpu/drm/msm/msm_kms.h b/drivers/gpu/drm/msm/msm_kms.h
+index f25b31e50..2454ebb26 100644
+--- a/drivers/gpu/drm/msm/msm_kms.h
++++ b/drivers/gpu/drm/msm/msm_kms.h
+@@ -104,6 +104,16 @@ struct msm_kms_funcs {
+ 	/* misc: */
+ 	long (*round_pixclk)(struct msm_kms *kms, unsigned long rate,
+ 			struct drm_encoder *encoder);
++
++	/**
++	 * @dsi_link_up:
++	 *
++	 * Optional. Called by the DSI manager after the DSI host(s) are
++	 * powered on and before the first DSI command is sent, for setup
++	 * that needs the DSI link clocks running.
++	 */
++	void (*dsi_link_up)(struct msm_kms *kms);
++
+ 	/* cleanup: */
+ 	void (*destroy)(struct msm_kms *kms);
+ 
+diff --git a/drivers/iommu/arm/arm-smmu/qcom_iommu.c b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+index 604d23f48..6cdfff9c4 100644
+--- a/drivers/iommu/arm/arm-smmu/qcom_iommu.c
++++ b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+@@ -31,6 +31,7 @@
+ #include <linux/spinlock.h>
+ 
+ void qcom_iommu_restore_ctx_after_pc(struct device *master);
++bool qcom_iommu_mdp_sec_cfg_by_master(struct device *master);
+ void qcom_iommu_dump_mdp_hang(struct device *master);
+ void qcom_iommu_mdp_hold(struct device *master);
+ void qcom_iommu_mdp_release(struct device *master);
+@@ -286,6 +287,20 @@ static bool qcom_iommu_is_gpu(const struct device *dev)
+ 					"qcom,msm8994-gpu-iommu"));
+ }
+ 
++/*
++ * MSM8994 (Lumia 950 XL): TZ resets the SoC when restore_sec_cfg is
++ * issued for the MDSS (sec_id 1) before the DSI link clocks run, e.g.
++ * at domain init or SMMU resume. Windows (qcdxkm8994.sys) issues it
++ * only with the whole display component powered (MDP, DSI pclk/byte/
++ * esc). The display driver issues it once the DSI link is up, see
++ * qcom_iommu_mdp_sec_cfg_by_master(); this SMMU must not.
++ */
++static bool qcom_iommu_sec_cfg_by_master(const struct device *dev)
++{
++	return dev && dev->of_node &&
++	       of_device_is_compatible(dev->of_node, "qcom,msm8994-mdp-iommu");
++}
++
+ static bool qcom_iommu_is_msm8994_gpu(const struct device *dev)
+ {
+ 	return dev && dev->of_node &&
+@@ -520,6 +535,10 @@ static int qcom_iommu_init_domain(struct iommu_domain *domain,
+ 	for (i = 0; i < fwspec->num_ids; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(qcom_domain, fwspec->ids[i]);
+ 
++		/* MSM8994 MDP: the display driver restores the secure config. */
++		if (qcom_iommu_sec_cfg_by_master(qcom_iommu->dev))
++			ctx->secure_init = true;
++
+ 		if (!qcom_iommu->non_secure && !ctx->secure_init) {
+ 			ret = qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, ctx->asid);
+ 			if (ret) {
+@@ -1259,7 +1278,8 @@ static void qcom_iommu_mdp_reprogram(struct qcom_iommu_dev *qcom_iommu)
+ 	unsigned int i;
+ 	int ret;
+ 
+-	if (qcom_iommu->dev->pm_domain && !qcom_iommu->non_secure) {
++	if (qcom_iommu->dev->pm_domain && !qcom_iommu->non_secure &&
++	    !qcom_iommu_sec_cfg_by_master(qcom_iommu->dev)) {
+ 		ret = qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, 0);
+ 		pr_info("talkman-iommu: mdp restore_sec_cfg ret=%d\n", ret);
+ 	}
+@@ -1310,6 +1330,19 @@ void qcom_iommu_restore_ctx_after_pc(struct device *master)
+ }
+ EXPORT_SYMBOL_GPL(qcom_iommu_restore_ctx_after_pc);
+ 
++/*
++ * True if the display driver, not this SMMU, has to issue
++ * restore_sec_cfg for the MDSS (MSM8994 MDP SMMU, see
++ * qcom_iommu_sec_cfg_by_master()).
++ */
++bool qcom_iommu_mdp_sec_cfg_by_master(struct device *master)
++{
++	struct qcom_iommu_dev *qcom_iommu = dev_iommu_priv_get(master);
++
++	return qcom_iommu && qcom_iommu_sec_cfg_by_master(qcom_iommu->dev);
++}
++EXPORT_SYMBOL_GPL(qcom_iommu_mdp_sec_cfg_by_master);
++
+ static int qcom_iommu_mdp_hold_count;
+ 
+ /*
+@@ -1465,7 +1498,7 @@ static int __maybe_unused qcom_iommu_resume(struct device *dev)
+ 		ret = qcom_iommu_reset_ns(qcom_iommu);
+ 		if (ret)
+ 			return ret;
+-	} else if (dev->pm_domain) {
++	} else if (dev->pm_domain && !qcom_iommu_sec_cfg_by_master(dev)) {
+ 		ret = qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, 0);
+ 		if (ret)
+ 			return ret;
+-- 
+2.43.0
+

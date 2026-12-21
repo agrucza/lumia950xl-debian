@@ -1,0 +1,97 @@
+From 36f868bf4b9f4b163dd689ca7c1980ab668cc9a3 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 10:29:47 +0000
+Subject: [PATCH 10/12] arm64: dts: qcom: msm8994-cityman: describe the UEFI
+ boot framebuffer
+
+The Lumia950XLPkg UEFI leaves a 1080x1920 32 bpp framebuffer at
+0x00400000 (PcdMipiFrameBufferAddress, "Display Reserved" in its
+memory map) and runs the panel in DSI command mode with autorefresh
+(DSIEnableAutoRefresh). The MDP keeps fetching from it after
+ExitBootServices.
+
+Until now Linux only knew it through the EFI GOP (sysfb), which holds
+no resources. The MDSS AHB/AXI clocks are shared with the MDP SMMU;
+when the SMMU runtime suspends after probe, they drop to zero while the
+MDP is fetching, the picture freezes and the next MDSS register access
+hangs the SoC.
+
+Describe the framebuffer as a simple-framebuffer in /chosen with the
+MDSS clocks and MDSS_GDSC, and reserve its memory, so they stay on
+until msm removes the boot framebuffer. A simple-framebuffer in /chosen
+also keeps sysfb from registering the EFI one. Same approach as
+qcom-msm8226-microsoft-common.dtsi.
+
+The DSI regulators are left out: their RPM provider probes after the
+MDP SMMU, which would defer the framebuffer past the SMMU's first
+runtime suspend.
+---
+ .../msm8994-msft-lumia-octagon-cityman.dts    | 45 +++++++++++++++++++
+ 1 file changed, 45 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+index f112be376..49bacd4be 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+@@ -128,6 +128,45 @@ F0 11 30 03 00 00 00 0C
+ 	];
+ };
+ 
++/*
++ * Boot framebuffer of the Lumia950XLPkg UEFI: PcdMipiFrameBufferAddress
++ * 0x00400000, 1080x1920, 32 bpp. The UEFI runs the panel in DSI command
++ * mode with autorefresh (DSIEnableAutoRefresh), so the MDP keeps fetching
++ * from it after ExitBootServices. Describe it here, with the MDSS clocks
++ * and power domain that scanout needs, so they stay on until msm takes
++ * over. Otherwise the first user that drops them (the MDP SMMU's runtime
++ * suspend) cuts them mid-fetch and the bus hangs. Same approach as
++ * qcom-msm8226-microsoft-common.dtsi. A simple-framebuffer in /chosen
++ * also keeps sysfb from registering the EFI one (of_platform_default_
++ * populate_init() calls sysfb_disable()).
++ *
++ * The DSI regulators are not listed: their RPM provider probes after the
++ * MDP SMMU, so listing them would defer this node past the SMMU's first
++ * runtime suspend.
++ */
++&{/chosen} {
++	framebuffer@400000 {
++		compatible = "simple-framebuffer";
++		reg = <0x0 0x00400000 0x0 (1080 * 1920 * 4)>;
++		width = <1080>;
++		height = <1920>;
++		stride = <(1080 * 4)>;
++		format = "x8r8g8b8";
++		clocks = <&mmcc MDSS_AHB_CLK>,
++			 <&mmcc MDSS_AXI_CLK>,
++			 <&mmcc MDSS_MDP_CLK>,
++			 <&mmcc MDSS_VSYNC_CLK>,
++			 <&mmcc MMSS_MISC_AHB_CLK>,
++			 <&mmcc MDSS_BYTE0_CLK>,
++			 <&mmcc MDSS_PCLK0_CLK>,
++			 <&mmcc MDSS_ESC0_CLK>,
++			 <&mmcc MDSS_BYTE1_CLK>,
++			 <&mmcc MDSS_PCLK1_CLK>,
++			 <&mmcc MDSS_ESC1_CLK>;
++		power-domains = <&mmcc MDSS_GDSC>;
++	};
++};
++
+ /*
+  * Octagon ramoops@d9d00000 has //no-map commented. Proven on this
+  * WP BootMgr path (Talkman ramtop): the window only survives
+@@ -144,6 +183,12 @@ F0 11 30 03 00 00 00 0C
+  * audio_mem@c7000000.
+  */
+ &{/reserved-memory} {
++	/* Lumia950XLPkg DeviceMemoryMap.h "Display Reserved" */
++	uefi_fb_mem: memory@400000 {
++		reg = <0x0 0x00400000 0x0 0x00800000>;
++		no-map;
++	};
++
+ 	cityman_audio_mem: audio-pool {
+ 		compatible = "shared-dma-pool";
+ 		size = <0x0 0x800000>;
+-- 
+2.43.0
+

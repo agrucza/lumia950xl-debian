@@ -1,0 +1,78 @@
+From 0f6fdcb2121118c650f0f182fdd04e76b7547600 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Sun, 20 Dec 2026 21:04:38 +0000
+Subject: [PATCH 08/12] drm/msm, iommu/qcom: export MSM8994 display helpers for
+ DRM_MSM=m
+
+msm.ko calls the MSM8994 MDP SMMU helpers in qcom_iommu.c and
+sergej_reset_before_phy() in the Sergej panel driver. Neither is
+exported, so DRM_MSM can only be built in. Built in, the Adreno
+probe asks for qcom/a420_pm4.fw before the root filesystem is
+mounted, and the boot stalls.
+
+Export the six helpers so DRM_MSM can be a module that loads after
+the root filesystem, with the firmware from /lib/firmware.
+---
+ drivers/gpu/drm/panel/panel-microsoft-sergej.c | 1 +
+ drivers/iommu/arm/arm-smmu/qcom_iommu.c        | 5 +++++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/drivers/gpu/drm/panel/panel-microsoft-sergej.c b/drivers/gpu/drm/panel/panel-microsoft-sergej.c
+index dc5162dd6..0f5743737 100644
+--- a/drivers/gpu/drm/panel/panel-microsoft-sergej.c
++++ b/drivers/gpu/drm/panel/panel-microsoft-sergej.c
+@@ -116,6 +116,7 @@ void sergej_reset_before_phy(void)
+ 	sergej_singleton->reset_before_phy_done = true;
+ 	pr_info("talkman-mdss: sergej reset before phy\n");
+ }
++EXPORT_SYMBOL_GPL(sergej_reset_before_phy);
+ 
+ static int sergej_prepare(struct drm_panel *panel)
+ {
+diff --git a/drivers/iommu/arm/arm-smmu/qcom_iommu.c b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+index c52b695f8..604d23f48 100644
+--- a/drivers/iommu/arm/arm-smmu/qcom_iommu.c
++++ b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+@@ -1308,6 +1308,7 @@ void qcom_iommu_restore_ctx_after_pc(struct device *master)
+ 	qcom_iommu_mdp_reprogram(qcom_iommu);
+ 	pm_runtime_put(qcom_iommu->dev);
+ }
++EXPORT_SYMBOL_GPL(qcom_iommu_restore_ctx_after_pc);
+ 
+ static int qcom_iommu_mdp_hold_count;
+ 
+@@ -1334,6 +1335,7 @@ void qcom_iommu_mdp_hold(struct device *master)
+ 	pr_info("talkman-iommu: mdp hold rpm=%d refs=%d\n",
+ 		ret, qcom_iommu_mdp_hold_count);
+ }
++EXPORT_SYMBOL_GPL(qcom_iommu_mdp_hold);
+ 
+ void qcom_iommu_mdp_release(struct device *master)
+ {
+@@ -1349,6 +1351,7 @@ void qcom_iommu_mdp_release(struct device *master)
+ 	pr_info("talkman-iommu: mdp release refs=%d\n",
+ 		qcom_iommu_mdp_hold_count);
+ }
++EXPORT_SYMBOL_GPL(qcom_iommu_mdp_release);
+ 
+ /*
+  * 3.10 overlay_kickoff: mdss_iommu_ctrl(1) attaches again after
+@@ -1378,6 +1381,7 @@ void qcom_iommu_mdp_kickoff_attach(struct device *master)
+ 	 */
+ 	qcom_iommu_mdp_kickoff_gets++;
+ }
++EXPORT_SYMBOL_GPL(qcom_iommu_mdp_kickoff_attach);
+ 
+ void qcom_iommu_mdp_kickoff_done(struct device *master)
+ {
+@@ -1391,6 +1395,7 @@ void qcom_iommu_mdp_kickoff_done(struct device *master)
+ 	qcom_iommu_mdp_kickoff_gets--;
+ 	pm_runtime_put(qcom_iommu->dev);
+ }
++EXPORT_SYMBOL_GPL(qcom_iommu_mdp_kickoff_done);
+ 
+ void qcom_iommu_dump_mdp_hang(struct device *master)
+ {
+-- 
+2.43.0
+

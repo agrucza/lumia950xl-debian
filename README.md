@@ -3,7 +3,7 @@
 Step-by-step guide to boot mainline Linux (Debian trixie, arm64) on a Microsoft Lumia 950 XL.
 
 **Status:** Debian boots from microSD to a login prompt on the display (framebuffer console). Short-pressing the power key shuts the system down cleanly.
-USB networking works with the patches in `patches/`: the phone shows up on the PC as a USB network adapter (NCM) and you can log in over SSH. See [Known issues](#14-known-issues) for what does not work yet.
+USB networking works with the patches in `patches/`: the phone shows up on the PC as a USB network adapter (NCM) and you can log in over SSH. The display driver (`msm`, MDP5 + both DSI links + the Sergej panel) works with patches 0008-0012 when it is loaded by hand after boot ([12.6](#126-display-driver-msm)). See [Known issues](#14-known-issues) for what does not work yet.
 Everything marked *(untested)* is planned but not yet verified on real hardware.
 
 ## Repository layout
@@ -13,7 +13,7 @@ Everything marked *(untested)* is planned but not yet verified on real hardware.
 | `README.md` | This guide |
 | `patches/` | Kernel patches, applied with `git am` on top of the tested kernel commit (see [step 8](#8-build-the-kernel)) |
 
-The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They keep their original authors in the `From:` header: 0001-0003 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0004 and 0005 are from this repo (device tree for the Lumia 950 XL), 0006 and 0007 are PCIe fixes from linux-talkman. You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
+The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They keep their original authors in the `From:` header: 0001-0003 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0004 and 0005 are from this repo (device tree for the Lumia 950 XL), 0006 and 0007 are PCIe fixes from linux-talkman, 0008-0012 are from this repo (display). You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
 
 Tested on: Lumia 950 XL **RM-1085** (single SIM). The dual-SIM RM-1116 should behave the same but has not been tested.
 
@@ -422,8 +422,15 @@ git log --format='%h %an: %s' -8
 | 0005 | this repo | Lumia 950 XL device tree: do not advertise USB2 LPM in gadget mode (`snps,usb2-gadget-lpm-disable`), see [Known issues](#14-known-issues) |
 | 0006 | linux-talkman (author line: Claude) | PCIe: keep the root port awake while the controller is brought up a second time (avoids a crash) |
 | 0007 | linux-talkman (author line: Claude) | PCIe: wait up to 10 s for the slow QCA6174 link |
+| 0008 | this repo | Export the MSM8994 display helpers of `qcom_iommu` and the Sergej panel, so `msm` can be built as a module (`DRM_MSM=m`, see [8.4](#84-configure)) |
+| 0009 | this repo | Display SMMU: restore the MDSS secure configuration (TrustZone call `restore_sec_cfg`) only once the DSI link runs, then reprogram the context bank. Issued earlier, TrustZone resets the phone; never issued, the SMMU stays in bypass and the picture is garbage |
+| 0010 | this repo | Lumia 950 XL device tree: describe the UEFI boot framebuffer as `simple-framebuffer` with the MDSS clocks and power domain |
+| 0011 | this repo | MDP5: take over the display the UEFI left running before the boot framebuffer is removed, and stop it (incl. command mode autorefresh) |
+| 0012 | this repo | Clock controller: keep the MDSS power domain on until all its consumers have bound (drop `GENPD_FLAG_NO_STAY_ON` on MSM8994) |
 
 0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL. 0006 and 0007 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
+
+Background for 0009-0012: the Lumia950XLPkg UEFI leaves the panel running in DSI command mode with autorefresh (`DSIEnableAutoRefresh`) from a framebuffer at `0x00400000` (`PcdMipiFrameBufferAddress`). The display SMMU stays in bypass until TrustZone restores its secure configuration. The Windows display driver (`qcdxkm8994.sys`) issues that call (`restore_sec_cfg`, device MDSS) only while the whole display component is powered, including the DSI link clocks (power state taken from the device's ACPI tables). Earlier, it resets the phone.
 
 The applied commits make the kernel version string change (git commit hash in `kernel.release`). Always install the modules of the kernel you copy to the SD card (step 10.1).
 
@@ -440,30 +447,32 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build mmo_defconfig
 | Option | Purpose |
 |---|---|
 | `PINCTRL_MSM8994`, `MSM_GCC_8994` | Pin control, clock controller |
-| `SYSFB_SIMPLEFB`, `FB_SIMPLE` | Text console on the display that the UEFI already turned on (GOP framebuffer) |
+| `FB_SIMPLE` | Text console on the display that the UEFI already turned on, until `msm` takes over. With patch 0010 it comes from the device tree, not from the EFI GOP framebuffer (`SYSFB_SIMPLEFB`) |
 | `MMC_SDHCI_MSM` | eMMC and SD card |
 | `USB_DWC3`, `USB_CONFIGFS`, `USB_CONFIGFS_NCM` | USB gadget (networking to the PC) |
 | `PCIE_QCOM`, `PHY_QCOM_QMP_PCIE_8994`, `ATH10K_PCI` | PCIe and the QCA6174 Wi-Fi |
 | `NR_CPUS=8` | All 8 cores (4× Cortex-A53, 4× Cortex-A57) |
 
-Turn off two things:
+Change three things:
 
 ```
 ./scripts/config --file ../build/.config --disable QCOM_CLK_CPU_MSM8994 --disable CPUFREQ_DT
 ./scripts/config --file ../build/.config --disable USB_ETH --disable USB_MASS_STORAGE --disable USB_G_SERIAL --disable USB_G_ACM_MS
+./scripts/config --file ../build/.config --module DRM_MSM --disable FW_LOADER_USER_HELPER_FALLBACK --disable FW_LOADER_USER_HELPER
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 ```
 
 - **CPU frequency scaling** (`QCOM_CLK_CPU_MSM8994`, `CPUFREQ_DT`): linux-talkman removed the same scaling on the Lumia 950 because the phone froze with it (see [Known issues](#14-known-issues)). Without it the cores keep the clocks the UEFI sets. Not tested with scaling on the 950 XL.
+- **Display driver as a module** (`DRM_MSM=m`): built in, the GPU part asks for `qcom/a420_pm4.fw` before the root filesystem is mounted and the boot stalls. As a module it loads later, with the firmware from `/lib/firmware` ([12.6](#126-display-driver-msm)). Needs patch 0008. The firmware loader fallback (`FW_LOADER_USER_HELPER*`) is off in the tested configuration.
 - **Legacy USB gadgets** (`USB_ETH`, `USB_MASS_STORAGE`, `USB_G_SERIAL`, `USB_G_ACM_MS`): built in, they take the USB controller at boot (the PC sees an "RNDIS/Ethernet Gadget"), and the configfs gadget of [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005) cannot bind. Configfs functions (NCM, ACM, mass storage, …) stay available.
 
 Check:
 
 ```
-grep -E "CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI" ../build/.config
+grep -E "CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER" ../build/.config
 ```
 
-Expected: `is not set` for the six disabled options, `=y` for `USB_CONFIGFS_NCM` and `ATH10K_PCI`, `CONFIG_NR_CPUS=8`.
+Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM` and `ATH10K_PCI`, `CONFIG_DRM_MSM=m`, `CONFIG_NR_CPUS=8`.
 
 ### 8.5 Build
 
@@ -480,7 +489,8 @@ Outputs: `Image` (about 29 MB) and `msm8994-msft-lumia-octagon-cityman.dtb`. A f
 - `sdhc1` (eMMC) is enabled and limited to HS200 on purpose: some batches have a Samsung eMMC (`BGND3R`) with an HS400 quirk.
 - `sdhc2` (microSD) is enabled. `vqmmc-supply` is `vreg_l13a_2p95`, so the card probably runs in High Speed mode (no 1.8 V switching for UHS-I). *(unverified)*
 - The USB controller (`usb3_dwc3`) is fixed to `dr_mode = "peripheral"`, limited to high-speed, and has **no PHY node**. Without patches 0001-0004 the Synopsys USB2 PHY stays uninitialised on Lumia UEFI. Patch 0005 adds `snps,usb2-gadget-lpm-disable` (see [Known issues](#14-known-issues)).
-- PCIe controller `pcie1` with the QCA6174 Wi-Fi, display (MDSS, both DSI links) and GPU are enabled. IOMMU and display are still kept off at boot by `initcall_blacklist` (step 11).
+- PCIe controller `pcie1` with the QCA6174 Wi-Fi, display (MDSS, both DSI links) and GPU are enabled.
+- Patch 0010 adds the UEFI boot framebuffer (`/chosen/framebuffer@400000`, 1080x1920) with the MDSS clocks and power domain, and reserves its memory.
 
 ---
 
@@ -667,17 +677,18 @@ udisksctl power-off -b /dev/sdX
 
 ## 11. GRUB: Linux boot entries
 
+The GRUB built into `bootaa64.efi` only loads the menu from the SD card. The real boot entries live in `/boot/grub/grub.cfg` on the rootfs, so they can be changed without rebuilding GRUB. A fallback entry stays built in, in case the SD menu is missing.
+
 Replace `~/lumia950xl/grub/grub-embed.cfg`:
 
 ```
 set timeout=10
 search --no-floppy --label lumia-root --set=root
-menuentry "Debian (SD)" {
-linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused initcall_blacklist=qcom_iommu_init,msm_drm_register
-devicetree /boot/cityman.dtb
-}
-menuentry "Debian (SD, debug)" {
-linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 loglevel=8 ignore_loglevel clk_ignore_unused pd_ignore_unused regulator_ignore_unused initcall_blacklist=qcom_iommu_init,msm_drm_register initcall_debug
+if [ -f /boot/grub/grub.cfg ]; then
+configfile /boot/grub/grub.cfg
+fi
+menuentry "Fallback: Debian (SD, debug)" {
+linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 loglevel=8 ignore_loglevel clk_ignore_unused pd_ignore_unused regulator_ignore_unused initcall_debug
 devicetree /boot/cityman.dtb
 }
 menuentry "Reboot" {
@@ -687,6 +698,39 @@ menuentry "Back to UEFI menu" {
 fwsetup
 }
 ```
+
+Build and copy as in [6.1](#61-build-a-standalone-grub-linux) and [6.2](#62-copy-to-the-efiesp).
+
+Create the menu on the SD card (still mounted at `/mnt/lumia-root`):
+
+```
+sudo mkdir -p /mnt/lumia-root/boot/grub
+sudo nano /mnt/lumia-root/boot/grub/grub.cfg
+```
+
+Content:
+
+```
+set timeout=10
+set default=0
+search --no-floppy --label lumia-root --set=root
+menuentry "Debian (SD)" {
+linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused
+devicetree /boot/cityman.dtb
+}
+menuentry "Debian (SD, debug)" {
+linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 loglevel=8 ignore_loglevel clk_ignore_unused pd_ignore_unused regulator_ignore_unused initcall_debug
+devicetree /boot/cityman.dtb
+}
+menuentry "Reboot" {
+reboot
+}
+menuentry "Back to UEFI menu" {
+fwsetup
+}
+```
+
+Later changes to the boot entries: edit `/boot/grub/grub.cfg` on the phone, no GRUB rebuild needed.
 
 ### Kernel parameters
 
@@ -698,13 +742,10 @@ fwsetup
 | `acpi=no` | Use the device tree, not the Windows ACPI tables provided by the UEFI. |
 | `console=tty0` | Kernel messages on the framebuffer console. |
 | `clk_ignore_unused`, `pd_ignore_unused`, `regulator_ignore_unused` | Do not switch off clocks, power domains and regulators that no driver claims. The UEFI's display (and possibly other hardware) relies on them. |
-| `initcall_blacklist=qcom_iommu_init` | Skips the Qualcomm IOMMU driver. Otherwise enabling the IOMMU clocks fails (`Failed to enable clk …: -16`, `clk_branch_toggle` warnings in `qcom_iommu` probe) and the phone **hard-resets** about 30 s into boot. `CONFIG_PANIC_TIMEOUT=0`, so this reset does not come from a kernel panic. |
-| `initcall_blacklist=…,msm_drm_register` | Skips the MSM display/GPU driver family (MDSS, MDP, DSI, DSI PHY, Adreno). Otherwise the boot **hangs** during deferred probing right after `msm_dsi_phy`. The display keeps working through the UEFI framebuffer (simplefb). |
+| (no `initcall_blacklist`) | Earlier versions of this guide blocked `qcom_iommu_init` (hard reset in the IOMMU probe) and `msm_drm_register` (hang in the display probe). With patches 0009-0012 both run; `msm` is a module and is kept from loading at boot by a modprobe blacklist until [12.6](#126-display-driver-msm). Tested with the debug entry. |
 | `loglevel=8 ignore_loglevel initcall_debug` | Debug entry only: print every initcall with its return value. Shows exactly where a boot hangs. |
 
-`search --label` in GRUB works with filesystem labels; that is how GRUB finds `/boot/Image` on the SD card.
-
-Build and copy as in [6.1](#61-build-a-standalone-grub-linux) and [6.2](#62-copy-to-the-efiesp).
+`search --label` in GRUB works with filesystem labels; that is how GRUB finds `/boot/Image` and `/boot/grub/grub.cfg` on the SD card.
 
 ---
 
@@ -721,7 +762,7 @@ Expected and harmless messages at this stage:
 
 | Message | Meaning |
 |---|---|
-| `sync_state() pending due to …gpu / …iommu / …mdss` | Clock and interconnect drivers keep their state because the blacklisted consumers never probe. Intended. |
+| `sync_state() pending due to …gpu / …mdss` | Clock and interconnect drivers keep their state until `msm` is loaded ([12.6](#126-display-driver-msm)). Intended. |
 | `… returned -517` / `deferred probe pending` | "Try again later"; some drivers wait for others (e.g. sound). |
 | `Bluetooth: hci0: … tx timeout` / `Reading QCA version information failed (-110)` | Bluetooth not working yet. |
 | `Direct firmware load for qcadsp8994.mbn failed with error -2` | ADSP firmware not installed. |
@@ -888,6 +929,38 @@ The USB cable can be unplugged now.
 
 ---
 
+### 12.6 Display driver (msm)
+
+*(needs patches 0008-0012 and `DRM_MSM=m`, see [8.4](#84-configure))*
+
+Without `msm`, the console runs on the framebuffer the UEFI left behind (1080x1920, scaled). `msm` drives the panel itself (1440x2560). For now it is loaded by hand after boot; loading it automatically at boot is not tested yet.
+
+**GPU firmware** (`qcom/a420_pm4.fw`, `qcom/a420_pfp.fw`): in `firmware-qcom-soc`, `non-free-firmware` section (enabled in [12.5](#125-wi-fi)):
+
+```
+sudo apt install firmware-qcom-soc
+ls /lib/firmware/qcom/a420*
+```
+
+**Keep `msm` from loading at boot:**
+
+```
+echo "blacklist msm" | sudo tee /etc/modprobe.d/zz-msm-manual.conf
+```
+
+**Load it** (over SSH):
+
+```
+sudo modprobe msm
+```
+
+Expected: the console switches to `msm` (`dmesg`: `Console: switching to colour frame buffer device 180x160`, `fb0: msmdrmfb frame buffer device`) and new console output appears on the display. Check that the display SMMU reports no faults (no output expected):
+
+```
+sudo dmesg | grep -i -E "context fault|unhandled"
+sudo dmesg | grep "fsr=" | grep -v "fsr=00000000"
+```
+
 ## 13. Debugging without a keyboard
 
 ### Film the screen
@@ -947,8 +1020,10 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | Flash mode via Volume Up | Phone shows up as `QUALCOMM MSM DEVICE` (`USB\VID_045E&PID_062A`) without a matching driver on Windows 11, WPinternals does not detect it. Keep Windows 10 Mobile as the default boot entry and use WPinternals from there. |
 | Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving must be off** (`wifi.powersave = 2`): with it on, broadcasts such as ARP requests are lost and pings take 300-1000 ms. Notes: the chip has no subsystem ID, so `board-2.bin` has no entry for it and the generic board file is used; the MAC address `00:03:7f:50:00:01` looks like a driver default, not a per-device address, so two such phones in one network may clash *(unverified)*. |
 | USB: cable unplug not noticed | ⚠️ After unplugging, `usb0` stays `UP,LOWER_UP` and its routes stay. Probably because the glue driver forces "VBUS valid" in `HS_PHY_CTRL` (needed to start the controller), so the controller never sees VBUS go away *(unverified)*. Effect so far: see the DNS note in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005). |
-| IOMMU (`qcom_iommu`) | ❌ Hard reset during probe (seen with the previous Android4Lumia kernel). Still disabled via `initcall_blacklist`, not retested with this kernel. |
-| Display/GPU (`msm_drm`) | ❌ Hung during probe (previous kernel). Still disabled via `initcall_blacklist`, not retested with this kernel. Console via simplefb works. |
+| IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0009). The GPU SMMU logs `oxili_gfx3d_clk status stuck at 'off'` warnings at probe; GPU not tested yet. |
+| Display (`msm`) | ✅ With patches 0008-0012, loaded by hand ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. Loading at boot not tested yet. |
+| Display: warnings at the handover to `msm` | ⚠️ When `msm` removes the boot framebuffer, the kernel prints `dsi0pllbyte already disabled` warnings: the boot framebuffer releases the DSI link clocks whose PLL `msm` has registered in the meantime, and the clock framework's enable counts do not match. No visible effect so far. Cause is patch 0010; open. |
+| Display: right half of the boot console | ⚠️ Sometimes (seen once in several boots), before `msm` is loaded, only the left half of the panel (DSI0) shows new console output; the right half (DSI1) does not update. Same kernel and device tree boot fine otherwise. Cause unknown; open. |
 | Type-C (UC120) | Not needed for USB-A-to-C cables. Not checked with this kernel. |
 | Bluetooth | ⚠️ `hci0` is detected with this kernel (it did not answer with the previous one). Scanning and pairing not tested yet. |
 | ADSP / audio | ❌ Firmware missing, sound card deferred (previous kernel). Not rechecked. |
@@ -967,7 +1042,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 
 1. Debug channel: framebuffer console ✅, USB networking/SSH ✅
 2. Basics: eMMC/SD ✅, 8 cores ✅, thermal sensors ✅, battery gauge ✅, charging ✅ (wall charger), CPU frequency ❌
-3. Display (MDSS/DSI panel), touch (RMI4), GPU (Adreno 430, freedreno), IOMMUs
+3. Display (MDSS/DSI panel) ✅ (loaded by hand), IOMMUs ✅ (display SMMU), touch (RMI4), GPU (Adreno 430, freedreno)
 4. Wi-Fi ✅, Bluetooth
 5. Suspend, charge limit, Type-C (UC120)
 6. Audio (WCD9330, amplifiers)
