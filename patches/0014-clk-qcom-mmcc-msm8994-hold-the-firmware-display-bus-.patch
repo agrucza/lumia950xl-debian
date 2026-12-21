@@ -1,0 +1,153 @@
+From 031e815ac6aa74b091da14f829955f875d5545b4 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 12:57:15 +0000
+Subject: [PATCH] clk: qcom: mmcc-msm8994: hold the firmware display bus clocks
+ until sync_state
+
+The Lumia 950 XL UEFI leaves the display pipeline scanning out of its
+boot framebuffer (DSI command mode with autorefresh). Nothing in the
+clock framework owns the MDSS clocks of that pipeline until a consumer
+takes them. The MDP SMMU probes before the boot framebuffer: its probe
+runtime-resumes and suspends the SMMU, which enables and then disables
+its clocks, MDSS_AHB and MDSS_AXI. With no other user, that gates both
+clocks of the running pipeline. When the boot framebuffer enables them
+again a few hundred milliseconds later, the autorefresh scanout does not
+always recover: sporadically one DSI link (half of the panel) or both
+stop updating.
+
+On MSM8994, take a reference on the MDSS bus and core clocks (AHB, AXI,
+MMSS_MISC_AHB, MDP, VSYNC) the firmware left enabled once the clocks are
+registered, and drop it in sync_state, when all consumers (msm) have
+bound. This mirrors MDSS_GDSC, which stays on until sync_state as well.
+The clocks are dropped before the power domains, and the driver now has
+its own sync_state, so it calls of_genpd_sync_state() itself, which is
+what genpd installs when the driver has none. Clocks that are off are
+left alone. MSM8992 is unchanged.
+
+The DSI link clocks (byte, pixel, escape) are not held. They have no
+consumer before the boot framebuffer, which holds them until msm takes
+the display over, and msm must reprogram them while they are off:
+holding them across the takeover keeps the byte/pixel RCG roots on, the
+RCGs then fail to latch the new configuration ("rcg didn't update its
+configuration"), the DSI PLL is not relocked, and the first DSI command
+times out.
+---
+ drivers/clk/qcom/mmcc-msm8994.c | 81 +++++++++++++++++++++++++++++++++
+ 1 file changed, 81 insertions(+)
+
+diff --git a/drivers/clk/qcom/mmcc-msm8994.c b/drivers/clk/qcom/mmcc-msm8994.c
+index 6e7c120cc..6edf6ca76 100644
+--- a/drivers/clk/qcom/mmcc-msm8994.c
++++ b/drivers/clk/qcom/mmcc-msm8994.c
+@@ -12,6 +12,7 @@
+ #include <linux/clk-provider.h>
+ #include <linux/clk.h>
+ #include <linux/regmap.h>
++#include <linux/pm_domain.h>
+ 
+ #include <dt-bindings/clock/qcom,mmcc-msm8994.h>
+ #include <soc/qcom/msm8994-oxili.h>
+@@ -2718,6 +2719,84 @@ int msm8994_oxili_pre_gpu_power_if_live(void)
+ EXPORT_SYMBOL_GPL(msm8994_oxili_pre_gpu_power_if_live);
+ 
+ 
++/*
++ * MSM8994: the UEFI leaves the display pipeline scanning out (DSI command
++ * mode with autorefresh). Its MDSS clocks are not owned by anyone in the
++ * clock framework until a consumer takes them. The first consumer to
++ * enable and disable the bus and core clocks, the MDP SMMU during its
++ * probe, would gate the AHB and AXI clocks of the running pipeline before
++ * the boot framebuffer or msm can take them, and the scanout stalls (one
++ * or both DSI links).
++ *
++ * Keep the MDSS bus and core clocks the firmware left on enabled from
++ * probe until sync_state, i.e. until all consumers (msm) have bound, the
++ * same way MDSS_GDSC stays on until sync_state. Clocks that are off are
++ * not touched.
++ *
++ * The DSI link clocks (byte, pixel, escape) are deliberately not held:
++ * they have no consumer before the boot framebuffer, which holds them
++ * until msm takes the display over, and msm has to reprogram them while
++ * they are off (the byte/pixel RCGs only latch a new source and divider
++ * with the root off, and the DSI PLL relocks on prepare).
++ */
++static struct clk_regmap *mmcc_msm8994_fw_display_clks[] = {
++	&mdss_ahb_clk.clkr,
++	&mdss_axi_clk.clkr,
++	&mmss_misc_ahb_clk.clkr,
++	&mdss_mdp_clk.clkr,
++	&mdss_vsync_clk.clkr,
++};
++
++static struct clk *mmcc_msm8994_fw_display_held[ARRAY_SIZE(mmcc_msm8994_fw_display_clks)];
++
++static void mmcc_msm8994_hold_fw_display_clks(struct device *dev)
++{
++	unsigned int i, held = 0;
++
++	for (i = 0; i < ARRAY_SIZE(mmcc_msm8994_fw_display_clks); i++) {
++		struct clk_hw *hw = &mmcc_msm8994_fw_display_clks[i]->hw;
++		struct clk *clk;
++
++		if (!clk_hw_is_enabled(hw))
++			continue;
++
++		clk = clk_hw_get_clk(hw, "fw-display");
++		if (IS_ERR(clk))
++			continue;
++
++		if (clk_prepare_enable(clk)) {
++			clk_put(clk);
++			continue;
++		}
++
++		mmcc_msm8994_fw_display_held[i] = clk;
++		held++;
++	}
++
++	dev_info(dev, "holding %u firmware display clocks until sync_state\n",
++		 held);
++}
++
++static void mmcc_msm8994_sync_state(struct device *dev)
++{
++	unsigned int i;
++
++	/* Drop the clocks before the power domains may go off */
++	for (i = 0; i < ARRAY_SIZE(mmcc_msm8994_fw_display_held); i++) {
++		struct clk *clk = mmcc_msm8994_fw_display_held[i];
++
++		if (!clk)
++			continue;
++
++		clk_disable_unprepare(clk);
++		clk_put(clk);
++		mmcc_msm8994_fw_display_held[i] = NULL;
++	}
++
++	/* MDSS_GDSC and the other domains: what genpd would do on its own */
++	of_genpd_sync_state(dev->of_node);
++}
++
+ static int mmcc_msm8994_probe(struct platform_device *pdev)
+ {
+ 	struct regmap *regmap;
+@@ -2788,6 +2867,7 @@ static int mmcc_msm8994_probe(struct platform_device *pdev)
+ 		if (oxili_gx_hw_power_on)
+ 			oxili_gx->pd.power_on = oxili_gx_pd_power_on;
+ 		pr_info("talkman-gpu: OXILI_CX always-on (GX held)\n");
++		mmcc_msm8994_hold_fw_display_clks(&pdev->dev);
+ 	}
+ 	return 0;
+ }
+@@ -2796,6 +2876,7 @@ static struct platform_driver mmcc_msm8994_driver = {
+ 	.probe		= mmcc_msm8994_probe,
+ 	.driver		= {
+ 		.name	= "mmcc-msm8994",
++		.sync_state = mmcc_msm8994_sync_state,
+ 		.of_match_table = mmcc_msm8994_match_table,
+ 	},
+ };
+-- 
+2.43.0
+
