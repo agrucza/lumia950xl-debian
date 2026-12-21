@@ -3,7 +3,7 @@
 Step-by-step guide to boot mainline Linux (Debian trixie, arm64) on a Microsoft Lumia 950 XL.
 
 **Status:** Debian boots from microSD to a login prompt on the display (framebuffer console). Short-pressing the power key shuts the system down cleanly.
-USB networking works with the patches in `patches/`: the phone shows up on the PC as a USB network adapter (NCM) and you can log in over SSH. The display driver (`msm`, MDP5 + both DSI links + the Sergej panel) works with patches 0008-0014 when it is loaded by hand after boot ([12.6](#126-display-driver-msm)). See [Known issues](#14-known-issues) for what does not work yet.
+USB networking works with the patches in `patches/`: the phone shows up on the PC as a USB network adapter (NCM) and you can log in over SSH. The display driver (`msm`, MDP5 + both DSI links + the Sergej panel) works with patches 0008-0015 when it is loaded by hand after boot ([12.6](#126-display-driver-msm)). See [Known issues](#14-known-issues) for what does not work yet.
 Everything marked *(untested)* is planned but not yet verified on real hardware.
 
 ## Repository layout
@@ -13,7 +13,7 @@ Everything marked *(untested)* is planned but not yet verified on real hardware.
 | `README.md` | This guide |
 | `patches/` | Kernel patches, applied with `git am` on top of the tested kernel commit (see [step 8](#8-build-the-kernel)) |
 
-The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They keep their original authors in the `From:` header: 0001-0003 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0004 and 0005 are from this repo (device tree for the Lumia 950 XL), 0006 and 0007 are PCIe fixes from linux-talkman, 0008-0014 are from this repo (display). You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
+The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They keep their original authors in the `From:` header: 0001-0003 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0004 and 0005 are from this repo (device tree for the Lumia 950 XL), 0006 and 0007 are PCIe fixes from linux-talkman, 0008-0015 are from this repo (display). You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
 
 Tested on: Lumia 950 XL **RM-1085** (single SIM). The dual-SIM RM-1116 should behave the same but has not been tested.
 
@@ -429,6 +429,7 @@ git log --format='%h %an: %s' -8
 | 0012 | this repo | Clock controller: keep the MDSS power domain on until all its consumers have bound (drop `GENPD_FLAG_NO_STAY_ON` on MSM8994) |
 | 0013 | this repo | DSI PLL (20 nm): take over the PLL the UEFI left running (port of `pll_20nm_vco_handoff()` from the 3.10 vendor kernel), so the clock framework's counts match when the boot framebuffer hands over to `msm` |
 | 0014 | this repo | Clock controller: hold the display bus and core clocks the UEFI left on (MDSS AHB/AXI, MMSS_MISC_AHB, MDP, VSYNC) until all consumers have bound, so the display SMMU probe does not switch them off under the boot framebuffer. The DSI link clocks (byte, pixel, escape) are left to `msm`, which must reprogram them while they are off |
+| 0015 | this repo | DSI: keep the DSI interrupt sources masked while the host IRQ is still off. Link errors latched during the takeover otherwise caused an interrupt storm in the MDSS interrupt handler (about 1 in 4 takeovers: green stripes, system hang) |
 
 0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL. 0006 and 0007 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -933,7 +934,7 @@ The USB cable can be unplugged now.
 
 ### 12.6 Display driver (msm)
 
-*(needs patches 0008-0014 and `DRM_MSM=m`, see [8.4](#84-configure))*
+*(needs patches 0008-0015 and `DRM_MSM=m`, see [8.4](#84-configure))*
 
 Without `msm`, the console runs on the framebuffer the UEFI left behind (1080x1920, scaled). `msm` drives the panel itself (1440x2560). For now it is loaded by hand after boot; loading it automatically at boot is not tested yet.
 
@@ -1023,7 +1024,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving must be off** (`wifi.powersave = 2`): with it on, broadcasts such as ARP requests are lost and pings take 300-1000 ms. Notes: the chip has no subsystem ID, so `board-2.bin` has no entry for it and the generic board file is used; the MAC address `00:03:7f:50:00:01` looks like a driver default, not a per-device address, so two such phones in one network may clash *(unverified)*. |
 | USB: cable unplug not noticed | ⚠️ After unplugging, `usb0` stays `UP,LOWER_UP` and its routes stay. Probably because the glue driver forces "VBUS valid" in `HS_PHY_CTRL` (needed to start the controller), so the controller never sees VBUS go away *(unverified)*. Effect so far: see the DNS note in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005). |
 | IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0009). The GPU SMMU logs `oxili_gfx3d_clk status stuck at 'off'` warnings at probe; GPU not tested yet. |
-| Display (`msm`) | ✅ With patches 0008-0014, loaded by hand ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. Loading at boot not tested yet. |
+| Display (`msm`) | ✅ With patches 0008-0015, loaded by hand ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. Loading at boot not tested yet. |
 | Display: boot console stops updating | ✅ Fixed by patch 0014. The display SMMU probes before the boot framebuffer and switched the MDSS AHB/AXI clocks off when it went idle, so the panel sometimes froze (half or whole screen) before `msm` was loaded. |
 | Type-C (UC120) | Not needed for USB-A-to-C cables. Not checked with this kernel. |
 | Bluetooth | ⚠️ `hci0` is detected with this kernel (it did not answer with the previous one). Scanning and pairing not tested yet. |

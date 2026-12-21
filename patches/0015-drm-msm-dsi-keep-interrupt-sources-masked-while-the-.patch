@@ -1,0 +1,120 @@
+From 109558a2fd287a20fe6c35c07ad3ed68bd6e7c19 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 14:04:39 +0000
+Subject: [PATCH] drm/msm/dsi: keep interrupt sources masked while the host IRQ
+ is off
+
+The DSI host IRQ is requested with IRQF_NO_AUTOEN and only enabled in
+dsi_mgr_bridge_power_on() after both hosts are powered on. But
+dsi_ctrl_enable() unmasks the DSI error interrupt in INTR_CTRL before
+that, and the firmware may have left other sources unmasked.
+
+The DSI interrupt is a level-triggered child of the MDSS chained
+handler, whose irq_chip mask only updates a software bitmap. While the
+child IRQ is disabled, msm_mdss_irq() dispatches to handle_level_irq(),
+which skips the handler, so the source is never cleared and the MDSS
+interrupt fires again at once: the CPU that takes it never leaves
+interrupt context.
+
+On the Lumia 950 XL (MSM8994, bonded DSI command mode, display taken
+over from the UEFI) the links routinely latch PHY contention and FIFO
+errors while they come up. When such an error asserts inside the window
+between dsi_ctrl_enable() and enable_irq(), CPU0 locks up in this storm
+right after the DSI1 link clocks are enabled: RCU stalls, SD card and
+ADC timeouts, green stripes on the panel. About one in four takeovers
+hit it.
+
+Mask all sources and ack their status in dsi_ctrl_enable(). Unmask the
+error interrupt in msm_dsi_host_enable_irq(), after acking the errors
+latched while nobody listened. Mask everything again before disabling
+the IRQ, and once more after cancelling the error worker, which
+re-enables the error interrupt.
+
+Signed-off-by: agrucza <a.grucza@gmx.net>
+---
+ drivers/gpu/drm/msm/dsi/dsi_host.c | 47 +++++++++++++++++++++++++++++-
+ 1 file changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index 73b27a285..f90e53fed 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -767,6 +767,18 @@ static void dsi_intr_ctrl(struct msm_dsi_host *msm_host, u32 mask, int enable)
+ 	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+ }
+ 
++static void dsi_intr_mask_all(struct msm_dsi_host *msm_host)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&msm_host->intr_lock, flags);
++	/* the status bits are write-1-to-clear, the mask bits end up 0 */
++	dsi_write(msm_host, REG_DSI_INTR_CTRL,
++		  DSI_IRQ_CMD_DMA_DONE | DSI_IRQ_CMD_MDP_DONE |
++		  DSI_IRQ_VIDEO_DONE | DSI_IRQ_BTA_DONE | DSI_IRQ_ERROR);
++	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
++}
++
+ static inline enum dsi_traffic_mode dsi_get_traffic_mode(const u32 mode_flags)
+ {
+ 	if (mode_flags & MIPI_DSI_MODE_VIDEO_BURST)
+@@ -1207,7 +1219,14 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
+ 	/* allow only ack-err-status to generate interrupt */
+ 	dsi_write(msm_host, REG_DSI_ERR_INT_MASK0, 0x13ff3fe0);
+ 
+-	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
++	/*
++	 * Mask every interrupt source and ack what is latched. The host IRQ
++	 * is still disabled here (IRQF_NO_AUTOEN), and the MDSS chained
++	 * handler cannot mask a source in hardware: a source asserted now
++	 * would re-raise the MDSS interrupt forever. The error interrupt is
++	 * unmasked in msm_dsi_host_enable_irq().
++	 */
++	dsi_intr_mask_all(msm_host);
+ 
+ 	dsi_write(msm_host, REG_DSI_CLK_CTRL, DSI_CLK_CTRL_ENABLE_CLKS);
+ 
+@@ -2859,6 +2878,24 @@ void msm_dsi_host_enable_irq(struct mipi_dsi_host *host)
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
++	/*
++	 * Errors latched while the link came up (PHY contention, FIFO) had
++	 * no handler; ack them so the error interrupt starts from a clean
++	 * state, then unmask it.
++	 */
++	dsi_clk_status(msm_host);
++	dsi_fifo_status(msm_host);
++	dsi_ack_err_status(msm_host);
++	dsi_timeout_status(msm_host);
++	dsi_status(msm_host);
++	dsi_dln0_phy_err(msm_host);
++	if (msm_host->err_work_state)
++		dev_dbg(&msm_host->pdev->dev,
++			"acked errors latched before irq enable: %x\n",
++			msm_host->err_work_state);
++	msm_host->err_work_state = 0;
++
++	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
+ 	enable_irq(msm_host->irq);
+ }
+ 
+@@ -2866,7 +2903,15 @@ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host)
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
++	/*
++	 * Mask the sources before the host IRQ goes off (see
++	 * dsi_ctrl_enable()). The error worker re-enables the error
++	 * interrupt, so mask again once it can no longer run.
++	 */
++	dsi_intr_mask_all(msm_host);
+ 	disable_irq(msm_host->irq);
++	cancel_work_sync(&msm_host->err_work);
++	dsi_intr_mask_all(msm_host);
+ }
+ 
+ int msm_dsi_host_enable(struct mipi_dsi_host *host)
+-- 
+2.43.0
+
