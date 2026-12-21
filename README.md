@@ -435,6 +435,7 @@ git log --format='%h %an: %s' -8
 | 0018 | this repo | Device tree binding: a `qcom,qca6174-bt` powered by the sequencer needs no `clocks`/`enable-gpios` of its own |
 | 0019 | this repo | `hci_qca`: power a ROME without `enable-gpios` through the power sequencer, as for the WCN chips |
 | 0020 | this repo | Lumia device tree (`octagon.dtsi`): Bluetooth power, sleep clock and BT_EN through `wcn_pmu`. Before, Bluetooth's first power-on always timed out because only the WLAN side switched the module LDO on |
+| 0021 | this repo | GPU SMMU (`qcom_iommu`): do not power the SMMU before the GPU rails are on (they are switched on when the GPU is first opened). Before, every resume at boot tried to start the GFX3D clock and logged `oxili_gfx3d_clk status stuck at 'off'` with a backtrace (6 times per boot) |
 
 0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL. 0006 and 0007 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -461,7 +462,7 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build mmo_defconfig
 | `PCIE_QCOM`, `PHY_QCOM_QMP_PCIE_8994`, `ATH10K_PCI` | PCIe and the QCA6174 Wi-Fi |
 | `NR_CPUS=8` | All 8 cores (4× Cortex-A53, 4× Cortex-A57) |
 
-Change five things:
+Change six things:
 
 ```
 ./scripts/config --file ../build/.config --disable QCOM_CLK_CPU_MSM8994 --disable CPUFREQ_DT
@@ -469,6 +470,7 @@ Change five things:
 ./scripts/config --file ../build/.config --module DRM_MSM --disable FW_LOADER_USER_HELPER_FALLBACK --disable FW_LOADER_USER_HELPER
 ./scripts/config --file ../build/.config --module CFG80211 --module MAC80211 --module ATH10K --module ATH10K_PCI
 ./scripts/config --file ../build/.config --module BT --module BT_HCIUART --module BT_QCA --module BT_HIDP
+./scripts/config --file ../build/.config --disable MODULE_COMPRESS_GZIP --enable MODULE_COMPRESS_XZ --enable DEVFREQ_THERMAL
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 ```
 
@@ -476,15 +478,17 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 - **Display driver as a module** (`DRM_MSM=m`): built in, the GPU part asks for `qcom/a420_pm4.fw` before the root filesystem is mounted and the boot stalls. As a module it loads later, with the firmware from `/lib/firmware` ([12.6](#126-display-driver-msm)). Needs patch 0008. The firmware loader fallback (`FW_LOADER_USER_HELPER*`) is off in the tested configuration.
 - **Wi-Fi as modules** (`CFG80211`, `MAC80211`, `ATH10K`, `ATH10K_PCI` = `m`): built in, `ath10k_pci` probes as soon as PCIe has its link (about 9 s) and asks for `ath10k/QCA6174/hw3.0/firmware-*.bin` before the root filesystem is mounted; it fails (`could not fetch firmware files (-2)`) and never retries, so there is no Wi-Fi interface. Built-in `cfg80211` fails the same way on `regulatory.db`. As modules, udev loads them after the root filesystem is mounted. `WCN36XX` (Wi-Fi of other Qualcomm SoCs, unused here) becomes a module with them.
 - **Bluetooth as modules** (`BT`, `BT_HCIUART`, `BT_QCA`, `BT_HIDP` = `m`): built in, `hci_qca` sets up the controller before the root filesystem is mounted; without `qca/rampatch_00440302.bin` and `qca/nvm_00440302.bin` it silently keeps running the controller's ROM firmware (`QCA Failed to request file … (-2)`). As modules, udev loads them later.
+- **Module compression XZ** (`MODULE_COMPRESS_XZ`): `mmo_defconfig` turns module compression on, which defaults to gzip (`.ko.gz`). Debian's `kmod` is built without zlib (`kmod --version` shows `-ZLIB`), so `depmod` writes an empty `modules.dep`, `modprobe` finds nothing and no module loads (no display driver, Wi-Fi, Bluetooth). XZ is what Debian's own kernels use.
+- **GPU cooling device** (`DEVFREQ_THERMAL`): lets the GPU register as a cooling device (`devfreq-fdb00000.gpu` in `/sys/class/thermal`). Without it `msm` logs `Couldn't register GPU cooling device`. The device tree has no throttling rule for the GPU yet (only the critical trip at 115 °C).
 - **Legacy USB gadgets** (`USB_ETH`, `USB_MASS_STORAGE`, `USB_G_SERIAL`, `USB_G_ACM_MS`): built in, they take the USB controller at boot (the PC sees an "RNDIS/Ethernet Gadget"), and the configfs gadget of [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005) cannot bind. Configfs functions (NCM, ACM, mass storage, …) stay available.
 
 Check:
 
 ```
-grep -E "CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_BT=|CONFIG_BT_HCIUART=|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER" ../build/.config
+grep -E "CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_BT=|CONFIG_BT_HCIUART=|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER|CONFIG_MODULE_COMPRESS_(GZIP|XZ)|CONFIG_DEVFREQ_THERMAL" ../build/.config
 ```
 
-Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM`, `=m` for `ATH10K_PCI`, `CFG80211`, `MAC80211`, `BT`, `BT_HCIUART` and `DRM_MSM`, `CONFIG_NR_CPUS=8`.
+Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM`, `=m` for `ATH10K_PCI`, `CFG80211`, `MAC80211`, `BT`, `BT_HCIUART` and `DRM_MSM`, `CONFIG_NR_CPUS=8`, `=y` for `MODULE_COMPRESS_XZ` and `DEVFREQ_THERMAL`, `is not set` for `MODULE_COMPRESS_GZIP`.
 
 ### 8.5 Build
 
@@ -503,6 +507,36 @@ Outputs: `Image` (about 29 MB) and `msm8994-msft-lumia-octagon-cityman.dtb`. A f
 - The USB controller (`usb3_dwc3`) is fixed to `dr_mode = "peripheral"`, limited to high-speed, and has **no PHY node**. Without patches 0001-0004 the Synopsys USB2 PHY stays uninitialised on Lumia UEFI. Patch 0005 adds `snps,usb2-gadget-lpm-disable` (see [Known issues](#14-known-issues)).
 - PCIe controller `pcie1` with the QCA6174 Wi-Fi, display (MDSS, both DSI links) and GPU are enabled.
 - Patch 0010 adds the UEFI boot framebuffer (`/chosen/framebuffer@400000`, 1080x1920) with the MDSS clocks and power domain, and reserves its memory.
+
+### 8.6 Update the kernel on a running phone
+
+Once the phone runs and is reachable over USB networking ([10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005)), a new kernel can be installed without taking the SD card out. The device tree is not replaced here: it carries the Bluetooth address added in [12.7](#127-bluetooth). If a patch changes the device tree, copy the new `cityman.dtb` as well and repeat that step.
+
+On the PC (after [8.5](#85-build)):
+
+```
+R=$(make -s ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build kernelrelease); echo $R
+S=$(mktemp -d); echo $S
+make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build INSTALL_MOD_PATH=$S INSTALL_MOD_STRIP=1 modules_install
+ls $S/lib/modules/$R/kernel/drivers/gpu/drm/msm/
+tar -C $S/lib/modules -czf ~/modules-$R.tar.gz $R
+scp ../build/arch/arm64/boot/Image ~/modules-$R.tar.gz <user>@172.16.42.1:/tmp/
+```
+
+Expected: `msm.ko.xz` (not `.ko.gz`, see [8.4](#84-configure)). On the phone:
+
+```
+R=$(ls /tmp/modules-*.tar.gz | sed 's|/tmp/modules-||;s|\.tar\.gz||'); echo $R
+sudo tar -C /lib/modules -xzf /tmp/modules-$R.tar.gz
+sudo depmod -a $R
+ls -l /lib/modules/$R/modules.dep
+sudo modinfo -n msm -k $R
+sudo cp /boot/Image /boot/Image.old
+sudo cp /tmp/Image /boot/Image
+sudo reboot
+```
+
+Expected: `modules.dep` larger than 0 bytes, the path to `msm.ko.xz`. After the reboot `uname -r` shows the new release. Keep `/boot/Image.old` until the new kernel works; if it does not boot, put the SD card in the PC and copy `boot/Image.old` back to `boot/Image`. Then remove `/boot/Image.old` and the old `/lib/modules/` directory on the phone, and the `mktemp` directory and the archive on the PC.
 
 ---
 
@@ -1130,7 +1164,9 @@ timeout 15 kmscube
 sudo dmesg | tail -30
 ```
 
-Expected: renderer `FD430` (OpenGL 3.1, OpenGL ES 3.1; not `llvmpipe`), a spinning cube on the display for 15 seconds, and no new kernel messages (no `fault`, `hang`, `timeout`, `recover`). Tested: `kmscube` runs at about 30 fps after the first seconds (cause not examined yet).
+Expected: renderer `FD430` (OpenGL 3.1, OpenGL ES 3.1; not `llvmpipe`), a spinning cube on the display for 15 seconds, and no new kernel messages (no `fault`, `hang`, `timeout`, `recover`). Tested: `kmscube` ran at about 30 fps in one run and about 50 fps in another (cause of the difference not examined).
+
+The GPU is powered only when it is first opened, so the GPU SMMU must not be started before that. With patch 0021 the boot log has no `oxili_gfx3d_clk status stuck at 'off'` warnings (`sudo dmesg | grep -c "stuck at 'off'"` prints `0`), and with `DEVFREQ_THERMAL` ([8.4](#84-configure)) no `Couldn't register GPU cooling device`.
 
 ## 13. Debugging without a keyboard
 
@@ -1191,12 +1227,12 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | Flash mode via Volume Up | Phone shows up as `QUALCOMM MSM DEVICE` (`USB\VID_045E&PID_062A`) without a matching driver on Windows 11, WPinternals does not detect it. Keep Windows 10 Mobile as the default boot entry and use WPinternals from there. |
 | Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving is off** (`wifi.powersave = 2`): with it on, the firmware fetches buffered frames only about once a second (pings 150-800 ms); it would save about 100 mA. Cause open, see [12.5](#125-wi-fi). Notes: it uses the phone's own board data (patch 0016 and `board-2.bin`, see [12.5](#125-wi-fi)); the phone's own MAC address comes from the DPP partition (see [12.5](#125-wi-fi)). |
 | USB: cable unplug not noticed | ⚠️ After unplugging, `usb0` stays `UP,LOWER_UP` and its routes stay. Probably because the glue driver forces "VBUS valid" in `HS_PHY_CTRL` (needed to start the controller), so the controller never sees VBUS go away *(unverified)*. Effect so far: see the DNS note in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005). |
-| IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0009). The GPU SMMU logs `oxili_gfx3d_clk status stuck at 'off'` warnings (with a backtrace, followed by `Failed to enable clk '(null)': -16`) whenever it is resumed before the GPU was first opened: the GPU power rails are switched on only when the GPU is first used, so the clock cannot start yet. Harmless so far, see [12.9](#129-gpu-adreno-430). |
+| IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0009). The GPU SMMU starts only once the GPU is first used (patch 0021); before that it logged `oxili_gfx3d_clk status stuck at 'off'` warnings at every boot. |
 | Display (`msm`) | ✅ With patches 0008-0015, loaded at boot ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. |
 | Display: boot console stops updating | ✅ Fixed by patch 0014. The display SMMU probes before the boot framebuffer and switched the MDSS AHB/AXI clocks off when it went idle, so the panel sometimes froze (half or whole screen) before `msm` was loaded. |
 | Type-C (UC120) | Not needed for USB-A-to-C cables. Not checked with this kernel. |
-| Bluetooth | ✅ With patches 0017-0020: `hci0` comes up on the first try, loads its firmware and uses the phone's own address from the DPP; scanning (BR/EDR and LE) and pairing work ([12.7](#127-bluetooth)). Tested: pairing with a phone (Secure Simple Pairing). Audio over Bluetooth not tested (no sound card yet). |
-| GPU (Adreno 430) | ✅ Works without changes ([12.9](#129-gpu-adreno-430)): freedreno `FD430` with OpenGL 3.1 / OpenGL ES 3.1, `kmscube` renders on the display without kernel errors. About 30 fps in `kmscube` (cause not examined; CPU frequency scaling is off). Not yet tested: a graphical session, long runs, suspend. |
+| Bluetooth | ✅ With patches 0017-0020: `hci0` comes up on the first try, loads its firmware and uses the phone's own address from the DPP; scanning (BR/EDR and LE) and pairing work ([12.7](#127-bluetooth)). Tested: pairing with a phone (Secure Simple Pairing). Audio over Bluetooth not tested (no sound card yet). ⚠️ Seen once: after the firmware setup the controller did not answer the next `HCI_Reset` (`Bluetooth: hci0: Opcode 0x0c03 failed: -110`), so there was no controller (`btmgmt info`: `Index list with 0 items`); after a reboot it worked. Cause unknown. |
+| GPU (Adreno 430) | ✅ Works without changes ([12.9](#129-gpu-adreno-430)): freedreno `FD430` with OpenGL 3.1 / OpenGL ES 3.1, `kmscube` renders on the display without kernel errors. 30-50 fps in `kmscube` (not examined; CPU frequency scaling is off). Not yet tested: a graphical session, long runs, suspend. |
 | Touchscreen (Synaptics S3708, RMI4) | ✅ Works without changes ([12.8](#128-touchscreen)): reported range matches the panel (0-1439 x 0-2559), origin at the top left, multi-touch (separate slots per finger). Not yet tested in a graphical session. |
 | ADSP / audio | ❌ Firmware missing, sound card deferred (previous kernel). Not rechecked. |
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |

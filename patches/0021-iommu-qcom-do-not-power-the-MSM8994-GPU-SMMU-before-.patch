@@ -1,0 +1,84 @@
+From c29299dc037cdf96e93295499f06f08687c49ceb Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 19:02:15 +0000
+Subject: [PATCH] iommu: qcom: do not power the MSM8994 GPU SMMU before the GPU
+ rails
+
+The MSM8994 GPU SMMU uses the GPU's GFX3D clock as its TBU clock, and
+that clock only runs once the GX rail is on. The rail is switched on
+when the GPU is first opened (msm8994_oxili_pre_gpu_power() from
+adreno_load_gpu()), but probe, the default domain and the msm VM
+creation resume the SMMU long before that. Each of these resumes
+enabled the clocks, timed out with a "oxili_gfx3d_clk status stuck at
+'off'" warning and backtrace, failed with -EBUSY, and init_domain then
+programmed the context bank of the unpowered block anyway.
+
+Refuse the resume with -EAGAIN until the rails are voted (no runtime PM
+error, the device stays suspended as before), and keep the context bank
+configuration in the context until then: the first resume after the
+vote programs it through ctx_restore, as it already did.
+
+No change once the GPU is in use.
+---
+ drivers/iommu/arm/arm-smmu/qcom_iommu.c | 31 ++++++++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/iommu/arm/arm-smmu/qcom_iommu.c b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+index 6cdfff9c4..2d531426f 100644
+--- a/drivers/iommu/arm/arm-smmu/qcom_iommu.c
++++ b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+@@ -307,6 +307,18 @@ static bool qcom_iommu_is_msm8994_gpu(const struct device *dev)
+ 	       of_device_is_compatible(dev->of_node, "qcom,msm8994-gpu-iommu");
+ }
+ 
++/*
++ * The MSM8994 GPU SMMU sits behind the GPU's GX rail, which is switched on
++ * only when the GPU is first opened (msm8994_oxili_pre_gpu_power() from
++ * adreno_load_gpu()). Until then its TBU clock (GFX3D) cannot run and its
++ * registers are not reachable.
++ */
++static bool qcom_iommu_hw_powered(struct qcom_iommu_dev *qcom_iommu)
++{
++	return !qcom_iommu_is_msm8994_gpu(qcom_iommu->dev) ||
++	       msm8994_oxili_pre_gpu_voted();
++}
++
+ static irqreturn_t qcom_iommu_fault(int irq, void *dev)
+ {
+ 	struct qcom_iommu_ctx *ctx = dev;
+@@ -587,7 +599,13 @@ static int qcom_iommu_init_domain(struct iommu_domain *domain,
+ 
+ 		ctx->sctlr = reg;
+ 
+-		qcom_iommu_program_ctx(qcom_iommu, ctx);
++		/*
++		 * Before the GPU rails are up the context bank cannot be
++		 * written; resume programs it from ctx (ctx_restore) once
++		 * the SMMU can be powered.
++		 */
++		if (qcom_iommu_hw_powered(qcom_iommu))
++			qcom_iommu_program_ctx(qcom_iommu, ctx);
+ 
+ 		ctx->domain = domain;
+ 	}
+@@ -1479,6 +1497,17 @@ static int __maybe_unused qcom_iommu_resume(struct device *dev)
+ 			return ret;
+ 	}
+ 
++	/*
++	 * Bind (iommu group, default domain, msm VM creation) resumes the
++	 * GPU SMMU before the GPU rails are up; enabling the GFX3D clock
++	 * then only times out ("status stuck at 'off'"). Refuse the resume
++	 * for now: -EAGAIN leaves the device suspended without a runtime PM
++	 * error, so the first resume after the rails are voted does the
++	 * full setup below.
++	 */
++	if (!qcom_iommu_hw_powered(qcom_iommu))
++		return -EAGAIN;
++
+ 	ret = clk_bulk_prepare_enable(CLK_NUM, qcom_iommu->clks);
+ 	if (ret < 0)
+ 		return ret;
+-- 
+2.43.0
+
