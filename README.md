@@ -1083,6 +1083,29 @@ bluetoothctl
 
 Then, inside `bluetoothctl`: `agent on`, `default-agent`, `scan on` (wait for the device's `[NEW] Device XX:XX:… name` line), `pair XX:XX:…`, confirm the passkey on both devices (`yes`), `scan off`, `info XX:XX:…` (expected: `Paired: yes`, `Bonded: yes`), `quit`.
 
+### 12.8 Touchscreen
+
+*(nothing to patch or configure: the device tree node comes from EpicLPer's kernel tree, the RMI4 driver is built in by `mmo_defconfig`)*
+
+The Synaptics S3708 touch controller sits on `blsp1_i2c1` at address `0x4b` and is driven by `rmi4_i2c`. Check:
+
+```
+sudo dmesg | grep -i rmi4
+grep -A4 "Synaptics S3708AR" /proc/bus/input/devices
+```
+
+Expected: `rmi4_f01: found RMI device, manufacturer: Synaptics, product: S3708AR`, and an input device `Synaptics S3708AR` with an `eventN` handler.
+
+**Test touches** with `evtest`, which prints every touch with its coordinates:
+
+```
+sudo apt install evtest
+E=$(grep -l "Synaptics S3708AR" /sys/class/input/event*/device/name | sed 's|/device/name||;s|.*/||'); echo $E
+sudo evtest /dev/input/$E
+```
+
+Expected: `ABS_MT_POSITION_X` 0-1439 and `ABS_MT_POSITION_Y` 0-2559 (the panel's 1440x2560), `INPUT_PROP_DIRECT`. Tested: a tap at the top left gives about (73, 120), one at the bottom right about (1282, 2474), so the origin is at the top left of the portrait display and the axes are not swapped; two fingers show up in separate slots (`ABS_MT_SLOT` 0 and 1). Stop `evtest` with Ctrl+C.
+
 ## 13. Debugging without a keyboard
 
 ### Film the screen
@@ -1147,6 +1170,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | Display: boot console stops updating | ✅ Fixed by patch 0014. The display SMMU probes before the boot framebuffer and switched the MDSS AHB/AXI clocks off when it went idle, so the panel sometimes froze (half or whole screen) before `msm` was loaded. |
 | Type-C (UC120) | Not needed for USB-A-to-C cables. Not checked with this kernel. |
 | Bluetooth | ✅ With patches 0017-0020: `hci0` comes up on the first try, loads its firmware and uses the phone's own address from the DPP; scanning (BR/EDR and LE) and pairing work ([12.7](#127-bluetooth)). Tested: pairing with a phone (Secure Simple Pairing). Audio over Bluetooth not tested (no sound card yet). |
+| Touchscreen (Synaptics S3708, RMI4) | ✅ Works without changes ([12.8](#128-touchscreen)): reported range matches the panel (0-1439 x 0-2559), origin at the top left, multi-touch (separate slots per finger). Not yet tested in a graphical session. |
 | ADSP / audio | ❌ Firmware missing, sound card deferred (previous kernel). Not rechecked. |
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
 | Temperature sensors | ✅ `/sys/class/thermal`: one sensor per CPU core (`cpu0-thermal` … `cpu7-thermal`), GPU, eMMC, PMIC, battery and others. `pa-therm1` and `quiet-therm` read -40 °C (not connected). |
@@ -1163,7 +1187,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 
 1. Debug channel: framebuffer console ✅, USB networking/SSH ✅
 2. Basics: eMMC/SD ✅, 8 cores ✅, thermal sensors ✅, battery gauge ✅, charging ✅ (wall charger), CPU frequency ❌
-3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4), GPU (Adreno 430, freedreno)
+3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4) ✅, GPU (Adreno 430, freedreno)
 4. Wi-Fi ✅, Bluetooth ✅
 5. Suspend, charge limit, Type-C (UC120)
 6. Audio (WCD9330, amplifiers)
