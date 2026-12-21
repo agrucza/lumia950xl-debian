@@ -745,7 +745,7 @@ Later changes to the boot entries: edit `/boot/grub/grub.cfg` on the phone, no G
 | `acpi=no` | Use the device tree, not the Windows ACPI tables provided by the UEFI. |
 | `console=tty0` | Kernel messages on the framebuffer console. |
 | `clk_ignore_unused`, `pd_ignore_unused`, `regulator_ignore_unused` | Do not switch off clocks, power domains and regulators that no driver claims. The UEFI's display (and possibly other hardware) relies on them. |
-| (no `initcall_blacklist`) | Earlier versions of this guide blocked `qcom_iommu_init` (hard reset in the IOMMU probe) and `msm_drm_register` (hang in the display probe). With patches 0009-0015 both run; `msm` is a module and loads at boot once its firmware is installed ([12.6](#126-display-driver-msm)). Tested with the debug entry. |
+| (no `initcall_blacklist`) | Earlier versions of this guide blocked `qcom_iommu_init` (hard reset in the IOMMU probe) and `msm_drm_register` (hang in the display probe). With patches 0009-0015 both run; `msm` is a module and loads at boot once its firmware is installed ([12.6](#126-display-driver-msm)). Tested with both entries. |
 | `loglevel=8 ignore_loglevel initcall_debug` | Debug entry only: print every initcall with its return value. Shows exactly where a boot hangs. |
 
 `search --label` in GRUB works with filesystem labels; that is how GRUB finds `/boot/Image` and `/boot/grub/grub.cfg` on the SD card.
