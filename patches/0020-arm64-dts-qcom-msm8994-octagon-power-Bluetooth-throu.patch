@@ -1,0 +1,74 @@
+From 598099eb9eb1b8f8d4a93fce3929912cb779bf77 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 17:41:58 +0000
+Subject: [PATCH 20/20] arm64: dts: qcom: msm8994-octagon: power Bluetooth
+ through the QCA6174 sequencer
+
+Bluetooth and WLAN of the QCA6174 module share the module's 3.3 V LDO
+(wlan_vreg) and the sleep clock (divclk4). Only the WLAN side switched the
+LDO on (wlan_en, from the PCIe controller), so Bluetooth's first power-on
+at about 6.2 s always timed out and it only came up on the retry, after
+PCIe had powered the module at about 7.5 s.
+
+Give wcn_pmu the LDO, the sleep clock and BT_EN, and drop enable-gpios,
+the sleep clock and the unused vddio-supply from the Bluetooth node, so
+hci_qca powers Bluetooth through the sequencer. The PCIe PHY rail and
+WLAN_EN stay on pcie1, where the PCIe controller handles them.
+
+Signed-off-by: agrucza <a.grucza@gmx.net>
+---
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  | 25 ++++++++-----------
+ 1 file changed, 11 insertions(+), 14 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+index e6b0b9b77..8df08ba73 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+@@ -79,18 +79,20 @@ divclk4: divclk4 {
+ 	};
+ 
+ 	/*
+-	 * QCA6174 as a power-sequencing provider (models the WLAN PMU via
+-	 * pwrseq-qcom-wcn). The discrete
+-	 * Rome chip is powered by the PCIe PHY rail (vdda), the module enable
+-	 * line (vddpe-3v3 = wlan_en), and clocked by the 32.768 kHz sleep clock
+-	 * (divclk4). The provider enables them in order before the RC is trained.
++	 * QCA6174 as a power-sequencing provider (pwrseq-qcom-wcn). WLAN (PCIe)
++	 * and Bluetooth (UART) of the module share its 3.3 V LDO (wlan_vreg)
++	 * and the 32.768 kHz sleep clock (divclk4). Bluetooth gets them, and
++	 * then BT_EN, from here; without that it only came up once the PCIe
++	 * controller had powered the module through wlan_en. WLAN_EN stays with
++	 * the PCIe controller (vddpe-3v3 on pcie1).
+ 	 */
+ 	wcn_pmu: power-sequencer {
+ 		compatible = "qcom,qca6174-pmu";
+-		vdda-supply = <&vreg_l28a_1p0>;
+-		vddpe-3v3-supply = <&wlan_en>;
++		vdd3p3-supply = <&wlan_vreg>;
+ 		clocks = <&divclk4>;
+-		#power-domain-cells = <0>;
++		bt-enable-gpios = <&pm8994_gpios 19 GPIO_ACTIVE_HIGH>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&bt_en_gpios>;
+ 	};
+ 
+ 	/*
+@@ -697,14 +699,9 @@ connector {
+ &blsp2_uart2 {
+ 	status = "okay";
+ 
++	/* Supplies, sleep clock and BT_EN come from wcn_pmu */
+ 	qca6174_bt: bluetooth {
+ 		compatible = "qcom,qca6174-bt";
+-		pinctrl-names = "default";
+-		pinctrl-0 = <&bt_en_gpios>;
+-
+-		enable-gpios = <&pm8994_gpios 19 GPIO_ACTIVE_HIGH>;
+-		vddio-supply = <&vreg_s4a_1p8>;
+-		clocks = <&divclk4>;
+ 		interrupt-parent = <&tlmm>;
+ 		interrupts = <19 IRQ_TYPE_EDGE_RISING>;
+ 		qcom,local-bd-address-broken;
+-- 
+2.43.0
+

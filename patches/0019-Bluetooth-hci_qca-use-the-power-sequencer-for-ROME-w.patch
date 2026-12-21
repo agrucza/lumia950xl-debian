@@ -1,0 +1,69 @@
+From db83f5e5490abbcf7c9c073626814a281b57c1a7 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 17:41:58 +0000
+Subject: [PATCH 19/20] Bluetooth: hci_qca: use the power sequencer for ROME
+ without enable-gpios
+
+A QCA6174 (ROME) Bluetooth part can share its supplies and sleep clock
+with the WLAN part of the same module. hci_qca then cannot power it by
+toggling BT_EN alone, because nothing has switched the module on yet.
+
+As for the WCN chips, use the "bluetooth" power sequencer target when the
+node has no enable-gpios: the sequencer enables the shared supplies, the
+sleep clock and BT_EN, and power-on goes through qca_regulator_init() as
+for QCA6390. Nodes with enable-gpios keep the old behaviour.
+
+Signed-off-by: agrucza <a.grucza@gmx.net>
+---
+ drivers/bluetooth/hci_qca.c | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/drivers/bluetooth/hci_qca.c b/drivers/bluetooth/hci_qca.c
+index faa964735..50b5a804a 100644
+--- a/drivers/bluetooth/hci_qca.c
++++ b/drivers/bluetooth/hci_qca.c
+@@ -1869,6 +1869,11 @@ static int qca_power_on(struct hci_dev *hdev)
+ 
+ 	default:
+ 		qcadev = serdev_device_get_drvdata(hu->serdev);
++		if (qcadev->bt_power && qcadev->bt_power->pwrseq) {
++			/* ROME powered by its power sequencer, see probe */
++			ret = qca_regulator_init(hu);
++			break;
++		}
+ 		if (qcadev->bt_en) {
+ 			gpiod_set_value_cansleep(qcadev->bt_en, 1);
+ 			/* Controller needs time to bootup. */
+@@ -2521,6 +2526,29 @@ static int qca_serdev_probe(struct serdev_device *serdev)
+ 		fallthrough;
+ 
+ 	default:
++		if (qcadev->btsoc_type == QCA_ROME && dev_of_node(&serdev->dev) &&
++		    !device_property_present(&serdev->dev, "enable-gpios")) {
++			/*
++			 * A ROME without its own BT_EN line in DT shares its
++			 * supplies with the WLAN part of the same module; a
++			 * power sequencer then owns the supplies, the sleep
++			 * clock and BT_EN.
++			 */
++			qcadev->bt_power = devm_kzalloc(&serdev->dev,
++							sizeof(struct qca_power),
++							GFP_KERNEL);
++			if (!qcadev->bt_power)
++				return -ENOMEM;
++
++			qcadev->bt_power->pwrseq = devm_pwrseq_get(&serdev->dev,
++								   "bluetooth");
++			if (IS_ERR(qcadev->bt_power->pwrseq))
++				return dev_err_probe(&serdev->dev,
++						     PTR_ERR(qcadev->bt_power->pwrseq),
++						     "failed to get the power sequencer\n");
++			break;
++		}
++
+ 		qcadev->bt_en = devm_gpiod_get_optional(&serdev->dev, "enable",
+ 					       GPIOD_OUT_LOW);
+ 		if (IS_ERR(qcadev->bt_en)) {
+-- 
+2.43.0
+

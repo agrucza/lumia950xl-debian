@@ -13,7 +13,7 @@ Everything marked *(untested)* is planned but not yet verified on real hardware.
 | `README.md` | This guide |
 | `patches/` | Kernel patches, applied with `git am` on top of the tested kernel commit (see [step 8](#8-build-the-kernel)) |
 
-The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They keep their original authors in the `From:` header: 0001-0003 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0004 and 0005 are from this repo (device tree for the Lumia 950 XL), 0006 and 0007 are PCIe fixes from linux-talkman, 0008-0015 are from this repo (display), 0016 is from this repo (Wi-Fi board data). You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
+The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They keep their original authors in the `From:` header: 0001-0003 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0004 and 0005 are from this repo (device tree for the Lumia 950 XL), 0006 and 0007 are PCIe fixes from linux-talkman, 0008-0015 are from this repo (display), 0016 is from this repo (Wi-Fi board data), 0017-0020 are from this repo (Bluetooth power). You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
 
 Tested on: Lumia 950 XL **RM-1085** (single SIM). The dual-SIM RM-1116 should behave the same but has not been tested.
 
@@ -431,6 +431,10 @@ git log --format='%h %an: %s' -8
 | 0014 | this repo | Clock controller: hold the display bus and core clocks the UEFI left on (MDSS AHB/AXI, MMSS_MISC_AHB, MDP, VSYNC) until all consumers have bound, so the display SMMU probe does not switch them off under the boot framebuffer. The DSI link clocks (byte, pixel, escape) are left to `msm`, which must reprogram them while they are off |
 | 0015 | this repo | DSI: keep the DSI interrupt sources masked while the host IRQ is still off. Link errors latched during the takeover otherwise caused an interrupt storm in the MDSS interrupt handler (about 1 in 4 takeovers: green stripes, system hang) |
 | 0016 | this repo | Lumia 950 XL device tree: describe the Wi-Fi chip with `qcom,calibration-variant = "MS_Lumia_950XL"`, so ath10k can load the phone's own board data ([12.5](#125-wi-fi)) |
+| 0017 | this repo | Power sequencer (`pwrseq-qcom-wcn`): power the QCA6174 from its module LDO and sleep clock, and give the Bluetooth part its BT_EN (`bluetooth` target); WLAN_EN stays with the PCIe controller |
+| 0018 | this repo | Device tree binding: a `qcom,qca6174-bt` powered by the sequencer needs no `clocks`/`enable-gpios` of its own |
+| 0019 | this repo | `hci_qca`: power a ROME without `enable-gpios` through the power sequencer, as for the WCN chips |
+| 0020 | this repo | Lumia device tree (`octagon.dtsi`): Bluetooth power, sleep clock and BT_EN through `wcn_pmu`. Before, Bluetooth's first power-on always timed out because only the WLAN side switched the module LDO on |
 
 0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL. 0006 and 0007 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -457,28 +461,30 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build mmo_defconfig
 | `PCIE_QCOM`, `PHY_QCOM_QMP_PCIE_8994`, `ATH10K_PCI` | PCIe and the QCA6174 Wi-Fi |
 | `NR_CPUS=8` | All 8 cores (4× Cortex-A53, 4× Cortex-A57) |
 
-Change four things:
+Change five things:
 
 ```
 ./scripts/config --file ../build/.config --disable QCOM_CLK_CPU_MSM8994 --disable CPUFREQ_DT
 ./scripts/config --file ../build/.config --disable USB_ETH --disable USB_MASS_STORAGE --disable USB_G_SERIAL --disable USB_G_ACM_MS
 ./scripts/config --file ../build/.config --module DRM_MSM --disable FW_LOADER_USER_HELPER_FALLBACK --disable FW_LOADER_USER_HELPER
 ./scripts/config --file ../build/.config --module CFG80211 --module MAC80211 --module ATH10K --module ATH10K_PCI
+./scripts/config --file ../build/.config --module BT --module BT_HCIUART --module BT_QCA --module BT_HIDP
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 ```
 
 - **CPU frequency scaling** (`QCOM_CLK_CPU_MSM8994`, `CPUFREQ_DT`): linux-talkman removed the same scaling on the Lumia 950 because the phone froze with it (see [Known issues](#14-known-issues)). Without it the cores keep the clocks the UEFI sets. Not tested with scaling on the 950 XL.
 - **Display driver as a module** (`DRM_MSM=m`): built in, the GPU part asks for `qcom/a420_pm4.fw` before the root filesystem is mounted and the boot stalls. As a module it loads later, with the firmware from `/lib/firmware` ([12.6](#126-display-driver-msm)). Needs patch 0008. The firmware loader fallback (`FW_LOADER_USER_HELPER*`) is off in the tested configuration.
 - **Wi-Fi as modules** (`CFG80211`, `MAC80211`, `ATH10K`, `ATH10K_PCI` = `m`): built in, `ath10k_pci` probes as soon as PCIe has its link (about 9 s) and asks for `ath10k/QCA6174/hw3.0/firmware-*.bin` before the root filesystem is mounted; it fails (`could not fetch firmware files (-2)`) and never retries, so there is no Wi-Fi interface. Built-in `cfg80211` fails the same way on `regulatory.db`. As modules, udev loads them after the root filesystem is mounted. `WCN36XX` (Wi-Fi of other Qualcomm SoCs, unused here) becomes a module with them.
+- **Bluetooth as modules** (`BT`, `BT_HCIUART`, `BT_QCA`, `BT_HIDP` = `m`): built in, `hci_qca` sets up the controller before the root filesystem is mounted; without `qca/rampatch_00440302.bin` and `qca/nvm_00440302.bin` it silently keeps running the controller's ROM firmware (`QCA Failed to request file … (-2)`). As modules, udev loads them later.
 - **Legacy USB gadgets** (`USB_ETH`, `USB_MASS_STORAGE`, `USB_G_SERIAL`, `USB_G_ACM_MS`): built in, they take the USB controller at boot (the PC sees an "RNDIS/Ethernet Gadget"), and the configfs gadget of [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005) cannot bind. Configfs functions (NCM, ACM, mass storage, …) stay available.
 
 Check:
 
 ```
-grep -E "CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER" ../build/.config
+grep -E "CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_BT=|CONFIG_BT_HCIUART=|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER" ../build/.config
 ```
 
-Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM`, `=m` for `ATH10K_PCI`, `CFG80211`, `MAC80211` and `DRM_MSM`, `CONFIG_NR_CPUS=8`.
+Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM`, `=m` for `ATH10K_PCI`, `CFG80211`, `MAC80211`, `BT`, `BT_HCIUART` and `DRM_MSM`, `CONFIG_NR_CPUS=8`.
 
 ### 8.5 Build
 
@@ -1091,7 +1097,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | Display (`msm`) | ✅ With patches 0008-0015, loaded at boot ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. |
 | Display: boot console stops updating | ✅ Fixed by patch 0014. The display SMMU probes before the boot framebuffer and switched the MDSS AHB/AXI clocks off when it went idle, so the panel sometimes froze (half or whole screen) before `msm` was loaded. |
 | Type-C (UC120) | Not needed for USB-A-to-C cables. Not checked with this kernel. |
-| Bluetooth | ⚠️ `hci0` is detected with this kernel (it did not answer with the previous one). Scanning and pairing not tested yet. |
+| Bluetooth | ⚠️ `hci0` comes up on the first try with patches 0017-0020 and loads its patch and NVM firmware (`qca/rampatch_00440302.bin`, `qca/nvm_00440302.bin` in `/lib/firmware`). BlueZ, the phone's own address and scanning/pairing not set up yet. |
 | ADSP / audio | ❌ Firmware missing, sound card deferred (previous kernel). Not rechecked. |
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
 | Temperature sensors | ✅ `/sys/class/thermal`: one sensor per CPU core (`cpu0-thermal` … `cpu7-thermal`), GPU, eMMC, PMIC, battery and others. `pa-therm1` and `quiet-therm` read -40 °C (not connected). |

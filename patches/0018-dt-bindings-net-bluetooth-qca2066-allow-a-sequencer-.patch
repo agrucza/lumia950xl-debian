@@ -1,0 +1,45 @@
+From ca7263bc6d4398943020dbb9eab710486d25ef7c Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 17:41:58 +0000
+Subject: [PATCH 18/20] dt-bindings: net: bluetooth: qca2066: allow a
+ sequencer-powered qca6174
+
+A qcom,qca6174-bt can be part of a module whose supplies, sleep clock and
+BT_EN are owned by a power sequencer (qcom,qca6174-pmu), as on the
+Lumia 950/950 XL where WLAN and Bluetooth share them. Such a node has no
+clocks and enable-gpios of its own, so only require them for qca2066-bt.
+
+Signed-off-by: agrucza <a.grucza@gmx.net>
+---
+ .../bindings/net/bluetooth/qcom,qca2066-bt.yaml     | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/net/bluetooth/qcom,qca2066-bt.yaml b/Documentation/devicetree/bindings/net/bluetooth/qcom,qca2066-bt.yaml
+index d4f167c9b..7487be838 100644
+--- a/Documentation/devicetree/bindings/net/bluetooth/qcom,qca2066-bt.yaml
++++ b/Documentation/devicetree/bindings/net/bluetooth/qcom,qca2066-bt.yaml
+@@ -25,10 +25,19 @@ properties:
+ 
+ required:
+   - compatible
+-  - clocks
+-  - enable-gpios
+ 
+ allOf:
++  - if:
++      properties:
++        compatible:
++          contains:
++            const: qcom,qca2066-bt
++    then:
++      required:
++        - clocks
++        - enable-gpios
++  # A qcom,qca6174-bt without enable-gpios is powered by the module's power
++  # sequencer (qcom,qca6174-pmu), which also owns the sleep clock and BT_EN.
+   - $ref: bluetooth-controller.yaml#
+   - $ref: qcom,bluetooth-common.yaml
+   - $ref: /schemas/serial/serial-peripheral-props.yaml#
+-- 
+2.43.0
+

@@ -1,0 +1,82 @@
+From 5e0a55f078529fdca24772ccc4b4ae0754e77fbe Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 21 Dec 2026 17:41:57 +0000
+Subject: [PATCH 17/20] power: sequencing: qcom-wcn: power the QCA6174
+ Bluetooth from the module LDO
+
+On the Lumia 950/950 XL the QCA6174 module runs WLAN (PCIe) and Bluetooth
+(UART) from one 3.3 V LDO (PM8994 GPIO 9, vendor names bt-vdd-pa and
+vdd-wlan) and the 32.768 kHz sleep clock. The qca6174-pmu data listed the
+PCIe PHY rail and the WLAN enable line (vddpe-3v3) as its supplies and only
+matched the PCIe controller, which handles those itself. Bluetooth had no
+way to get the module powered: its first power-on always timed out
+("command 0xfc00 tx timeout") and it only came up on the retry, after the
+PCIe controller had switched the module on through WLAN_EN.
+
+Use the module LDO as the only supply, so the shared units (LDO, sleep
+clock) are what both parts need, and let the "bluetooth" target raise
+BT_EN. Leave WLAN_EN to the PCIe controller, which needs it off for its
+first link-training pass. Match the Bluetooth node by its compatible (its
+binding has no supplies to follow) besides the PCIe consumer, and wait the
+150 ms hci_qca waits for ROME after BT_EN.
+
+Signed-off-by: agrucza <a.grucza@gmx.net>
+---
+ drivers/power/sequencing/pwrseq-qcom-wcn.c | 25 +++++++++++++---------
+ 1 file changed, 15 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/power/sequencing/pwrseq-qcom-wcn.c b/drivers/power/sequencing/pwrseq-qcom-wcn.c
+index 019dbfbf3..81e9293f4 100644
+--- a/drivers/power/sequencing/pwrseq-qcom-wcn.c
++++ b/drivers/power/sequencing/pwrseq-qcom-wcn.c
+@@ -336,9 +336,15 @@ static const char *const pwrseq_wcn3990_vregs[] = {
+ static int pwrseq_qcom_wcn3990_match(struct pwrseq_device *pwrseq,
+ 				     struct device *dev);
+ 
+-/* LAB testR6: match the discrete QCA6174 PCIe consumer (our pcie1 node). */
++/*
++ * The discrete QCA6174 has no PMU host interface, so its Bluetooth part
++ * (qcom,qca6174-bt, no supplies in its binding) is matched by compatible.
++ * The PCIe consumer (our pcie1 node) still matches by its vddpe-3v3 supply.
++ */
+ static int pwrseq_qca6174_match(struct pwrseq_device *pwrseq, struct device *dev)
+ {
++	if (of_device_is_compatible(dev->of_node, "qcom,qca6174-bt"))
++		return PWRSEQ_MATCH_OK;
+ 	if (of_property_present(dev->of_node, "vddpe-3v3-supply"))
+ 		return PWRSEQ_MATCH_OK;
+ 	return PWRSEQ_NO_MATCH;
+@@ -393,22 +399,21 @@ static const struct pwrseq_qcom_wcn_pdata pwrseq_wcn6855_of_data = {
+ };
+ 
+ /*
+- * LAB testR6: QCA6174 (discrete "Rome") over PCIe, per Val Packett's suggestion
+- * to model it as a PMU here. The discrete chip has no PMU host interface: it is
+- * powered by the discrete rails + the module enable line, and clocked by the
+- * 32.768 kHz sleep clock (divclk4) sourced from the PMIC. The vregs are looked
+- * up on the provider node, so they are the module lines (vddpe-3v3 = the enable
+- * line; vdda = the PCIe PHY rail).
++ * QCA6174 (discrete "Rome"): WLAN over PCIe, Bluetooth over UART. Both parts
++ * run from the module's 3.3 V LDO (vendor names bt-vdd-pa / vdd-wlan) and the
++ * 32.768 kHz sleep clock, which is what the shared units enable. The
++ * "bluetooth" target then raises BT_EN (bt-enable-gpios). WLAN_EN stays with
++ * the PCIe controller, which needs it off for its first link-training pass.
+  */
+ static const char *const pwrseq_qca6174_vregs[] = {
+-	"vdda",		/* PM8994 L28 (0.925/1.0V) - PHY analog */
+-	"vddpe-3v3",	/* module/endpoint enable (our wlan_en) */
++	"vdd3p3",
+ };
+ 
+ static const struct pwrseq_qcom_wcn_pdata pwrseq_qca6174_of_data = {
+ 	.vregs = pwrseq_qca6174_vregs,
+ 	.num_vregs = ARRAY_SIZE(pwrseq_qca6174_vregs),
+-	.pwup_delay_ms = 70,
++	/* BT_EN to first HCI command, as hci_qca waits for ROME with BT_EN */
++	.pwup_delay_ms = 150,
+ 	.gpio_enable_delay_ms = 10,
+ 	.targets = pwrseq_qcom_wcn_targets,
+ 	.match = pwrseq_qca6174_match,
+-- 
+2.43.0
+
