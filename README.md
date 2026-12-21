@@ -944,6 +944,21 @@ sudo mv ~/board-2.bin /lib/firmware/updates/ath10k/QCA6174/hw3.0/board-2.bin
 
 After the next boot, `sudo dmesg | grep board_file` shows `board_file api 2` (the CRC there is the one of the whole `board-2.bin`, not of the board data) and no `failed to fetch board data` line before it.
 
+
+**MAC address.** The Wi-Fi chip only carries the placeholder `00:03:7f:50:00:01` (it is also in the board data). The phone's own addresses are in the device provisioning partition (`DPP`, FAT, `QCOM/WLAN.PROVISION`: a 3-byte header, then 4 consecutive addresses); Windows reads the first one from there. A systemd `.link` file sets it when the interface appears, before NetworkManager uses it. It is a copy of `99-default.link` (a matching `.link` file replaces the default one completely, including the naming rules) with its own match and the address. On the phone, the DPP is mounted read-only and unmounted again:
+
+```
+P=$(udevadm info -q property -p /sys/class/net/wlP1p1s0 | sed -n 's/^ID_PATH=//p'); echo $P
+sudo mkdir /mnt/dpp
+sudo mount -o ro /dev/disk/by-partlabel/DPP /mnt/dpp
+M=$(sudo od -A n -t x1 -j 3 -N 6 /mnt/dpp/QCOM/WLAN.PROVISION | tr -s ' ' ':' | sed 's/^://;s/:$//'); echo $M
+sudo umount /mnt/dpp
+sudo rmdir /mnt/dpp
+sed -e "s|^OriginalName=\*|Path=$P|" -e "s|^MACAddressPolicy=.*|MACAddress=$M|" -e '/^#/d' /usr/lib/systemd/network/99-default.link | sed '/./,$!d' | sudo tee /etc/systemd/network/10-lumia-wlan.link
+```
+
+Expected: `P` is `platform-fc528000.pcie-pci-0001:01:00.0`, `M` starts with `5c:ca:1a`, and the file has `Path=` and `MACAddress=` lines. After the next boot, `ip link show wlP1p1s0` shows the new address (`permaddr 00:03:7f:50:00:01` stays visible). The router gives the phone a new IP address, because it sees a new device.
+
 **NetworkManager.** First tell it to leave `usb0` alone, *before* installing it: it starts right after installation and would otherwise take over `usb0` and break the USB connection.
 
 ```
@@ -1070,7 +1085,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | USB: controller does not start at boot | ⚠️ Workaround. After the gadget is bound at boot, the UDC stays `not attached` (`DCTL.RUN_STOP = 0`), although runtime PM is off for the controller. `echo disconnect`, then `echo connect` to `/sys/class/udc/f9200000.usb/soft_connect` starts it; the gadget script does this. Cause unknown. |
 | USB: SSH extremely slow (fixed) | ✅ Fixed by patch 0005. Symptom: an SSH login took 50 s to 3 min, while `ping` was fast. A capture (`tcpdump`) showed that packets written by programs (sshd) stuck on the phone until the PC sent something again, often a TCP retransmission seconds later. Cause: the phone advertised USB2 LPM (Link Power Management), the PC put the idle link to sleep, and the phone did not wake it up. Proof: `echo n \| sudo tee /sys/bus/usb/devices/<port>/power/usb2_hardware_lpm` on the PC made the login take seconds. Patch 0005 stops the phone from advertising LPM, so no setting on the PC is needed. |
 | Flash mode via Volume Up | Phone shows up as `QUALCOMM MSM DEVICE` (`USB\VID_045E&PID_062A`) without a matching driver on Windows 11, WPinternals does not detect it. Keep Windows 10 Mobile as the default boot entry and use WPinternals from there. |
-| Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving is off** (`wifi.powersave = 2`): with it on, the firmware fetches buffered frames only about once a second (pings 150-800 ms); it would save about 100 mA. Cause open, see [12.5](#125-wi-fi). Notes: it uses the phone's own board data (patch 0016 and `board-2.bin`, see [12.5](#125-wi-fi)); the MAC address `00:03:7f:50:00:01` looks like a driver default, not a per-device address, so two such phones in one network may clash *(unverified)*. |
+| Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving is off** (`wifi.powersave = 2`): with it on, the firmware fetches buffered frames only about once a second (pings 150-800 ms); it would save about 100 mA. Cause open, see [12.5](#125-wi-fi). Notes: it uses the phone's own board data (patch 0016 and `board-2.bin`, see [12.5](#125-wi-fi)); the phone's own MAC address comes from the DPP partition (see [12.5](#125-wi-fi)). |
 | USB: cable unplug not noticed | ⚠️ After unplugging, `usb0` stays `UP,LOWER_UP` and its routes stay. Probably because the glue driver forces "VBUS valid" in `HS_PHY_CTRL` (needed to start the controller), so the controller never sees VBUS go away *(unverified)*. Effect so far: see the DNS note in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005). |
 | IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0009). The GPU SMMU logs `oxili_gfx3d_clk status stuck at 'off'` warnings at probe; GPU not tested yet. |
 | Display (`msm`) | ✅ With patches 0008-0015, loaded at boot ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. |
