@@ -3,7 +3,7 @@
 Step-by-step guide to boot mainline Linux (Debian trixie, arm64) on a Microsoft Lumia 950 XL.
 
 **Status:** Debian boots from microSD to a login prompt on the display (framebuffer console). Short-pressing the power key shuts the system down cleanly.
-USB networking works with the patches in `patches/`: the phone shows up on the PC as a USB network adapter (NCM) and you can log in over SSH. The display driver (`msm`, MDP5 + both DSI links + the Sergej panel) works with patches 0008-0015 when it is loaded by hand after boot ([12.6](#126-display-driver-msm)). See [Known issues](#14-known-issues) for what does not work yet.
+USB networking works with the patches in `patches/`: the phone shows up on the PC as a USB network adapter (NCM) and you can log in over SSH. The display driver (`msm`, MDP5 + both DSI links + the Sergej panel) works with patches 0008-0015 and loads at boot ([12.6](#126-display-driver-msm)). See [Known issues](#14-known-issues) for what does not work yet.
 Everything marked *(untested)* is planned but not yet verified on real hardware.
 
 ## Repository layout
@@ -745,7 +745,7 @@ Later changes to the boot entries: edit `/boot/grub/grub.cfg` on the phone, no G
 | `acpi=no` | Use the device tree, not the Windows ACPI tables provided by the UEFI. |
 | `console=tty0` | Kernel messages on the framebuffer console. |
 | `clk_ignore_unused`, `pd_ignore_unused`, `regulator_ignore_unused` | Do not switch off clocks, power domains and regulators that no driver claims. The UEFI's display (and possibly other hardware) relies on them. |
-| (no `initcall_blacklist`) | Earlier versions of this guide blocked `qcom_iommu_init` (hard reset in the IOMMU probe) and `msm_drm_register` (hang in the display probe). With patches 0009-0012 both run; `msm` is a module and is kept from loading at boot by a modprobe blacklist until [12.6](#126-display-driver-msm). Tested with the debug entry. |
+| (no `initcall_blacklist`) | Earlier versions of this guide blocked `qcom_iommu_init` (hard reset in the IOMMU probe) and `msm_drm_register` (hang in the display probe). With patches 0009-0015 both run; `msm` is a module and loads at boot once its firmware is installed ([12.6](#126-display-driver-msm)). Tested with the debug entry. |
 | `loglevel=8 ignore_loglevel initcall_debug` | Debug entry only: print every initcall with its return value. Shows exactly where a boot hangs. |
 
 `search --label` in GRUB works with filesystem labels; that is how GRUB finds `/boot/Image` and `/boot/grub/grub.cfg` on the SD card.
@@ -936,7 +936,7 @@ The USB cable can be unplugged now.
 
 *(needs patches 0008-0015 and `DRM_MSM=m`, see [8.4](#84-configure))*
 
-Without `msm`, the console runs on the framebuffer the UEFI left behind (1080x1920, scaled). `msm` drives the panel itself (1440x2560). For now it is loaded by hand after boot; loading it automatically at boot is not tested yet.
+Without `msm`, the console runs on the framebuffer the UEFI left behind (1080x1920, scaled). `msm` drives the panel itself (1440x2560). It is a module and udev loads it at boot, about 20 seconds in; at that moment the display goes black for a short time and comes back at the higher resolution.
 
 **GPU firmware** (`qcom/a420_pm4.fw`, `qcom/a420_pfp.fw`): in `firmware-qcom-soc`, `non-free-firmware` section (enabled in [12.5](#125-wi-fi)):
 
@@ -945,19 +945,15 @@ sudo apt install firmware-qcom-soc
 ls /lib/firmware/qcom/a420*
 ```
 
-**Keep `msm` from loading at boot:**
+If you followed an earlier version of this guide, remove the blacklist that kept `msm` from loading at boot:
 
 ```
-echo "blacklist msm" | sudo tee /etc/modprobe.d/zz-msm-manual.conf
+sudo rm -f /etc/modprobe.d/zz-msm-manual.conf
 ```
 
-**Load it** (over SSH):
+Reboot.
 
-```
-sudo modprobe msm
-```
-
-Expected: the console switches to `msm` (`dmesg`: `Console: switching to colour frame buffer device 180x160`, `fb0: msmdrmfb frame buffer device`) and new console output appears on the display. Check that the display SMMU reports no faults (no output expected):
+Expected after boot: the console has switched to `msm` (`dmesg`: `Console: switching to colour frame buffer device 180x160`, `fb0: msmdrmfb frame buffer device`) and the console shows on the whole display. Check that the display SMMU reports no faults (no output expected):
 
 ```
 sudo dmesg | grep -i -E "context fault|unhandled"
@@ -1024,7 +1020,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving must be off** (`wifi.powersave = 2`): with it on, broadcasts such as ARP requests are lost and pings take 300-1000 ms. Notes: the chip has no subsystem ID, so `board-2.bin` has no entry for it and the generic board file is used; the MAC address `00:03:7f:50:00:01` looks like a driver default, not a per-device address, so two such phones in one network may clash *(unverified)*. |
 | USB: cable unplug not noticed | ⚠️ After unplugging, `usb0` stays `UP,LOWER_UP` and its routes stay. Probably because the glue driver forces "VBUS valid" in `HS_PHY_CTRL` (needed to start the controller), so the controller never sees VBUS go away *(unverified)*. Effect so far: see the DNS note in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005). |
 | IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0009). The GPU SMMU logs `oxili_gfx3d_clk status stuck at 'off'` warnings at probe; GPU not tested yet. |
-| Display (`msm`) | ✅ With patches 0008-0015, loaded by hand ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. Loading at boot not tested yet. |
+| Display (`msm`) | ✅ With patches 0008-0015, loaded at boot ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. |
 | Display: boot console stops updating | ✅ Fixed by patch 0014. The display SMMU probes before the boot framebuffer and switched the MDSS AHB/AXI clocks off when it went idle, so the panel sometimes froze (half or whole screen) before `msm` was loaded. |
 | Type-C (UC120) | Not needed for USB-A-to-C cables. Not checked with this kernel. |
 | Bluetooth | ⚠️ `hci0` is detected with this kernel (it did not answer with the previous one). Scanning and pairing not tested yet. |
@@ -1044,7 +1040,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 
 1. Debug channel: framebuffer console ✅, USB networking/SSH ✅
 2. Basics: eMMC/SD ✅, 8 cores ✅, thermal sensors ✅, battery gauge ✅, charging ✅ (wall charger), CPU frequency ❌
-3. Display (MDSS/DSI panel) ✅ (loaded by hand), IOMMUs ✅ (display SMMU), touch (RMI4), GPU (Adreno 430, freedreno)
+3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4), GPU (Adreno 430, freedreno)
 4. Wi-Fi ✅, Bluetooth
 5. Suspend, charge limit, Type-C (UC120)
 6. Audio (WCD9330, amplifiers)
