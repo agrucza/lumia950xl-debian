@@ -562,9 +562,11 @@ printf 'LABEL=lumia-root\t/\text4\tdefaults,noatime\t0\t1\n' | sudo tee /mnt/lum
 Runs inside a chroot through qemu. Pick your own user name:
 
 ```
-sudo chroot /mnt/lumia-root useradd -m -s /bin/bash -G sudo <user>
+sudo chroot /mnt/lumia-root useradd -m -s /bin/bash -G sudo,video,render <user>
 sudo chroot /mnt/lumia-root passwd <user>
 ```
+
+`video` and `render` give access to the display and GPU device nodes (`/dev/dri/card0`, `/dev/dri/renderD128`). A graphical session gets that access from logind anyway, but programs started over SSH (tests in [12.9](#129-gpu-adreno-430)) need the groups; without them Mesa falls back to software rendering (`llvmpipe`). On an existing install: `sudo usermod -aG render,video <user>`, then log in again.
 
 ### 10.5 USB networking (NCM gadget) *(needs patches 0001-0005)*
 
@@ -1106,6 +1108,30 @@ sudo evtest /dev/input/$E
 
 Expected: `ABS_MT_POSITION_X` 0-1439 and `ABS_MT_POSITION_Y` 0-2559 (the panel's 1440x2560), `INPUT_PROP_DIRECT`. Tested: a tap at the top left gives about (73, 120), one at the bottom right about (1282, 2474), so the origin is at the top left of the portrait display and the axes are not swapped; two fingers show up in separate slots (`ABS_MT_SLOT` 0 and 1). Stop `evtest` with Ctrl+C.
 
+### 12.9 GPU (Adreno 430)
+
+*(nothing to patch or configure: the A430 bring-up, GPU SMMU and device tree come from EpicLPer's kernel tree; `msm` is a module, see [8.4](#84-configure))*
+
+`msm` binds the GPU together with the display and loads `qcom/a420_pm4.fw` and `qcom/a420_pfp.fw` (the A430 uses the A420 microcode, from `firmware-qcom-soc`). Check:
+
+```
+sudo dmesg | grep -E "a420_p|fdb00000.gpu"
+ls /dev/dri/
+```
+
+Expected: `loaded qcom/a420_pm4.fw`, `loaded qcom/a420_pfp.fw`, `bound fdb00000.gpu`, and `card0` plus `renderD128`.
+
+The GPU itself is only powered up when a program opens it for the first time. Test with Mesa (freedreno), as a user in the groups `video` and `render` ([10.4](#104-user)):
+
+```
+sudo apt install mesa-utils kmscube
+eglinfo -B -p surfaceless
+timeout 15 kmscube
+sudo dmesg | tail -30
+```
+
+Expected: renderer `FD430` (OpenGL 3.1, OpenGL ES 3.1; not `llvmpipe`), a spinning cube on the display for 15 seconds, and no new kernel messages (no `fault`, `hang`, `timeout`, `recover`). Tested: `kmscube` runs at about 30 fps after the first seconds (cause not examined yet).
+
 ## 13. Debugging without a keyboard
 
 ### Film the screen
@@ -1165,11 +1191,12 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | Flash mode via Volume Up | Phone shows up as `QUALCOMM MSM DEVICE` (`USB\VID_045E&PID_062A`) without a matching driver on Windows 11, WPinternals does not detect it. Keep Windows 10 Mobile as the default boot entry and use WPinternals from there. |
 | Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving is off** (`wifi.powersave = 2`): with it on, the firmware fetches buffered frames only about once a second (pings 150-800 ms); it would save about 100 mA. Cause open, see [12.5](#125-wi-fi). Notes: it uses the phone's own board data (patch 0016 and `board-2.bin`, see [12.5](#125-wi-fi)); the phone's own MAC address comes from the DPP partition (see [12.5](#125-wi-fi)). |
 | USB: cable unplug not noticed | ⚠️ After unplugging, `usb0` stays `UP,LOWER_UP` and its routes stay. Probably because the glue driver forces "VBUS valid" in `HS_PHY_CTRL` (needed to start the controller), so the controller never sees VBUS go away *(unverified)*. Effect so far: see the DNS note in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005). |
-| IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0009). The GPU SMMU logs `oxili_gfx3d_clk status stuck at 'off'` warnings at probe; GPU not tested yet. |
+| IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0009). The GPU SMMU logs `oxili_gfx3d_clk status stuck at 'off'` warnings (with a backtrace, followed by `Failed to enable clk '(null)': -16`) whenever it is resumed before the GPU was first opened: the GPU power rails are switched on only when the GPU is first used, so the clock cannot start yet. Harmless so far, see [12.9](#129-gpu-adreno-430). |
 | Display (`msm`) | ✅ With patches 0008-0015, loaded at boot ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. |
 | Display: boot console stops updating | ✅ Fixed by patch 0014. The display SMMU probes before the boot framebuffer and switched the MDSS AHB/AXI clocks off when it went idle, so the panel sometimes froze (half or whole screen) before `msm` was loaded. |
 | Type-C (UC120) | Not needed for USB-A-to-C cables. Not checked with this kernel. |
 | Bluetooth | ✅ With patches 0017-0020: `hci0` comes up on the first try, loads its firmware and uses the phone's own address from the DPP; scanning (BR/EDR and LE) and pairing work ([12.7](#127-bluetooth)). Tested: pairing with a phone (Secure Simple Pairing). Audio over Bluetooth not tested (no sound card yet). |
+| GPU (Adreno 430) | ✅ Works without changes ([12.9](#129-gpu-adreno-430)): freedreno `FD430` with OpenGL 3.1 / OpenGL ES 3.1, `kmscube` renders on the display without kernel errors. About 30 fps in `kmscube` (cause not examined; CPU frequency scaling is off). Not yet tested: a graphical session, long runs, suspend. |
 | Touchscreen (Synaptics S3708, RMI4) | ✅ Works without changes ([12.8](#128-touchscreen)): reported range matches the panel (0-1439 x 0-2559), origin at the top left, multi-touch (separate slots per finger). Not yet tested in a graphical session. |
 | ADSP / audio | ❌ Firmware missing, sound card deferred (previous kernel). Not rechecked. |
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
@@ -1187,7 +1214,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 
 1. Debug channel: framebuffer console ✅, USB networking/SSH ✅
 2. Basics: eMMC/SD ✅, 8 cores ✅, thermal sensors ✅, battery gauge ✅, charging ✅ (wall charger), CPU frequency ❌
-3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4) ✅, GPU (Adreno 430, freedreno)
+3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4) ✅, GPU (Adreno 430, freedreno) ✅
 4. Wi-Fi ✅, Bluetooth ✅
 5. Suspend, charge limit, Type-C (UC120)
 6. Audio (WCD9330, amplifiers)
