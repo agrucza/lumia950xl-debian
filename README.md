@@ -456,26 +456,28 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build mmo_defconfig
 | `PCIE_QCOM`, `PHY_QCOM_QMP_PCIE_8994`, `ATH10K_PCI` | PCIe and the QCA6174 Wi-Fi |
 | `NR_CPUS=8` | All 8 cores (4× Cortex-A53, 4× Cortex-A57) |
 
-Change three things:
+Change four things:
 
 ```
 ./scripts/config --file ../build/.config --disable QCOM_CLK_CPU_MSM8994 --disable CPUFREQ_DT
 ./scripts/config --file ../build/.config --disable USB_ETH --disable USB_MASS_STORAGE --disable USB_G_SERIAL --disable USB_G_ACM_MS
 ./scripts/config --file ../build/.config --module DRM_MSM --disable FW_LOADER_USER_HELPER_FALLBACK --disable FW_LOADER_USER_HELPER
+./scripts/config --file ../build/.config --module CFG80211 --module MAC80211 --module ATH10K --module ATH10K_PCI
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 ```
 
 - **CPU frequency scaling** (`QCOM_CLK_CPU_MSM8994`, `CPUFREQ_DT`): linux-talkman removed the same scaling on the Lumia 950 because the phone froze with it (see [Known issues](#14-known-issues)). Without it the cores keep the clocks the UEFI sets. Not tested with scaling on the 950 XL.
 - **Display driver as a module** (`DRM_MSM=m`): built in, the GPU part asks for `qcom/a420_pm4.fw` before the root filesystem is mounted and the boot stalls. As a module it loads later, with the firmware from `/lib/firmware` ([12.6](#126-display-driver-msm)). Needs patch 0008. The firmware loader fallback (`FW_LOADER_USER_HELPER*`) is off in the tested configuration.
+- **Wi-Fi as modules** (`CFG80211`, `MAC80211`, `ATH10K`, `ATH10K_PCI` = `m`): built in, `ath10k_pci` probes as soon as PCIe has its link (about 9 s) and asks for `ath10k/QCA6174/hw3.0/firmware-*.bin` before the root filesystem is mounted; it fails (`could not fetch firmware files (-2)`) and never retries, so there is no Wi-Fi interface. Built-in `cfg80211` fails the same way on `regulatory.db`. As modules, udev loads them after the root filesystem is mounted. `WCN36XX` (Wi-Fi of other Qualcomm SoCs, unused here) becomes a module with them.
 - **Legacy USB gadgets** (`USB_ETH`, `USB_MASS_STORAGE`, `USB_G_SERIAL`, `USB_G_ACM_MS`): built in, they take the USB controller at boot (the PC sees an "RNDIS/Ethernet Gadget"), and the configfs gadget of [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005) cannot bind. Configfs functions (NCM, ACM, mass storage, …) stay available.
 
 Check:
 
 ```
-grep -E "CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER" ../build/.config
+grep -E "CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER" ../build/.config
 ```
 
-Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM` and `ATH10K_PCI`, `CONFIG_DRM_MSM=m`, `CONFIG_NR_CPUS=8`.
+Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM`, `=m` for `ATH10K_PCI`, `CFG80211`, `MAC80211` and `DRM_MSM`, `CONFIG_NR_CPUS=8`.
 
 ### 8.5 Build
 
@@ -875,7 +877,7 @@ Replace `de_DE` with your language. `locale -a` must list both. After logging in
 
 ### 12.5 Wi-Fi
 
-The QCA6174 comes up by itself at boot (PCIe, `ath10k_pci`) and shows up as `wlP1p1s0`. It needs firmware, and a program that joins networks. NetworkManager is used for that, because desktop and phone shells (GNOME, KDE, Phosh, `nm-applet`) talk to it. `usb0` stays with systemd-networkd ([10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005)). All steps on the phone, with internet over USB ([12.2](#122-internet-over-usb)).
+The QCA6174 comes up by itself at boot (PCIe, `ath10k_pci` loaded by udev, see [8.4](#84-configure)) and shows up as `wlP1p1s0`. It needs firmware, and a program that joins networks. NetworkManager is used for that, because desktop and phone shells (GNOME, KDE, Phosh, `nm-applet`) talk to it. `usb0` stays with systemd-networkd ([10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005)). All steps on the phone, with internet over USB ([12.2](#122-internet-over-usb)).
 
 **Firmware.** It is in `firmware-atheros`, in Debian's `non-free-firmware` section, which `debootstrap` does not enable. Check the sources first:
 
@@ -890,6 +892,15 @@ sudo sed -i 's/ trixie main$/ trixie main non-free-firmware/' /etc/apt/sources.l
 sudo apt update
 sudo apt install firmware-atheros
 ```
+
+**Regulatory database.** `cfg80211` loads the Wi-Fi rules of your country from `regulatory.db` (package `wireless-regdb`, installed with NetworkManager below) and only accepts it with a valid signature. Debian points `regulatory.db` to a copy signed with Debian's own key, which only Debian's kernels know; this kernel knows the upstream keys. Switch to the upstream copy (its signature `regulatory.db.p7s` follows):
+
+```
+sudo apt install wireless-regdb
+sudo update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream
+```
+
+After the next boot, `sudo dmesg | grep regulatory` must not show `loaded regulatory.db is malformed or signature is missing/invalid`. Without it, only the restrictive world rules apply.
 
 **NetworkManager.** First tell it to leave `usb0` alone, *before* installing it: it starts right after installation and would otherwise take over `usb0` and break the USB connection.
 
