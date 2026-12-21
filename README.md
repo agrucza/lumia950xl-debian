@@ -1034,6 +1034,47 @@ sudo dmesg | grep -i -E "context fault|unhandled"
 sudo dmesg | grep "fsr=" | grep -v "fsr=00000000"
 ```
 
+### 12.7 Bluetooth
+
+*(needs patches 0017-0020 and Bluetooth as modules, see [8.4](#84-configure))*
+
+`hci_uart` loads at boot and sets up the QCA6174 Bluetooth controller (`hci0`) with `qca/rampatch_00440302.bin` and `qca/nvm_00440302.bin`. Check:
+
+```
+sudo dmesg | grep -E "hci0"
+```
+
+Expected: `QCA Downloading qca/rampatch_00440302.bin`, `QCA Downloading qca/nvm_00440302.bin`, `QCA setup on UART is completed`, no `tx timeout` and no `Failed to request file`.
+
+**BlueZ:**
+
+```
+sudo apt install bluez
+```
+
+**Address.** The controller only has the placeholder address from the NVM file, so the kernel keeps it *unconfigured* (`sudo btmgmt info` shows `Index list with 0 items`) until it gets a real one. The kernel takes it from the device tree (`local-bd-address`, normally filled in by a bootloader); the phone's own address is in the DPP partition (`QCOM/BT.PROVISION`: 2-byte header, then the address). Write it into the installed device tree, in the reversed byte order the property uses. On the phone:
+
+```
+sudo apt install device-tree-compiler
+N=$(dirname $(sudo find /sys/firmware/devicetree/base -path '*bluetooth*' -name compatible -exec grep -l qca6174-bt {} +) | sed 's|^/sys/firmware/devicetree/base||'); echo $N
+sudo mkdir -p /mnt/dpp
+sudo mount -o ro /dev/disk/by-partlabel/DPP /mnt/dpp
+B=$(sudo od -A n -t x1 -j 2 -N 6 /mnt/dpp/QCOM/BT.PROVISION | awk '{for(i=NF;i>0;i--) printf "%s ", $i}'); echo $B
+sudo umount /mnt/dpp
+sudo rmdir /mnt/dpp
+sudo fdtput -t bx /boot/cityman.dtb $N local-bd-address $B
+sudo fdtget -t bx /boot/cityman.dtb $N local-bd-address
+```
+
+Expected: `N` is `/soc@0/serial@f995e000/bluetooth`, `B` ends with `ca 5c` (the address `5C:CA:…` reversed), `fdtget` prints the same bytes. ⚠️ Repeat this after every new `cityman.dtb` ([10.2](#102-kernel-and-device-tree)). After the next boot:
+
+```
+sudo btmgmt info
+bluetoothctl list
+```
+
+Expected: `hci0: Primary controller` with your address and empty `missing options`, and the controller in `bluetoothctl list`.
+
 ## 13. Debugging without a keyboard
 
 ### Film the screen
@@ -1097,7 +1138,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | Display (`msm`) | ✅ With patches 0008-0015, loaded at boot ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. |
 | Display: boot console stops updating | ✅ Fixed by patch 0014. The display SMMU probes before the boot framebuffer and switched the MDSS AHB/AXI clocks off when it went idle, so the panel sometimes froze (half or whole screen) before `msm` was loaded. |
 | Type-C (UC120) | Not needed for USB-A-to-C cables. Not checked with this kernel. |
-| Bluetooth | ⚠️ `hci0` comes up on the first try with patches 0017-0020 and loads its patch and NVM firmware (`qca/rampatch_00440302.bin`, `qca/nvm_00440302.bin` in `/lib/firmware`). BlueZ, the phone's own address and scanning/pairing not set up yet. |
+| Bluetooth | ⚠️ `hci0` comes up on the first try with patches 0017-0020, loads its firmware and uses the phone's own address from the DPP ([12.7](#127-bluetooth)). Scanning and pairing not tested yet. |
 | ADSP / audio | ❌ Firmware missing, sound card deferred (previous kernel). Not rechecked. |
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
 | Temperature sensors | ✅ `/sys/class/thermal`: one sensor per CPU core (`cpu0-thermal` … `cpu7-thermal`), GPU, eMMC, PMIC, battery and others. `pa-therm1` and `quiet-therm` read -40 °C (not connected). |
@@ -1115,7 +1156,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 1. Debug channel: framebuffer console ✅, USB networking/SSH ✅
 2. Basics: eMMC/SD ✅, 8 cores ✅, thermal sensors ✅, battery gauge ✅, charging ✅ (wall charger), CPU frequency ❌
 3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4), GPU (Adreno 430, freedreno)
-4. Wi-Fi ✅, Bluetooth
+4. Wi-Fi ✅, Bluetooth (controller ✅, pairing not tested)
 5. Suspend, charge limit, Type-C (UC120)
 6. Audio (WCD9330, amplifiers)
 7. Modem (MSS remoteproc, rmtfs, QMI, ModemManager)
