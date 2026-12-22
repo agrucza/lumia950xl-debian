@@ -438,6 +438,7 @@ git log --format='%h %an: %s' -8
 | 0021 | this repo | GPU SMMU (`qcom_iommu`): do not power the SMMU before the GPU rails are on (they are switched on when the GPU is first opened). Before, every resume at boot tried to start the GFX3D clock and logged `oxili_gfx3d_clk status stuck at 'off'` with a backtrace (6 times per boot) |
 | 0022 | this repo | Display (`mdp5`): restore the MDSS secure configuration (`restore_sec_cfg`, device 1) every time the MDSS power domain powers up, as the vendor kernel of the Nexus 6P (same SoC) does from its GDSC notifier and Windows does on every power-up of the display. When the display is turned off, the power domain switches off and the configuration is lost; the next access to the display SMMU then crashed the kernel (`synchronous external abort` in `qcom_iommu_program_ctx`) |
 | 0023 | this repo | Display (`msm`): do not touch the hardware for screens that are off (as `drm_atomic_helper_commit_tail_rpm()`). Before, every console update while the display was off powered the display hardware up and waited in vain for the panel (`pp done time out`, about eight times a second) |
+| 0024 | this repo | Display (`mdp5`): after a system resume, give the screen plane a fresh hardware pipe if the saved plane state still names one that was released at suspend. The suspend helpers save plane states but not mdp5's global state (which pipe and which SMP buffer blocks belong to which plane), so after resume the pipe ran without SMP blocks: striped noise on the panel and `pp done time out`. A second suspend would have hit a `WARN_ON`. Known in mainline since 2020 ([dri-devel thread](https://lore.kernel.org/dri-devel/20200625115746.13396-1-shawnguo@kernel.org/)); fixed in the driver, as the DRM maintainers suggested there |
 
 0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL. 0006 and 0007 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -1083,6 +1084,16 @@ sudo dmesg | grep -c "pp done time out"
 
 Expected: the display stays black for 10 seconds and comes back with the console, and the count is `0`. While the display is off, the display hardware is powered down; it is powered up again, including the TrustZone restore of its secure configuration, only when the display is turned on. (`echo 4 > /sys/class/graphics/fb0/blank` works as well, but any key event, e.g. from the power or volume keys, turns the console back on.)
 
+**Display after a suspend attempt** *(needs patch 0024)*. The display is turned off before the system suspends and turned on again afterwards, also when the suspend is aborted. Suspend itself is still blocked by USB ([14](#14-known-issues)), but the attempt exercises the display path:
+
+```
+sudo systemd-run --unit=s2idle-a --collect rtcwake -m freeze -s 20
+sudo systemd-run --unit=s2idle-b --collect rtcwake -m freeze -s 20
+sudo dmesg | grep -E "PM: suspend (entry|exit)|Abort PM|pp done|WARNING|smp at kickoff"
+```
+
+Expected: the display goes off for about a second and comes back with the console both times; `dmesg` shows `suspend entry`, `Abort PM suspend` and `suspend exit` twice, no `pp done time out` and no `WARNING`.
+
 ### 12.7 Bluetooth
 
 *(needs patches 0017-0020 and Bluetooth as modules, see [8.4](#84-configure))*
@@ -1239,9 +1250,10 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | USB: SSH extremely slow (fixed) | ✅ Fixed by patch 0005. Symptom: an SSH login took 50 s to 3 min, while `ping` was fast. A capture (`tcpdump`) showed that packets written by programs (sshd) stuck on the phone until the PC sent something again, often a TCP retransmission seconds later. Cause: the phone advertised USB2 LPM (Link Power Management), the PC put the idle link to sleep, and the phone did not wake it up. Proof: `echo n \| sudo tee /sys/bus/usb/devices/<port>/power/usb2_hardware_lpm` on the PC made the login take seconds. Patch 0005 stops the phone from advertising LPM, so no setting on the PC is needed. |
 | Flash mode via Volume Up | Phone shows up as `QUALCOMM MSM DEVICE` (`USB\VID_045E&PID_062A`) without a matching driver on Windows 11, WPinternals does not detect it. Keep Windows 10 Mobile as the default boot entry and use WPinternals from there. |
 | Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving is off** (`wifi.powersave = 2`): with it on, the firmware fetches buffered frames only about once a second (pings 150-800 ms); it would save about 100 mA. Cause open, see [12.5](#125-wi-fi). Notes: it uses the phone's own board data (patch 0016 and `board-2.bin`, see [12.5](#125-wi-fi)); the phone's own MAC address comes from the DPP partition (see [12.5](#125-wi-fi)). |
-| USB: cable unplug not noticed | ⚠️ After unplugging, `usb0` stays `UP,LOWER_UP` and its routes stay. Probably because the glue driver forces "VBUS valid" in `HS_PHY_CTRL` (needed to start the controller), so the controller never sees VBUS go away *(unverified)*. Effect so far: see the DNS note in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005). |
+| USB: cable unplug not noticed | ⚠️ After unplugging, `usb0` stays `UP,LOWER_UP` and its routes stay. Probably because the glue driver forces "VBUS valid" in `HS_PHY_CTRL` (needed to start the controller), so the controller never sees VBUS go away *(unverified)*. Effects: see the DNS note in [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005), and suspend is always aborted (see Suspend). |
+| Suspend (`s2idle`) | ❌ Always aborted, also with the cable unplugged: `dwc3-qcom-legacy: Abort PM suspend!! (USB is outside LPM)`. The USB controller only allows suspend in its low-power state, which it never reaches while it sees VBUS (see "cable unplug not noticed"). Only `s2idle` is offered (`/sys/power/mem_sleep`). The display is restored correctly after the aborted attempt (patch 0024, [12.6](#126-display-driver-msm)). |
 | IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0009). The GPU SMMU starts only once the GPU is first used (patch 0021); before that it logged `oxili_gfx3d_clk status stuck at 'off'` warnings at every boot. |
-| Display (`msm`) | ✅ With patches 0008-0015, loaded at boot ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. Turning the display off and on works with 0022 and 0023 (tested several times, also together with the GPU). |
+| Display (`msm`) | ✅ With patches 0008-0015, loaded at boot ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. Turning the display off and on works with 0022 and 0023 (tested several times, also together with the GPU). The display comes back after a (still aborted) suspend with 0024 (tested twice in a row). |
 | Display: boot console stops updating | ✅ Fixed by patch 0014. The display SMMU probes before the boot framebuffer and switched the MDSS AHB/AXI clocks off when it went idle, so the panel sometimes froze (half or whole screen) before `msm` was loaded. |
 | Type-C (UC120) | Not needed for USB-A-to-C cables. Not checked with this kernel. |
 | Bluetooth | ✅ With patches 0017-0020: `hci0` comes up on the first try, loads its firmware and uses the phone's own address from the DPP; scanning (BR/EDR and LE) and pairing work ([12.7](#127-bluetooth)). Tested: pairing with a phone (Secure Simple Pairing). Audio over Bluetooth not tested (no sound card yet). ⚠️ Seen once: after the firmware setup the controller did not answer the next `HCI_Reset` (`Bluetooth: hci0: Opcode 0x0c03 failed: -110`), so there was no controller (`btmgmt info`: `Index list with 0 items`); after a reboot it worked. Cause unknown. |
@@ -1265,7 +1277,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 2. Basics: eMMC/SD ✅, 8 cores ✅, thermal sensors ✅, battery gauge ✅, charging ✅ (wall charger), CPU frequency ❌
 3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4) ✅, GPU (Adreno 430, freedreno) ✅
 4. Wi-Fi ✅, Bluetooth ✅
-5. Suspend, charge limit, Type-C (UC120)
+5. Suspend ❌ (blocked by USB), charge limit, Type-C (UC120)
 6. Audio (WCD9330, amplifiers)
 7. Modem (MSS remoteproc, rmtfs, QMI, ModemManager)
 8. Camera (CAMSS, IMX230)

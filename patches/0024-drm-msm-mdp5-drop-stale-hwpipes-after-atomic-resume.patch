@@ -1,0 +1,116 @@
+From 62e8b5604ecc15f3859d90e2dc015dcae7436226 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Tue, 22 Dec 2026 06:55:27 +0000
+Subject: [PATCH] drm/msm/mdp5: drop stale hwpipes after atomic resume
+
+The hwpipe and SMP reservations of a plane live in the mdp5 global
+state, a drm_private_obj, while the plane state only points at the
+hwpipes. drm_atomic_helper_suspend() saves crtc, plane and connector
+states but no private objects. Its disable-all commit then releases
+every hwpipe and its SMP blocks in the global state.
+
+On resume the saved plane states come back still naming those
+hwpipes. mdp5_plane_atomic_check() keeps them because nothing about
+the plane changed, so no SMP blocks are requested again. On MSM8994
+the pipe then scans out with no SMP blocks and zero FIFO watermarks:
+the panel shows garbage and every frame times out on ping-pong done.
+A second suspend would also hit the WARN_ON in mdp5_pipe_release()
+for a pipe the global state no longer hands to the plane.
+
+Check in the plane atomic_check whether the global state still hands
+the hwpipe(s) to the plane, and drop the pointers if it does not. The
+plane then gets a fresh hwpipe with SMP blocks, and nothing releases
+a pipe it does not own. This keeps the fix in the driver, where the
+derived state is recomputed, instead of making the core helpers
+duplicate private objects.
+
+Link: https://lore.kernel.org/dri-devel/20200625115746.13396-1-shawnguo@kernel.org/
+---
+ drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c  | 27 ++++++++++++++++++++++
+ drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.h  |  2 ++
+ drivers/gpu/drm/msm/disp/mdp5/mdp5_plane.c | 18 +++++++++++++++
+ 3 files changed, 47 insertions(+)
+
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c
+index 606e18973..9ea1c6a7b 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c
+@@ -151,6 +151,33 @@ int mdp5_pipe_release(struct drm_atomic_commit *s, struct mdp5_hw_pipe *hwpipe)
+ 	return 0;
+ }
+ 
++/*
++ * Does the global atomic state hand @hwpipe to @plane?
++ *
++ * The plane state carries its hwpipe pointers, but the pipe and SMP
++ * reservations live in the global state, a drm_private_obj. The atomic
++ * suspend/resume helpers save and restore plane states but not private
++ * objects, so after resume a plane state can name a hwpipe that the
++ * disable-all commit at suspend already gave back. Such a pointer is
++ * stale and must not be kept or released.
++ *
++ * Returns 1 if @plane owns @hwpipe, 0 if not, or a negative errno.
++ */
++int mdp5_pipe_owned(struct drm_atomic_commit *s, struct drm_plane *plane,
++		    struct mdp5_hw_pipe *hwpipe)
++{
++	struct mdp5_global_state *state;
++
++	if (!hwpipe)
++		return 0;
++
++	state = mdp5_get_global_state(s);
++	if (IS_ERR(state))
++		return PTR_ERR(state);
++
++	return state->hwpipe.hwpipe_to_plane[hwpipe->idx] == plane;
++}
++
+ struct mdp5_hw_pipe *mdp5_pipe_init(struct drm_device *dev,
+ 		enum mdp5_pipe pipe,
+ 		uint32_t reg_offset, uint32_t caps)
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.h b/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.h
+index 37485d2fd..0eab00b49 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.h
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.h
+@@ -38,6 +38,8 @@ int mdp5_pipe_assign(struct drm_atomic_commit *s, struct drm_plane *plane,
+ 		     struct mdp5_hw_pipe **hwpipe,
+ 		     struct mdp5_hw_pipe **r_hwpipe);
+ int mdp5_pipe_release(struct drm_atomic_commit *s, struct mdp5_hw_pipe *hwpipe);
++int mdp5_pipe_owned(struct drm_atomic_commit *s, struct drm_plane *plane,
++		    struct mdp5_hw_pipe *hwpipe);
+ 
+ struct mdp5_hw_pipe *mdp5_pipe_init(struct drm_device *dev,
+ 		enum mdp5_pipe pipe,
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_plane.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_plane.c
+index 1edf4d38f..1b944cecf 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_plane.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_plane.c
+@@ -212,6 +212,24 @@ static int mdp5_plane_atomic_check_with_state(struct drm_crtc_state *crtc_state,
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Drop hwpipe pointers that the global state no longer hands to
++	 * this plane (see mdp5_pipe_owned()), so the plane gets a fresh
++	 * hwpipe with SMP blocks and nothing releases a pipe it does not
++	 * own.
++	 */
++	ret = mdp5_pipe_owned(state->state, plane, mdp5_state->hwpipe);
++	if (ret < 0)
++		return ret;
++	if (!ret)
++		mdp5_state->hwpipe = NULL;
++
++	ret = mdp5_pipe_owned(state->state, plane, mdp5_state->r_hwpipe);
++	if (ret < 0)
++		return ret;
++	if (!ret)
++		mdp5_state->r_hwpipe = NULL;
++
+ 	if (plane_enabled(state)) {
+ 		unsigned int rotation;
+ 		const struct msm_format *format;
+-- 
+2.43.0
+
