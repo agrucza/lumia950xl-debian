@@ -1,0 +1,42 @@
+From 6fdcd0f4dd7d7e2c59af51a55050866fc0cc6750 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Tue, 22 Dec 2026 07:41:06 +0000
+Subject: [PATCH 26/26] arm64: dts: qcom: lumia-octagon: take USB VBUS
+ detection from the charger
+
+The PMI8994 charger (qcom-smbchg) detects VBUS and reports it as an
+extcon device. Point the USB glue at it so that dwc3-qcom switches the
+"VBUS valid" override off when the cable is unplugged and on again
+when it is plugged in, as the vendor kernel does from the charger's
+POWER_SUPPLY_PROP_PRESENT notification.
+
+Without it the override stays on: the controller never sees the cable
+go away, the USB network link stays up, and the USB PHY never enters
+its low-power state, so every system suspend is aborted ("USB is
+outside LPM").
+---
+ arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+index 8df08ba73..807f91f00 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+@@ -909,6 +909,14 @@ &usb3 {
+ 
+ 	/* Device-mode USB2 PHY tuning; also enables the PHY init in the glue */
+ 	qcom,hsphy-init = <0x00d1d9a4>;
++
++	/*
++	 * VBUS detection comes from the charger. Without it the glue keeps
++	 * forcing "VBUS valid", the controller never sees the cable go away
++	 * and the USB PHY never enters its low-power state, so every system
++	 * suspend is aborted.
++	 */
++	extcon = <&pmi8994_smbchg>;
+ };
+ 
+ &usb3 {
+-- 
+2.43.0
+
