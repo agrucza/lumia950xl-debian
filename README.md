@@ -441,6 +441,9 @@ git log --format='%h %an: %s' -8
 | 0024 | this repo | Display (`mdp5`): after a system resume, give the screen plane a fresh hardware pipe if the saved plane state still names one that was released at suspend. The suspend helpers save plane states but not mdp5's global state (which pipe and which SMP buffer blocks belong to which plane), so after resume the pipe ran without SMP blocks: striped noise on the panel and `pp done time out`. A second suspend would have hit a `WARN_ON`. Known in mainline since 2020 ([dri-devel thread](https://lore.kernel.org/dri-devel/20200625115746.13396-1-shawnguo@kernel.org/)); fixed in the driver, as the DRM maintainers suggested there |
 | 0025 | this repo | Charger (`qcom-smbchg`): report only extcon cables whose state changed (as `extcon_set_state_sync()`). Before, every update re-sent all cables; on unplug the USB driver got "USB = 0", then an unchanged "USB host = 0", and the second message switched the forced "VBUS valid" back on |
 | 0026 | this repo | Lumia device tree (`octagon.dtsi`): take VBUS detection for the USB controller from the charger (`extcon = <&pmi8994_smbchg>`), as the vendor kernel does from the charger's notification. With 0025 the phone now notices when the cable is unplugged. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
+| 0027 | this repo | USB (`dwc3-qcom-legacy`): before a system suspend, wait for the USB PHY's low-power state (L2) only while a cable is connected. The vendor kernel only needs L2 while connected; after an unplug it enters low power without it. Before, suspend was aborted every time (`Abort PM suspend!! (USB is outside LPM)`) |
+| 0028 | this repo | `qcom_smd`: keep the interrupt of the SMD link to the RPM enabled during the late (noirq) phases of suspend and resume, as Mainline's glink-rpm does. Power domains, regulators and interconnects talk to the RPM there; without the interrupt every request ran into the 5 s RPM timeout (three 5 s pauses per suspend) |
+| 0029 | this repo | `gcc-msm8994`: keep the PCIe power domains (GDSCs) on through suspend (`PWRSTS_RET_ON`, as on sc7280/sm8450). The Wi-Fi link stays up over `s2idle`, but the power domain was switched off underneath the running PCIe controller; switching it back on at resume reset the phone |
 
 0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL. 0006 and 0007 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -1086,15 +1089,7 @@ sudo dmesg | grep -c "pp done time out"
 
 Expected: the display stays black for 10 seconds and comes back with the console, and the count is `0`. While the display is off, the display hardware is powered down; it is powered up again, including the TrustZone restore of its secure configuration, only when the display is turned on. (`echo 4 > /sys/class/graphics/fb0/blank` works as well, but any key event, e.g. from the power or volume keys, turns the console back on.)
 
-**Display after a suspend attempt** *(needs patch 0024)*. The display is turned off before the system suspends and turned on again afterwards, also when the suspend is aborted. Suspend itself is still blocked by USB ([14](#14-known-issues)), but the attempt exercises the display path:
-
-```
-sudo systemd-run --unit=s2idle-a --collect rtcwake -m freeze -s 20
-sudo systemd-run --unit=s2idle-b --collect rtcwake -m freeze -s 20
-sudo dmesg | grep -E "PM: suspend (entry|exit)|Abort PM|pp done|WARNING|smp at kickoff"
-```
-
-Expected: the display goes off for about a second and comes back with the console both times; `dmesg` shows `suspend entry`, `Abort PM suspend` and `suspend exit` twice, no `pp done time out` and no `WARNING`.
+**Display after suspend** *(needs patch 0024)*. The display is turned off before the system suspends and turned on again afterwards, with the console. See [12.10](#1210-suspend-s2idle).
 
 ### 12.7 Bluetooth
 
@@ -1194,6 +1189,29 @@ Expected: renderer `FD430` (OpenGL 3.1, OpenGL ES 3.1; not `llvmpipe`), a spinni
 
 The GPU is powered only when it is first opened, so the GPU SMMU must not be started before that. With patch 0021 the boot log has no `oxili_gfx3d_clk status stuck at 'off'` warnings (`sudo dmesg | grep -c "stuck at 'off'"` prints `0`), and with `DEVFREQ_THERMAL` ([8.4](#84-configure)) no `Couldn't register GPU cooling device`.
 
+### 12.10 Suspend (s2idle)
+
+*(needs patches 0024-0029; Wi-Fi, Bluetooth, display and touch as in 12.5-12.8)*
+
+Only `s2idle` ("freeze") is offered (`cat /sys/power/mem_sleep` shows `[s2idle]`). **Unplug the USB cable first**: while a cable is connected, the USB controller blocks suspend (`Abort PM suspend!! (USB is outside LPM)`), as in the vendor kernel. Test over Wi-Fi (`ssh <user>@<Wi-Fi address>`), with a wakeup by the RTC after 20 seconds:
+
+```
+grep -H . /sys/class/extcon/*/state
+sudo systemd-run --unit=s2idle-test --collect rtcwake -m freeze -s 20
+```
+
+Wait a minute, reconnect if needed, then:
+
+```
+sudo dmesg | grep -E "PM: suspend (entry|exit)|s2idle (enter|wake)|Abort PM|WARNING|SError"
+cat /sys/power/suspend_stats/success
+ip -br link show wlP1p1s0
+```
+
+Expected: `USB=0` before the test; the display goes off and comes back by itself after about 20 seconds, with the console; `dmesg` shows `suspend entry (s2idle)`, `talkman-pm: s2idle enter`, `talkman-pm: s2idle wake`, `suspend exit`, and no `Abort`, `WARNING` or `SError`; the success counter has gone up; `wlP1p1s0` is `UP` again. The kernel clock stops while the phone sleeps, so `s2idle enter` and `s2idle wake` are only milliseconds apart in `dmesg`.
+
+What happens during the sleep: the display is off, the GPU stays powered (as before), the PCIe controller and the Wi-Fi link stay up with their power domain in retention (patch 0029), the USB clocks stay on (the controller only goes to its low-power state with a cable connected). How much power this saves has not been measured yet.
+
 ## 13. Debugging without a keyboard
 
 ### Film the screen
@@ -1241,6 +1259,24 @@ ip -br addr show usb0 2>&1
 
 Remove such services again once the issue is solved (`systemctl --root=/mnt/lumia-root disable …`, then delete the unit and the script).
 
+### Logs from crashes and hangs (pstore)
+
+The kernel keeps its console output and crash reports in a reserved RAM area (ramoops), which survives a reset, even one with a long press of the power key. At the next boot `systemd-pstore` moves them to `/var/lib/systemd/pstore` and empties `/sys/fs/pstore`, so look there:
+
+```
+sudo ls -l /var/lib/systemd/pstore
+sudo tail -40 /var/lib/systemd/pstore/console-ramoops-0
+```
+
+`console-ramoops-0` is the console of the previous boot, `dmesg-ramoops-*` a crash report (panic, oops). By default the kernel stops writing to its consoles during the late phases of suspend; for a hang there, keep them running and detach the framebuffer console from the display first (the display is already off at that point):
+
+```
+echo 0 | sudo tee /sys/class/vtconsole/vtcon1/bind
+echo N | sudo tee /sys/module/printk/parameters/console_suspend
+```
+
+Both are back to normal after a reboot.
+
 ---
 
 ## 14. Known issues
@@ -1253,7 +1289,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 | Flash mode via Volume Up | Phone shows up as `QUALCOMM MSM DEVICE` (`USB\VID_045E&PID_062A`) without a matching driver on Windows 11, WPinternals does not detect it. Keep Windows 10 Mobile as the default boot entry and use WPinternals from there. |
 | Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving is off** (`wifi.powersave = 2`): with it on, the firmware fetches buffered frames only about once a second (pings 150-800 ms); it would save about 100 mA. Cause open, see [12.5](#125-wi-fi). Notes: it uses the phone's own board data (patch 0016 and `board-2.bin`, see [12.5](#125-wi-fi)); the phone's own MAC address comes from the DPP partition (see [12.5](#125-wi-fi)). |
 | USB: cable unplug | ✅ Noticed with patches 0025 and 0026: the charger reports the cable as an extcon device (`/sys/class/extcon/extcon0/state`: `USB=1`/`USB=0`) and the USB driver then switches its forced "VBUS valid" off and on. After unplugging, `/sys/class/net/usb0/carrier` is `0`; after plugging in again it is `1` and USB networking works. Before, the forced "VBUS valid" stayed on, so `usb0` stayed up. ⚠️ If the phone boots **without** a cable, "VBUS valid" is still switched on at boot and only switched off at the first unplug (start-up logic of the USB driver). |
-| Suspend (`s2idle`) | ❌ Always aborted, also with the cable unplugged and the unplug noticed (0025/0026): `dwc3-qcom-legacy: Abort PM suspend!! (USB is outside LPM)`. The USB driver only allows suspend once its PHY has reported the low-power state L2. In the vendor kernel that is only required while a cable is connected; after an unplug it enters low power without L2. Only `s2idle` is offered (`/sys/power/mem_sleep`). The display is restored correctly after the aborted attempt (patch 0024, [12.6](#126-display-driver-msm)). |
+| Suspend (`s2idle`) | ✅ With patches 0024-0029 and the USB cable unplugged ([12.10](#1210-suspend-s2idle)): tested once with a 20-second sleep and a wakeup by the RTC; display, console and Wi-Fi come back. With a cable connected, suspend is aborted (as in the vendor kernel). Not yet tested: wakeup by the power key, several suspends in a row, long sleeps, power consumption during sleep. Only `s2idle` is offered (`/sys/power/mem_sleep`). Planned: let the USB controller and the PCIe link go to their low-power states during sleep (vendor kernel behaviour). |
 | IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0009). The GPU SMMU starts only once the GPU is first used (patch 0021); before that it logged `oxili_gfx3d_clk status stuck at 'off'` warnings at every boot. |
 | Display (`msm`) | ✅ With patches 0008-0015, loaded at boot ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults. Turning the display off and on works with 0022 and 0023 (tested several times, also together with the GPU). The display comes back after a (still aborted) suspend with 0024 (tested twice in a row). |
 | Display: boot console stops updating | ✅ Fixed by patch 0014. The display SMMU probes before the boot framebuffer and switched the MDSS AHB/AXI clocks off when it went idle, so the panel sometimes froze (half or whole screen) before `msm` was loaded. |
@@ -1279,7 +1315,7 @@ Remove such services again once the issue is solved (`systemctl --root=/mnt/lumi
 2. Basics: eMMC/SD ✅, 8 cores ✅, thermal sensors ✅, battery gauge ✅, charging ✅ (wall charger), CPU frequency ❌
 3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4) ✅, GPU (Adreno 430, freedreno) ✅
 4. Wi-Fi ✅, Bluetooth ✅
-5. Suspend ❌ (blocked by USB), charge limit, Type-C (UC120)
+5. Suspend ✅ (s2idle, basic), charge limit, Type-C (UC120)
 6. Audio (WCD9330, amplifiers)
 7. Modem (MSS remoteproc, rmtfs, QMI, ModemManager)
 8. Camera (CAMSS, IMX230)

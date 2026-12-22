@@ -1,0 +1,47 @@
+From cbc0899e132d4c4989431f531cda74b0afc45bb8 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Tue, 22 Dec 2026 08:51:38 +0000
+Subject: [PATCH] clk: qcom: gcc-msm8994: keep the PCIe GDSCs on through system
+ suspend
+
+When the PCIe link has to stay up over s2idle, e.g. because an endpoint
+cannot go to D3cold, dw_pcie_suspend_noirq() keeps the root complex
+configured and powered (pci->suspended stays false). genpd then still
+switches the PCIe GDSC off in genpd_finish_suspend(), taking power from
+a controller whose clocks are on and whose link is up. On the Lumia 950
+XL (QCA6174 on pcie1) the system dies when the GDSC is switched back on
+in genpd_resume_noirq(), before qcom_pcie_resume_noirq() runs.
+
+Mark both PCIe GDSCs PWRSTS_RET_ON, as gcc-sc7280 and gcc-sm8450 do for
+their PCIe GDSCs. gdsc_disable() then leaves them on and the hardware
+moves them to retention when the parent domain goes to a low power
+state.
+---
+ drivers/clk/qcom/gcc-msm8994.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/clk/qcom/gcc-msm8994.c b/drivers/clk/qcom/gcc-msm8994.c
+index 17f13af8f..338d33ddc 100644
+--- a/drivers/clk/qcom/gcc-msm8994.c
++++ b/drivers/clk/qcom/gcc-msm8994.c
+@@ -2453,7 +2453,7 @@ static struct gdsc pcie_0_gdsc = {
+ 		.pd = {
+ 			.name = "pcie_0",
+ 		},
+-		.pwrsts = PWRSTS_OFF_ON,
++		.pwrsts = PWRSTS_RET_ON,
+ };
+ 
+ static struct gdsc pcie_1_gdsc = {
+@@ -2461,7 +2461,7 @@ static struct gdsc pcie_1_gdsc = {
+ 		.pd = {
+ 			.name = "pcie_1",
+ 		},
+-		.pwrsts = PWRSTS_OFF_ON,
++		.pwrsts = PWRSTS_RET_ON,
+ };
+ 
+ static struct gdsc usb30_gdsc = {
+-- 
+2.43.0
+

@@ -1,0 +1,53 @@
+From 52531c8c977b1e11bc3f513ef9a7c894a0454b10 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Tue, 22 Dec 2026 08:32:30 +0000
+Subject: [PATCH] rpmsg: qcom_smd: keep the edge interrupt enabled during noirq
+ suspend/resume
+
+Power domains (rpmpd), interconnects (icc_smd_rpm), regulators and
+clocks backed by the RPM send requests from their noirq suspend and
+resume callbacks. smd-rpm waits for the RPM's ack, which arrives
+through the SMD edge interrupt. That interrupt is requested without
+IRQF_NO_SUSPEND, so it is disabled in the noirq phases and every such
+request runs into the 5 s RPM_REQUEST_TIMEOUT.
+
+On MSM8994 (Lumia 950 XL) s2idle spends 5 s each in
+genpd_suspend_noirq of the GPU and of both modem power domains, and
+resume stalls in the PCIe controller's genpd_resume_noirq, whose
+resume path enables its interconnect paths and supplies through the
+RPM.
+
+Request the edge interrupt with IRQF_NO_SUSPEND, as qcom_glink_rpm and
+qcom_glink_smem already do for the same purpose. The vendor kernel
+solves it with polling *_noirq variants in rpm-smd instead. The edge
+interrupt is not used as a wakeup source, so this does not conflict
+with enable_irq_wake().
+---
+ drivers/rpmsg/qcom_smd.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/rpmsg/qcom_smd.c b/drivers/rpmsg/qcom_smd.c
+index 89d21886c..fd257c693 100644
+--- a/drivers/rpmsg/qcom_smd.c
++++ b/drivers/rpmsg/qcom_smd.c
+@@ -1535,8 +1535,16 @@ static int qcom_smd_parse_edge(struct device *dev,
+ 		goto put_node;
+ 	}
+ 
++	/*
++	 * Keep the edge interrupt enabled through the noirq phases of system
++	 * suspend and resume, as qcom_glink_rpm and qcom_glink_smem do. Power
++	 * domains, interconnects, regulators and clocks talk to the RPM from
++	 * their noirq callbacks, and without the interrupt the RPM's ack is
++	 * never seen: every request runs into the 5 s timeout of smd-rpm.
++	 */
+ 	ret = devm_request_irq(dev, irq,
+-			       qcom_smd_edge_intr, IRQF_TRIGGER_RISING,
++			       qcom_smd_edge_intr,
++			       IRQF_TRIGGER_RISING | IRQF_NO_SUSPEND,
+ 			       node->name, edge);
+ 	if (ret) {
+ 		dev_err(dev, "failed to request smd irq\n");
+-- 
+2.43.0
+
