@@ -449,6 +449,7 @@ git log --format='%h %an: %s' -8
 | 0032 | this repo | Charger (`qcom-smbchg`): report `Not charging` when a charger is connected but the battery is not charged (no charge cycle or hold-off), and `Full` on charge inhibit, as the vendor kernel does. Before, the battery always showed `Charging` while a charger was connected |
 | 0033 | this repo | Fuel gauge (`qcom-pmi8994-fg`): wait for SRAM access when reading voltage, current and temperature, as for every other SRAM read, and return an error instead of an old value. Before, the driver gave up after 50 ms and `current_now` could stay at the same value for minutes |
 | 0034 | this repo | Fuel gauge: report `charge_now` (µAh) from the gauge's 24-bit battery SOC × nominal capacity, as the vendor kernel derives it. One step is about 0.2 µAh, so changes in consumption show within minutes instead of whole percent |
+| 0035 | this repo | `pm8994.dtsi`: mark the CPU cluster rails `s8` (A53) and `s11` (A57) always-on. No driver enables them, so without `regulator_ignore_unused` the kernel switched them off under the running CPUs. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
 
 0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL. 0006 and 0007 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -776,11 +777,11 @@ set timeout=10
 set default=0
 search --no-floppy --label lumia-root --set=root
 menuentry "Debian (SD)" {
-linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 quiet clk_ignore_unused pd_ignore_unused regulator_ignore_unused
+linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 quiet clk_ignore_unused pd_ignore_unused
 devicetree /boot/cityman.dtb
 }
 menuentry "Debian (SD, debug)" {
-linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 loglevel=8 ignore_loglevel clk_ignore_unused pd_ignore_unused regulator_ignore_unused initcall_debug
+linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 loglevel=8 ignore_loglevel clk_ignore_unused pd_ignore_unused initcall_debug
 devicetree /boot/cityman.dtb
 }
 menuentry "Reboot" {
@@ -803,7 +804,8 @@ Later changes to the boot entries: edit `/boot/grub/grub.cfg` on the phone, no G
 | `acpi=no` | Use the device tree, not the Windows ACPI tables provided by the UEFI. |
 | `console=tty0` | Kernel messages on the framebuffer console. |
 | `quiet` | Normal entry only: show only warnings and errors on the console (console loglevel 4); `dmesg` and the journal still have everything. The kernel tree logs about 2000 lines per suspend; printing them on the framebuffer console after a resume took about 9 s, with `quiet` the resume takes about 0.6 s. |
-| `clk_ignore_unused`, `pd_ignore_unused`, `regulator_ignore_unused` | Do not switch off clocks, power domains and regulators that no driver claims. The UEFI's display (and possibly other hardware) relies on them. |
+| `clk_ignore_unused`, `pd_ignore_unused` | Do not switch off clocks and power domains that no driver claims. The UEFI's display (and possibly other hardware) relied on them; they are being removed one by one as the drivers claim what they need. |
+| (no `regulator_ignore_unused`) | Not needed since patch 0035: without it the kernel switched off the CPU rails `s8`/`s11` 30 s after boot, because no driver enables them. The built-in fallback entry keeps all three parameters. |
 | (no `initcall_blacklist`) | Earlier versions of this guide blocked `qcom_iommu_init` (hard reset in the IOMMU probe) and `msm_drm_register` (hang in the display probe). With patches 0009-0015 both run; `msm` is a module and loads at boot once its firmware is installed ([12.6](#126-display-driver-msm)). Tested with both entries. |
 | `loglevel=8 ignore_loglevel initcall_debug` | Debug entry only: print every initcall with its return value. Shows exactly where a boot hangs. |
 
@@ -828,7 +830,7 @@ Expected and harmless messages at this stage:
 | `… returned -517` / `deferred probe pending` | "Try again later"; some drivers wait for others (e.g. sound). |
 | `Bluetooth: hci0: … tx timeout` / `Reading QCA version information failed (-110)` | Bluetooth not working yet. |
 | `Direct firmware load for qcadsp8994.mbn failed with error -2` | ADSP firmware not installed. |
-| `regulator: Not disabling unused regulators` | Effect of `regulator_ignore_unused`. |
+| `clk: Not disabling unused clocks`, `PM: genpd: Not disabling unused power domains` | Effect of `clk_ignore_unused` and `pd_ignore_unused`. |
 | Wrong date/time (e.g. April) | The hardware clock cannot be used (see [Known issues](#14-known-issues)). Fixed in [12.3](#123-time-systemd-timesyncd). |
 
 **SSH over USB:** connect the phone to the PC with the USB cable. About 40 seconds after the kernel starts, the PC shows a new network adapter (`dmesg`: `cdc_ncm … enx020950000002: renamed from usb0`) and gets the address `172.16.42.2` via DHCP. Then log in from the PC:

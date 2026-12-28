@@ -1,0 +1,45 @@
+From d364c67c76240ff9dd171707ac9e749bf8e4b308 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 28 Dec 2026 12:40:29 +0000
+Subject: [PATCH] arm64: dts: qcom: pm8994: keep the CPU cluster rails on
+
+s8 and s11 supply the A53 and A57 clusters (cpu-supply in
+msm8994.dtsi). They have a node, so the regulator core may switch
+them, but no consumer enables them: CPU frequency scaling only sets
+their voltage. Without regulator_ignore_unused on the command line,
+regulator_late_cleanup() would switch both rails off under the
+running CPUs.
+
+Mark them always-on. The 3.10 kernel drives them through the SPM
+regulator, which never switches them off either.
+---
+ arch/arm64/boot/dts/qcom/pm8994.dtsi | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/pm8994.dtsi b/arch/arm64/boot/dts/qcom/pm8994.dtsi
+index 24ef05fa8..89dafff39 100644
+--- a/arch/arm64/boot/dts/qcom/pm8994.dtsi
++++ b/arch/arm64/boot/dts/qcom/pm8994.dtsi
+@@ -149,15 +149,19 @@ pm8994_spmi_regulators: regulators {
+ 
+ 			/*
+ 			 * FTS APC rails. 3.10 qcom,spm-regulator limits.
++			 * They supply the CPU clusters, so they must never be
++			 * switched off.
+ 			 */
+ 			pm8994_s8: s8 {
+ 				regulator-min-microvolt = <700000>;
+ 				regulator-max-microvolt = <1180000>;
++				regulator-always-on;
+ 			};
+ 
+ 			pm8994_s11: s11 {
+ 				regulator-min-microvolt = <700000>;
+ 				regulator-max-microvolt = <1225000>;
++				regulator-always-on;
+ 			};
+ 		};
+ 	};
+-- 
+2.43.0
+
