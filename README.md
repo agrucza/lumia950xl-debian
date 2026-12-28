@@ -777,11 +777,11 @@ set timeout=10
 set default=0
 search --no-floppy --label lumia-root --set=root
 menuentry "Debian (SD)" {
-linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 quiet clk_ignore_unused pd_ignore_unused
+linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 quiet clk_ignore_unused
 devicetree /boot/cityman.dtb
 }
 menuentry "Debian (SD, debug)" {
-linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 loglevel=8 ignore_loglevel clk_ignore_unused pd_ignore_unused initcall_debug
+linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 loglevel=8 ignore_loglevel clk_ignore_unused initcall_debug
 devicetree /boot/cityman.dtb
 }
 menuentry "Reboot" {
@@ -804,8 +804,9 @@ Later changes to the boot entries: edit `/boot/grub/grub.cfg` on the phone, no G
 | `acpi=no` | Use the device tree, not the Windows ACPI tables provided by the UEFI. |
 | `console=tty0` | Kernel messages on the framebuffer console. |
 | `quiet` | Normal entry only: show only warnings and errors on the console (console loglevel 4); `dmesg` and the journal still have everything. The kernel tree logs about 2000 lines per suspend; printing them on the framebuffer console after a resume took about 9 s, with `quiet` the resume takes about 0.6 s. |
-| `clk_ignore_unused`, `pd_ignore_unused` | Do not switch off clocks and power domains that no driver claims. The UEFI's display (and possibly other hardware) relied on them; they are being removed one by one as the drivers claim what they need. |
-| (no `regulator_ignore_unused`) | Not needed since patch 0035: without it the kernel switched off the CPU rails `s8`/`s11` 30 s after boot, because no driver enables them. The built-in fallback entry keeps all three parameters. |
+| `clk_ignore_unused` | Do not switch off clocks that no driver claims. The UEFI's display (and possibly other hardware) relied on it; it goes once the drivers claim the clocks they need. |
+| (no `pd_ignore_unused`) | Not needed: the only power domains it kept on are `oxili_cx_gdsc` (always-on in the clock driver for this board) and the unused `pcie_0` (stays on anyway, see patch 0029). Tested with Wi-Fi, Bluetooth and suspend. The built-in fallback entry keeps it. |
+| (no `regulator_ignore_unused`) | Not needed since patch 0035: without it the kernel switched off the CPU rails `s8`/`s11` 30 s after boot, because no driver enables them. The built-in fallback entry keeps it. |
 | (no `initcall_blacklist`) | Earlier versions of this guide blocked `qcom_iommu_init` (hard reset in the IOMMU probe) and `msm_drm_register` (hang in the display probe). With patches 0009-0015 both run; `msm` is a module and loads at boot once its firmware is installed ([12.6](#126-display-driver-msm)). Tested with both entries. |
 | `loglevel=8 ignore_loglevel initcall_debug` | Debug entry only: print every initcall with its return value. Shows exactly where a boot hangs. |
 
@@ -830,7 +831,7 @@ Expected and harmless messages at this stage:
 | `… returned -517` / `deferred probe pending` | "Try again later"; some drivers wait for others (e.g. sound). |
 | `Bluetooth: hci0: … tx timeout` / `Reading QCA version information failed (-110)` | Bluetooth not working yet. |
 | `Direct firmware load for qcadsp8994.mbn failed with error -2` | ADSP firmware not installed. |
-| `clk: Not disabling unused clocks`, `PM: genpd: Not disabling unused power domains` | Effect of `clk_ignore_unused` and `pd_ignore_unused`. |
+| `clk: Not disabling unused clocks` | Effect of `clk_ignore_unused`. |
 | Wrong date/time (e.g. April) | The hardware clock cannot be used (see [Known issues](#14-known-issues)). Fixed in [12.3](#123-time-systemd-timesyncd). |
 
 **SSH over USB:** connect the phone to the PC with the USB cable. About 40 seconds after the kernel starts, the PC shows a new network adapter (`dmesg`: `cdc_ncm … enx020950000002: renamed from usb0`) and gets the address `172.16.42.2` via DHCP. Then log in from the PC:
