@@ -450,6 +450,10 @@ git log --format='%h %an: %s' -8
 | 0033 | this repo | Fuel gauge (`qcom-pmi8994-fg`): wait for SRAM access when reading voltage, current and temperature, as for every other SRAM read, and return an error instead of an old value. Before, the driver gave up after 50 ms and `current_now` could stay at the same value for minutes |
 | 0034 | this repo | Fuel gauge: report `charge_now` (µAh) from the gauge's 24-bit battery SOC × nominal capacity, as the vendor kernel derives it. One step is about 0.2 µAh, so changes in consumption show within minutes instead of whole percent |
 | 0035 | this repo | `pm8994.dtsi`: mark the CPU cluster rails `s8` (A53) and `s11` (A57) always-on. No driver enables them, so without `regulator_ignore_unused` the kernel switched them off under the running CPUs. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
+| 0036 | this repo | Lumia device tree (`octagon.dtsi`): do not keep the LDOs `l3`, `l11`, `l13`, `l17`, `l18`, `l21`, `l22`, `l23`, `l25` and `l29` always on (and drop the fixed load on `l13`/`l21`); their consumers (SD card, touch, sensors, cameras) switch them as needed. Tested: Bluetooth, Wi-Fi, SD card, touch and suspend still work. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
+| 0037 | this repo | New IIO driver `inv_icm20628` for the phone's 6-axis IMU (accelerometer, gyroscope, temperature), see [12.11](#1211-sensors). The chip is not the MPU6500 the device tree named: it has the banked ICM-20628 register map and reports `WHO_AM_I` `0xab`. Polled raw readings, selectable full scale, runtime PM; no DMP firmware |
+| 0038 | this repo | Lumia device tree (`octagon.dtsi`): describe the IMU at `0x68` as `invensense,icm20628` instead of `invensense,mpu6500` (which `inv_mpu6050` rejected: `invalid whoami 0x00`). **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
+| 0039 | this repo | Lumia device tree (`octagon.dtsi`): mount matrix for the AK09912 magnetometer (X and Z inverted against the IMU, as the Windows ACPI table `SEN1.MROT` says; measured on the phone). **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
 
 0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL. 0006 and 0007 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -476,7 +480,7 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build mmo_defconfig
 | `PCIE_QCOM`, `PHY_QCOM_QMP_PCIE_8994`, `ATH10K_PCI` | PCIe and the QCA6174 Wi-Fi |
 | `NR_CPUS=8` | All 8 cores (4× Cortex-A53, 4× Cortex-A57) |
 
-Change seven things:
+Change eight things:
 
 ```
 ./scripts/config --file ../build/.config --disable QCOM_CLK_CPU_MSM8994 --disable CPUFREQ_DT
@@ -486,6 +490,7 @@ Change seven things:
 ./scripts/config --file ../build/.config --module BT --module BT_HCIUART --module BT_QCA --module BT_HIDP
 ./scripts/config --file ../build/.config --disable MODULE_COMPRESS_GZIP --enable MODULE_COMPRESS_XZ --enable DEVFREQ_THERMAL
 ./scripts/config --file ../build/.config --enable FTRACE --enable ENABLE_DEFAULT_TRACERS
+./scripts/config --file ../build/.config --module INV_ICM20628 --disable INV_MPU6050_SPI
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 ```
 
@@ -496,15 +501,16 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 - **Module compression XZ** (`MODULE_COMPRESS_XZ`): `mmo_defconfig` turns module compression on, which defaults to gzip (`.ko.gz`). Debian's `kmod` is built without zlib (`kmod --version` shows `-ZLIB`), so `depmod` writes an empty `modules.dep`, `modprobe` finds nothing and no module loads (no display driver, Wi-Fi, Bluetooth). XZ is what Debian's own kernels use.
 - **GPU cooling device** (`DEVFREQ_THERMAL`): lets the GPU register as a cooling device (`devfreq-fdb00000.gpu` in `/sys/class/thermal`). Without it `msm` logs `Couldn't register GPU cooling device`. The device tree has no throttling rule for the GPU yet (only the critical trip at 115 °C).
 - **Trace events** (`FTRACE`, `ENABLE_DEFAULT_TRACERS`): tracepoints such as `clk:clk_disable` or the power events `powertop` uses, without the function tracer. They cost nothing while they are off. Used to check which clocks the kernel switches off at boot ([11](#11-grub-linux-boot-entries)).
+- **IMU driver** (`INV_ICM20628` = `m`, needs patch 0037; `INV_MPU6050_SPI` off): the phone's accelerometer/gyroscope is an ICM-20628 class chip on I2C ([12.11](#1211-sensors)). `mmo_defconfig` builds the MPU6050 driver for SPI only, where no such chip is connected; the MPU6050 driver can not drive this chip anyway.
 - **Legacy USB gadgets** (`USB_ETH`, `USB_MASS_STORAGE`, `USB_G_SERIAL`, `USB_G_ACM_MS`): built in, they take the USB controller at boot (the PC sees an "RNDIS/Ethernet Gadget"), and the configfs gadget of [10.5](#105-usb-networking-ncm-gadget-needs-patches-0001-0005) cannot bind. Configfs functions (NCM, ACM, mass storage, …) stay available.
 
 Check:
 
 ```
-grep -E "CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_BT=|CONFIG_BT_HCIUART=|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER|CONFIG_MODULE_COMPRESS_(GZIP|XZ)|CONFIG_DEVFREQ_THERMAL|CONFIG_EVENT_TRACING=|CONFIG_FUNCTION_TRACER=" ../build/.config
+grep -E "CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_BT=|CONFIG_BT_HCIUART=|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER|CONFIG_MODULE_COMPRESS_(GZIP|XZ)|CONFIG_DEVFREQ_THERMAL|CONFIG_EVENT_TRACING=|CONFIG_FUNCTION_TRACER=|CONFIG_INV_ICM20628|CONFIG_INV_MPU6050_SPI" ../build/.config
 ```
 
-Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM`, `=m` for `ATH10K_PCI`, `CFG80211`, `MAC80211`, `BT`, `BT_HCIUART` and `DRM_MSM`, `CONFIG_NR_CPUS=8`, `=y` for `MODULE_COMPRESS_XZ`, `DEVFREQ_THERMAL` and `EVENT_TRACING`, `is not set` for `MODULE_COMPRESS_GZIP` and `FUNCTION_TRACER`.
+Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM`, `=m` for `ATH10K_PCI`, `CFG80211`, `MAC80211`, `BT`, `BT_HCIUART` and `DRM_MSM`, `CONFIG_NR_CPUS=8`, `=y` for `MODULE_COMPRESS_XZ`, `DEVFREQ_THERMAL` and `EVENT_TRACING`, `is not set` for `MODULE_COMPRESS_GZIP` and `FUNCTION_TRACER`, `=m` for `INV_ICM20628`, `is not set` for `INV_MPU6050_SPI`.
 
 ### 8.5 Build
 
@@ -1225,6 +1231,38 @@ What happens during the sleep: the display is off, the GPU stays powered (as bef
 
 `suspend exit` follows `s2idle wake` after about 0.6 s with `quiet` in the boot entry ([11](#11-grub-linux-boot-entries)). Without it the console prints the roughly 2000 log lines of each suspend after the resume, which takes about 9 s.
 
+### 12.11 Sensors
+
+*(IMU needs patches 0037 and 0038 and `INV_ICM20628` ([8.4](#84-configure)); magnetometer mount matrix needs 0039; the barometer needs nothing)*
+
+| Sensor | Chip | Bus, address | IIO name | Driver |
+|---|---|---|---|---|
+| Accelerometer, gyroscope, temperature | InvenSense, ICM-20628 class (`WHO_AM_I` `0xab`, exact part unknown) | `blsp1_i2c5`, `0x68` | `icm20628` | `inv_icm20628` (patch 0037) |
+| Magnetometer | AKM AK09912 | `blsp1_i2c5`, `0x0c` | `2-000c` | `ak8975` |
+| Barometer | Murata ZPA2326 | `blsp1_i2c5`, `0x5c` | `zpa2326` | `zpa2326` |
+
+Under Windows the ADSP reads these sensors (its firmware `qcadsp8994.mbn` has drivers for InvenSense, AK09911/AK09912 and ZPA2326). Linux reads them directly over I2C. All three are powered from `lvs2` (1.8 V); the drivers switch it off when nobody reads them (runtime PM).
+
+**Why not MPU6500:** the device tree named the IMU `invensense,mpu6500`, but `inv_mpu6050` read `0x00` from the MPU `WHO_AM_I` register (`0x75`) and refused it. The chip has the banked register map of InvenSense's ICM-20628 class: four banks selected through register `0x7f`, `WHO_AM_I` at bank 0 register `0x00` (here `0xab`), power-on values `PWR_MGMT_1` `0x41`, bank 2 `GYRO_CONFIG_1` and `ACCEL_CONFIG` `0x01`. InvenSense's own GPL driver for this class ([`inv_mpu/inv530`](https://github.com/antmicro/tx2-deep-learning-kit-bsp/tree/master/kernel/kernel-4.4/drivers/iio/imu/inv_mpu/inv530), parts ICM-20628, ICM-20645, ICM-20630) reads the sensors only through the on-chip DMP; patch 0037 uses the raw output registers instead (accelerometer `0x2d`, gyroscope `0x33`, temperature `0x39`), so no DMP firmware is needed. No public table maps `0xab` to a part number.
+
+Check:
+
+```
+grep -H . /sys/bus/iio/devices/*/name
+D=$(dirname $(grep -lx icm20628 /sys/bus/iio/devices/*/name)); echo $D
+for a in x y z; do echo "$a $(awk -v r=$(cat $D/in_accel_${a}_raw) -v s=$(cat $D/in_accel_scale) 'BEGIN{printf "%.2f m/s2", r*s}')"; done
+awk -v r=$(cat $D/in_temp_raw) -v o=$(cat $D/in_temp_offset) -v s=$(cat $D/in_temp_scale) 'BEGIN{printf "%.1f C\n", (r+o)*s/1000}'
+cat $(dirname $(grep -lx 2-000c /sys/bus/iio/devices/*/name))/in_mount_matrix
+```
+
+Expected: the names `icm20628`, `2-000c` and `zpa2326` in the list; with the phone lying flat, display up, `z` about +9.8 m/s² and `x`, `y` near 0; a temperature of 25-40 °C; the matrix `-1, 0, 0; 0, 1, 0; 0, 0, -1`.
+
+**Axes** (Linux convention, looking at the display: X to the right, Y to the top edge, Z out of the display). Tested on the IMU: lying flat display up `z` 9.38 m/s², standing on the bottom edge `y` 9.87 m/s², standing on the left edge (right edge up) `x` 9.92 m/s², a counter-clockwise turn on the table gives positive `z` rotation (up to about 1.1 rad/s). So the IMU needs no mount matrix (Windows `SEN1.AROT`/`GROT` are identity too).
+
+For the magnetometer, the vertical part of the Earth field was read with each axis pointing up and then down (the difference cancels the phone's own magnetic offset): X +0.83 G, Y -1.07 G, Z +0.77 G. Pointing up should give a negative difference (the field points down in Europe), so X and Z are inverted; patch 0039 describes this as the mount matrix (as Windows `SEN1.MROT`). The matrix does not change the raw values: programs such as `iio-sensor-proxy` apply it. The large constant part of the readings (for example `y` about -1.4 G in every position) comes from magnets and steel in the phone and has to be calibrated by software.
+
+Not yet done for the IMU: buffered reading (FIFO), the interrupt line and the sample rate setting; values are read on demand.
+
 ## 13. Debugging without a keyboard
 
 ### Film the screen
@@ -1310,6 +1348,7 @@ Both are back to normal after a reboot.
 | Bluetooth | ✅ With patches 0017-0020: `hci0` comes up on the first try, loads its firmware and uses the phone's own address from the DPP; scanning (BR/EDR and LE) and pairing work ([12.7](#127-bluetooth)). Tested: pairing with a phone (Secure Simple Pairing). Audio over Bluetooth not tested (no sound card yet). ⚠️ Seen once: after the firmware setup the controller did not answer the next `HCI_Reset` (`Bluetooth: hci0: Opcode 0x0c03 failed: -110`), so there was no controller (`btmgmt info`: `Index list with 0 items`); after a reboot it worked. Cause unknown. |
 | GPU (Adreno 430) | ✅ Works without changes ([12.9](#129-gpu-adreno-430)): freedreno `FD430` with OpenGL 3.1 / OpenGL ES 3.1, `kmscube` renders on the display without kernel errors. 30-50 fps in `kmscube` (not examined; CPU frequency scaling is off). Not yet tested: a graphical session, long runs, suspend. |
 | Touchscreen (Synaptics S3708, RMI4) | ✅ Works without changes ([12.8](#128-touchscreen)): reported range matches the panel (0-1439 x 0-2559), origin at the top left, multi-touch (separate slots per finger). Not yet tested in a graphical session. |
+| Sensors | ✅ IMU (accelerometer, gyroscope, temperature) with patches 0037-0038, magnetometer (with mount matrix, 0039) and barometer, see [12.11](#1211-sensors). Axes checked on the phone. Not yet: buffered/interrupt-driven IMU readings, a test with `iio-sensor-proxy` (screen rotation), compass calibration. Proximity and ambient light sensor not looked at yet. |
 | ADSP / audio | ❌ Firmware missing, sound card deferred (previous kernel). Not rechecked. |
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
 | Temperature sensors | ✅ `/sys/class/thermal`: one sensor per CPU core (`cpu0-thermal` … `cpu7-thermal`), GPU, eMMC, PMIC, battery and others. `pa-therm1` and `quiet-therm` read -40 °C (not connected). |
@@ -1328,11 +1367,11 @@ Both are back to normal after a reboot.
 2. Basics: eMMC/SD ✅, 8 cores ✅, thermal sensors ✅, battery gauge ✅, charging ✅ (wall charger), CPU frequency ❌
 3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4) ✅, GPU (Adreno 430, freedreno) ✅
 4. Wi-Fi ✅, Bluetooth ✅
-5. Suspend ✅ (s2idle, basic), charge limit, Type-C (UC120)
+5. Suspend ✅ (s2idle, basic), charge limit, battery capacity learning (as the vendor kernel: during a charge started at ≤ 15 %, 15-45 °C), Type-C (UC120)
 6. Audio (WCD9330, amplifiers)
 7. Modem (MSS remoteproc, rmtfs, QMI, ModemManager)
 8. Camera (CAMSS, IMX230)
-9. GPS, NFC, vibrator, sensors
+9. GPS, NFC, vibrator, sensors (IMU ✅, magnetometer ✅, barometer ✅, proximity/ambient light)
 
 ---
 
