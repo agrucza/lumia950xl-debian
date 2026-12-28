@@ -444,6 +444,9 @@ git log --format='%h %an: %s' -8
 | 0027 | this repo | USB (`dwc3-qcom-legacy`): before a system suspend, wait for the USB PHY's low-power state (L2) only while a cable is connected. The vendor kernel only needs L2 while connected; after an unplug it enters low power without it. Before, suspend was aborted every time (`Abort PM suspend!! (USB is outside LPM)`) |
 | 0028 | this repo | `qcom_smd`: keep the interrupt of the SMD link to the RPM enabled during the late (noirq) phases of suspend and resume, as Mainline's glink-rpm does. Power domains, regulators and interconnects talk to the RPM there; without the interrupt every request ran into the 5 s RPM timeout (three 5 s pauses per suspend) |
 | 0029 | this repo | `gcc-msm8994`: keep the PCIe power domains (GDSCs) on through suspend (`PWRSTS_RET_ON`, as on sc7280/sm8450). The Wi-Fi link stays up over `s2idle`, but the power domain was switched off underneath the running PCIe controller; switching it back on at resume reset the phone |
+| 0030 | this repo | Charger (`qcom-smbchg`): revert the Quick Charge (HVDCP) handshake. The Lumia 950 XL is not a Quick Charge phone (5 V / 3 A USB-C charger, Windows sets `HVDCP = 0`, the vendor kernel switches it off). With the handshake, some wall chargers dropped VBUS: the charger logged "USB present" / "USB gone" about once a second and the battery was not charged |
+| 0031 | this repo | Charger (`qcom-smbchg`): do not restart charger detection (APSD) on every plug-in, only wait for the result the hardware detects by itself, as the vendor kernel does. The restart caused the same present/gone loop on some chargers |
+| 0032 | this repo | Charger (`qcom-smbchg`): report `Not charging` when a charger is connected but the battery is not charged (no charge cycle or hold-off), and `Full` on charge inhibit, as the vendor kernel does. Before, the battery always showed `Charging` while a charger was connected |
 
 0001-0003 are the driver parts of patches 0009, 0011 and 0012 from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port). 0004 adapts the device tree parts of 0008, 0009, 0011 and 0012 to the 950 XL. 0006 and 0007 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -771,7 +774,7 @@ set timeout=10
 set default=0
 search --no-floppy --label lumia-root --set=root
 menuentry "Debian (SD)" {
-linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused
+linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 quiet clk_ignore_unused pd_ignore_unused regulator_ignore_unused
 devicetree /boot/cityman.dtb
 }
 menuentry "Debian (SD, debug)" {
@@ -797,6 +800,7 @@ Later changes to the boot entries: edit `/boot/grub/grub.cfg` on the phone, no G
 | `rw` | Mount root read-write. |
 | `acpi=no` | Use the device tree, not the Windows ACPI tables provided by the UEFI. |
 | `console=tty0` | Kernel messages on the framebuffer console. |
+| `quiet` | Normal entry only: show only warnings and errors on the console (console loglevel 4); `dmesg` and the journal still have everything. The kernel tree logs about 2000 lines per suspend; printing them on the framebuffer console after a resume took about 9 s, with `quiet` the resume takes about 0.6 s. |
 | `clk_ignore_unused`, `pd_ignore_unused`, `regulator_ignore_unused` | Do not switch off clocks, power domains and regulators that no driver claims. The UEFI's display (and possibly other hardware) relies on them. |
 | (no `initcall_blacklist`) | Earlier versions of this guide blocked `qcom_iommu_init` (hard reset in the IOMMU probe) and `msm_drm_register` (hang in the display probe). With patches 0009-0015 both run; `msm` is a module and loads at boot once its firmware is installed ([12.6](#126-display-driver-msm)). Tested with both entries. |
 | `loglevel=8 ignore_loglevel initcall_debug` | Debug entry only: print every initcall with its return value. Shows exactly where a boot hangs. |
@@ -1210,7 +1214,9 @@ ip -br link show wlP1p1s0
 
 Expected: `USB=0` before the test; the display goes off and comes back by itself after about 20 seconds, with the console; `dmesg` shows `suspend entry (s2idle)`, `talkman-pm: s2idle enter`, `talkman-pm: s2idle wake`, `suspend exit`, and no `Abort`, `WARNING` or `SError`; the success counter has gone up; `wlP1p1s0` is `UP` again. The kernel clock stops while the phone sleeps, so `s2idle enter` and `s2idle wake` are only milliseconds apart in `dmesg`.
 
-What happens during the sleep: the display is off, the GPU stays powered (as before), the PCIe controller and the Wi-Fi link stay up with their power domain in retention (patch 0029), the USB clocks stay on (the controller only goes to its low-power state with a cable connected). How much power this saves has not been measured yet.
+What happens during the sleep: the display is off, the GPU stays powered (as before), the PCIe controller and the Wi-Fi link stay up with their power domain in retention (patch 0029), the USB clocks stay on (the controller only goes to its low-power state with a cable connected). The CPUs reach their deepest idle state (A53: power collapse, A57: retention), but the L2 caches, the clusters and the rest of the SoC do not go to sleep, so the RPM never switches off the crystal or lowers the voltages. Measured over one hour of `s2idle` without a cable: 96 % → 80 %, about 16 % per hour (awake with display and Wi-Fi on: about 0.63 A, roughly 19 % per hour). Sleep therefore saves very little yet; a full battery lasts about six hours asleep.
+
+`suspend exit` follows `s2idle wake` after about 0.6 s with `quiet` in the boot entry ([11](#11-grub-linux-boot-entries)). Without it the console prints the roughly 2000 log lines of each suspend after the resume, which takes about 9 s.
 
 ## 13. Debugging without a keyboard
 
@@ -1301,7 +1307,7 @@ Both are back to normal after a reboot.
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
 | Temperature sensors | ✅ `/sys/class/thermal`: one sensor per CPU core (`cpu0-thermal` … `cpu7-thermal`), GPU, eMMC, PMIC, battery and others. `pa-therm1` and `quiet-therm` read -40 °C (not connected). |
 | Battery (fuel gauge) | ✅ `/sys/class/power_supply/battery`: capacity, voltage, current, temperature, with the BV-T4D 3340 mAh profile (`microsoft_bvt4d_3340mah`). Current is negative while discharging (about -0.53 A at idle with display and Wi-Fi on). |
-| Charging (SMBCHG) | ✅ On a wall charger: `qcom-smbchg-usb` `online=1`, battery `Charging` at about +1.35 A; plugging and unplugging are detected within seconds. Not yet tested: charging from a PC port, charging up to full. |
+| Charging (SMBCHG) | ✅ On wall chargers (tested with two that did not charge before 0030/0031, one of them a USB-C PD charger) and when booting with the charger connected: `qcom-smbchg-usb` `online=1`, `usb_type` DCP, `charge_type` Fast, battery `Charging` at about +1.2 to +1.35 A; plugging and unplugging are detected within seconds. 5 V only: no Quick Charge (the phone does not support it). The faster 5 V / 3 A charging of the original charger needs the USB-C controller (UC120), which has no driver yet. Not yet tested: charging from a PC port, charging up to full. |
 | CPU frequency | ⚠️ No CPU frequency scaling: the cores run at the clocks the Lumia UEFI sets. A shell loop runs about 25 times slower than on a desktop PC. This kernel has a CPU clock driver (`QCOM_CLK_CPU_MSM8994`) with `cpufreq-dt`, but it is turned off in [8.4](#84-configure): linux-talkman used the same kind of driver on the Lumia 950 and dropped it (changing the A57 clock hangs the phone, A53-only scaling froze under load, small gain). Not tested on the 950 XL. |
 | Clock (RTC) | ⚠️ The PM8994 RTC is detected (`rtc-pm8xxx`) but counts from 1970, so the kernel cannot take the time from it. The Windows-on-Qualcomm offset in the UEFI variable `RTCInfo` (`qcom,uefi-rtc-info`) does not work: the variable does not exist, and Lumia UEFI does not keep UEFI variables across reboots (the counter variable `MTC` reads 1 after every boot). Setting the RTC directly is **not possible**: with `allow-set-time` in the device tree, `hwclock -w` reset the phone instantly, and the RTC was unchanged. Do not add `allow-set-time`. Without it the driver refuses writes before they reach the hardware. Workaround: `systemd-timesyncd`, see [12.3](#123-time-systemd-timesyncd). |
 | Power key | ✅ Clean shutdown. |
