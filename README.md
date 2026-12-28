@@ -549,7 +549,7 @@ Expected: `msm.ko.xz` (not `.ko.gz`, see [8.4](#84-configure)). On the phone:
 
 ```
 R=$(ls /tmp/modules-*.tar.gz | sed 's|/tmp/modules-||;s|\.tar\.gz||'); echo $R
-sudo tar -C /lib/modules -xzf /tmp/modules-$R.tar.gz
+sudo tar --no-same-owner -C /lib/modules -xzf /tmp/modules-$R.tar.gz
 sudo depmod -a $R
 ls -l /lib/modules/$R/modules.dep
 sudo modinfo -n msm -k $R
@@ -558,7 +558,7 @@ sudo cp /tmp/Image /boot/Image
 sudo reboot
 ```
 
-Expected: `modules.dep` larger than 0 bytes, the path to `msm.ko.xz`. After the reboot `uname -r` shows the new release. Keep `/boot/Image.old` until the new kernel works; if it does not boot, put the SD card in the PC and copy `boot/Image.old` back to `boot/Image`. Then remove `/boot/Image.old` and the old `/lib/modules/` directory on the phone, and the `mktemp` directory and the archive on the PC.
+Expected: `modules.dep` larger than 0 bytes, the path to `msm.ko.xz`. `--no-same-owner` makes the files belong to `root`; without it `tar` keeps the PC user as owner, and that user could then replace kernel modules. After the reboot `uname -r` shows the new release. Keep `/boot/Image.old` until the new kernel works; if it does not boot, put the SD card in the PC and copy `boot/Image.old` back to `boot/Image`. Then remove `/boot/Image.old` and the old `/lib/modules/` directory on the phone, and the `mktemp` directory and the archive on the PC.
 
 ---
 
