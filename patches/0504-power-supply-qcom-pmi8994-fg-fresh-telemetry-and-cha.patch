@@ -1,0 +1,132 @@
+From 39a35c817d5da4bf4b4d14d8f18deb58768eac7b Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 28 Dec 2026 19:14:28 +0000
+Subject: [PATCH 27/33] power: supply: qcom-pmi8994-fg: fresh telemetry and
+ charge_now
+
+Combines these earlier patches of this series:
+
+* power: supply: qcom-pmi8994-fg: do not return stale telemetry
+
+fg_refresh_telem() gave up after 50 ms when SRAM access was not
+granted and returned the cached voltage, current and temperature
+without an error. With other SRAM reads in between, current_now kept
+the same value for ten minutes while the battery was discharging.
+
+The 3.10 QPNP FG driver refreshes these values from SRAM at least
+every 30 s and waits up to 3 s for access. Wait for access with the
+normal SRAM timeout here as well, and return an error instead of an
+old value when it is not granted. The 1 s cache stays.
+
+* power: supply: qcom-pmi8994-fg: report the remaining charge
+
+The gauge reports the capacity only in whole percent, which is about
+33 mAh on this battery. A change in consumption needs an hour before
+it shows.
+
+The 3.10 QPNP FG driver derives the remaining charge from the 24-bit
+battery SOC in SRAM (BATTERY_SOC_REG, 0x56c offset 1, 0xffffff =
+100 %) as capacity * soc / 0xffffff. Report the same value in uAh as
+CHARGE_NOW. One step is about 0.2 uAh, and the gauge keeps tracking
+it while the phone sleeps.
+---
+ drivers/power/supply/qcom-pmi8994-fg.c | 55 +++++++++++++++++---------
+ 1 file changed, 36 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/power/supply/qcom-pmi8994-fg.c b/drivers/power/supply/qcom-pmi8994-fg.c
+index f5a14b05d..379aa8c48 100644
+--- a/drivers/power/supply/qcom-pmi8994-fg.c
++++ b/drivers/power/supply/qcom-pmi8994-fg.c
+@@ -58,6 +58,13 @@
+ #define VOLTAGE_OFF			1
+ #define CURRENT_OFF			3
+ #define BATT_ID_ADDR			0x594
++/*
++ * Battery SOC as the gauge tracks it, 24 bits at 0x56c offset 1,
++ * 0xffffff = 100 % (BATTERY_SOC_REG in the QPNP FG driver).
++ */
++#define BATT_SOC_ADDR			0x56c
++#define BATT_SOC_OFF			1
++#define BATT_SOC_FULL			0xffffff
+ #define BATT_ID_OFF			1
+ #define BATT_ID_INFO_OFF		3
+ #define BATT_PROFILE_OFFSET		0x4c0
+@@ -441,6 +448,27 @@ static int fg_current_ua(struct pmi8994_fg *fg, int *ua)
+ 	return 0;
+ }
+ 
++/*
++ * Remaining charge as the 3.10 QPNP FG driver derives it from the battery
++ * SOC: capacity * battery_soc / 0xffffff. One step is about 0.2 uAh.
++ */
++static int fg_charge_now_uah(struct pmi8994_fg *fg, int *uah)
++{
++	u8 buf[3];
++	u32 raw;
++	int rc;
++
++	if (fg->nom_cap_uah <= 0)
++		return -ENODATA;
++
++	rc = fg_mem_read(fg, BATT_SOC_ADDR, BATT_SOC_OFF, buf, 3);
++	if (rc)
++		return rc;
++	raw = buf[0] | (buf[1] << 8) | (buf[2] << 16);
++	*uah = div_u64((u64)raw * fg->nom_cap_uah, BATT_SOC_FULL);
++	return 0;
++}
++
+ static int fg_wait_batt_ided(struct pmi8994_fg *fg)
+ {
+ 	unsigned long timeout = jiffies + msecs_to_jiffies(BATT_ID_TIMEOUT_MS);
+@@ -669,25 +697,11 @@ static int fg_refresh_telem(struct pmi8994_fg *fg)
+ 			fg->telem_jiffies + msecs_to_jiffies(TELEM_CACHE_MS)))
+ 		return 0;
+ 
+-	/* Keep the last sample if MEMIF is not already open. */
+-	if (fg->telem_valid) {
+-		unsigned long deadline = jiffies + msecs_to_jiffies(50);
+-
+-		mutex_lock(&fg->lock);
+-		if (!fg_mem_available(fg)) {
+-			fg_masked_write(fg, fg->mem_base + MEM_INTF_CFG,
+-					RIF_MEM_ACCESS_REQ, RIF_MEM_ACCESS_REQ);
+-			while (!fg_mem_available(fg) &&
+-			       time_before(jiffies, deadline))
+-				usleep_range(1000, 2000);
+-			if (!fg_mem_available(fg)) {
+-				mutex_unlock(&fg->lock);
+-				return 0;
+-			}
+-		}
+-		mutex_unlock(&fg->lock);
+-	}
+-
++	/*
++	 * Each read waits for SRAM access like every other SRAM read.
++	 * Returning the cached sample when access was not granted within
++	 * 50 ms left voltage and current unchanged for minutes.
++	 */
+ 	rc = fg_batt_temp_decidegc(fg, &temp);
+ 	if (rc)
+ 		return rc;
+@@ -775,6 +789,8 @@ static int fg_get_property(struct power_supply *psy,
+ 			return -ENODATA;
+ 		val->intval = fg->max_voltage_uv;
+ 		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		return fg_charge_now_uah(fg, &val->intval);
+ 	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+ 		if (fg->nom_cap_uah <= 0)
+ 			return -ENODATA;
+@@ -799,6 +815,7 @@ static enum power_supply_property fg_props[] = {
+ 	POWER_SUPPLY_PROP_CURRENT_NOW,
+ 	POWER_SUPPLY_PROP_TEMP,
+ 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_NOW,
+ 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
+ 	POWER_SUPPLY_PROP_TECHNOLOGY,
+ 	POWER_SUPPLY_PROP_MODEL_NAME,
+-- 
+2.43.0
+

@@ -1,0 +1,105 @@
+From afdcb9893a6d6f5861cd294374b27eeb0ec7ff4d Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 28 Dec 2026 18:57:51 +0000
+Subject: [PATCH 33/33] arm64: dts: qcom: lumia-octagon: UC120 SPI pins, GPIO
+ chip select, clock
+
+The UC120 sits on BLSP2 QUP4 with MOSI gpio53, MISO gpio54, CS gpio55
+and SCLK gpio56 (Lumia950XLPkg Platform.8994.json and
+LiCE40SpiConfigDxe, which uploads the FPGA bitstream over these pins).
+The SoC default state muxes only gpio53-55 and claims gpio67 as a
+second chip select, so the PHY never saw a clock. Ankit found the
+missing clock pin on the Lumia 950 (linux-talkman). Give the controller
+its own states with the clock pin.
+
+Through the QUP's own chip select the PHY still never answered, while
+the same transfers bit-banged on the four GPIOs returned the written
+register value. Drive the chip select as a GPIO (cs-gpios).
+
+Also give the PHY its logic clock, PM8994 DIV_CLK3, which Windows
+enables for the SPI bus (\_SB.SP10) and the USB role switch (\_SB.URS0).
+---
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  | 53 +++++++++++++++++++
+ 1 file changed, 53 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+index 9b3ae2dbe..1ddb68208 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+@@ -679,6 +679,22 @@ vreg_lpddr_1p1: fan53526a@6c {
+ &blsp2_spi4 {
+ 	status = "okay";
+ 
++	/*
++	 * UC120 wiring (Lumia950XLPkg Platform.8994.json, LiCE40SpiConfigDxe):
++	 * MOSI gpio53, MISO gpio54, CS gpio55, SCLK gpio56. The SoC default
++	 * state muxes only gpio53-55 (and claims gpio67 as a second CS), so
++	 * the PHY got no SPI clock.
++	 */
++	pinctrl-0 = <&uc120_spi_default>;
++	pinctrl-1 = <&uc120_spi_sleep>;
++
++	/*
++	 * Through the QUP's own chip select the PHY never answered, while
++	 * the same transfers bit-banged on the four GPIOs worked. Drive CS
++	 * as a GPIO.
++	 */
++	cs-gpios = <&tlmm 55 GPIO_ACTIVE_LOW>;
++
+ 	/*
+ 	 * Lattice UC120 (iCE5LP2K, ACPI MSHW1006). Do not bind
+ 	 * lattice,ice40-fpga-mgr (holds CRESET_B) or ice40-hcd.
+@@ -689,6 +705,8 @@ uc120: typec@0 {
+ 		spi-max-frequency = <5000000>;
+ 		interrupt-parent = <&tlmm>;
+ 		interrupts = <95 IRQ_TYPE_EDGE_FALLING>;
++		/* PHY logic clock: Windows enables DIV_CLK3 for SP10 and URS0 */
++		clocks = <&rpmcc RPM_SMD_DIV_CLK3>;
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&uc120_int_default>;
+ 		usb-psy-name = "qcom-smbchg-usb";
+@@ -1523,6 +1541,41 @@ hall_back_default: hall-back-default-state {
+ 		bias-disable;
+ 	};
+ 
++	/* Same settings as the SoC's blsp2_spi10 states, plus the clock pin */
++	uc120_spi_default: uc120-spi-default-state {
++		spi-pins {
++			pins = "gpio53", "gpio54", "gpio56";
++			function = "blsp_spi10";
++			drive-strength = <10>;
++			bias-pull-down;
++		};
++
++		cs-pins {
++			pins = "gpio55";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++			output-high;
++		};
++	};
++
++	uc120_spi_sleep: uc120-spi-sleep-state {
++		spi-pins {
++			pins = "gpio53", "gpio54", "gpio56";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++
++		cs-pins {
++			pins = "gpio55";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++			output-high;
++		};
++	};
++
+ 	uc120_int_default: uc120-int-default-state {
+ 		pins = "gpio95";
+ 		function = "gpio";
+-- 
+2.43.0
+

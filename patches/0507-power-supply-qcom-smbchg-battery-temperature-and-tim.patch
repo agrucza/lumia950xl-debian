@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Tue, 29 Dec 2026 09:00:00 +0000
+Subject: [PATCH] power: supply: qcom-smbchg: battery temperature and time
+ limits as Windows
+
+---
+ .../bindings/power/supply/qcom,smbchg.yaml    | 17 ++++
+ .../msm8994-msft-lumia-octagon-cityman.dts    |  9 ++
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  |  5 +-
+ drivers/power/supply/qcom-smbchg.c            | 82 +++++++++++++++++++
+ drivers/power/supply/qcom-smbchg.h            | 17 ++++
+ 5 files changed, 128 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/power/supply/qcom,smbchg.yaml b/Documentation/devicetree/bindings/power/supply/qcom,smbchg.yaml
+index 5ca0e9dac..2d025ed02 100644
+--- a/Documentation/devicetree/bindings/power/supply/qcom,smbchg.yaml
++++ b/Documentation/devicetree/bindings/power/supply/qcom,smbchg.yaml
+@@ -107,6 +107,23 @@ properties:
+     description:
+       OTG regulator subnode.
+ 
++  qcom,fastchg-current-comp:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: Charge current reduction in mA while the battery is cool.
++    enum: [250, 700, 900, 1200]
++
++  qcom,float-voltage-comp:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description:
++      Float voltage reduction, in float voltage steps, while the battery is
++      warm.
++    maximum: 63
++
++  qcom,charging-timeout-mins:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: Longest time one charge cycle may take.
++    enum: [192, 384, 768, 1536]
++
+ required:
+   - compatible
+   - reg
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+index 69883c97e..254572ca4 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+@@ -103,6 +103,15 @@ codec {
+ 
+ &pmi8994_smbchg {
+ 	monitored-battery = <&battery>;
++	/*
++	 * Windows (ACPI PMBT.BJTA): 1.05 A below 10 degrees C, 4.196 V above 50.
++	 * The charger has one step each: 2.0 - 1.2 A when cool, nine 20 mV
++	 * steps (4.18 V) when warm.
++	 */
++	qcom,fastchg-current-comp = <1200>;
++	qcom,float-voltage-comp = <9>;
++	/* Windows gives up after 468 minutes; next larger hardware step */
++	qcom,charging-timeout-mins = <768>;
+ };
+ 
+ &pmi8994_fg {
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+index 7ecda2f38..7720b302d 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+@@ -873,8 +873,9 @@ &pmi8994_fg {
+ 	qcom,thermal-coefficients = [EC 85 76 4A FC 35];
+ 	qcom,warm-bat-decidegc = <450>;
+ 	qcom,hot-bat-decidegc = <550>;
+-	qcom,cool-bat-decidegc = <(-50)>;
+-	qcom,cold-bat-decidegc = <(-100)>;
++	/* Windows (ACPI PMBT.BJTA): no charging below 0, less below 10 degrees C */
++	qcom,cool-bat-decidegc = <100>;
++	qcom,cold-bat-decidegc = <0>;
+ 	qcom,resume-soc = <99>;
+ 	qcom,fg-iterm-ma = <200>;
+ 	qcom,fg-chg-iterm-ma = <100>;
+diff --git a/drivers/power/supply/qcom-smbchg.c b/drivers/power/supply/qcom-smbchg.c
+index 900fd9a57..67d78eb31 100644
+--- a/drivers/power/supply/qcom-smbchg.c
++++ b/drivers/power/supply/qcom-smbchg.c
+@@ -6,6 +6,7 @@
+  * Copyright (c) 2021 Alejandro Tafalla <atafalla@dnyon.com>
+  */
+ 
++#include <linux/bitfield.h>
+ #include <linux/delay.h>
+ #include <linux/errno.h>
+ #include <linux/extcon-provider.h>
+@@ -1575,6 +1576,80 @@ static const struct power_supply_desc smbchg_usb_psy_desc = {
+ 
+ static char *smbchg_supplied_to[] = { "battery" };
+ 
++/**
++ * @brief smbchg_init_battery_protection() - Temperature and time limits
++ *
++ * @param chip Pointer to smbchg_chip
++ * @return 0 on success, -errno on failure
++ *
++ * @details The fuel gauge compares the battery temperature with its cold,
++ * cool, warm and hot limits. Stop charging outside cold/hot, lower the
++ * current while cool and the float voltage while warm, and stop a charge
++ * cycle that never ends.
++ */
++static int smbchg_init_battery_protection(struct smbchg_chip *chip)
++{
++	static const u32 fcc_comp_ma[] = { 250, 700, 900, 1200 };
++	static const u32 timeout_mins[] = { 192, 384, 768, 1536 };
++	struct device_node *np = chip->dev->of_node;
++	u8 comp = 0;
++	u32 val;
++	int i, ret;
++
++	if (!of_property_read_u32(np, "qcom,fastchg-current-comp", &val)) {
++		for (i = 0; i < ARRAY_SIZE(fcc_comp_ma); i++)
++			if (fcc_comp_ma[i] == val)
++				break;
++		if (i == ARRAY_SIZE(fcc_comp_ma))
++			return -EINVAL;
++		ret = smbchg_sec_masked_write(chip,
++					      chip->base + SMBCHG_CHGR_FCC_CMP_CFG,
++					      FCC_COMP_MASK, i);
++		if (ret)
++			return ret;
++		comp |= COLD_SL_CHG_I_COMP_BIT;
++	}
++
++	if (!of_property_read_u32(np, "qcom,float-voltage-comp", &val)) {
++		if (val > FV_COMP_MASK)
++			return -EINVAL;
++		ret = smbchg_sec_masked_write(chip,
++					      chip->base + SMBCHG_CHGR_FV_CMP,
++					      FV_COMP_MASK, val);
++		if (ret)
++			return ret;
++		comp |= HOT_SL_FV_COMP_BIT;
++	}
++
++	if (comp) {
++		ret = smbchg_sec_masked_write(chip,
++					      chip->base + SMBCHG_CHGR_CCMP_CFG,
++					      JEITA_TEMP_HARD_LIMIT_DIS_BIT |
++					      COLD_SL_CHG_I_COMP_BIT |
++					      HOT_SL_CHG_I_COMP_BIT |
++					      COLD_SL_FV_COMP_BIT |
++					      HOT_SL_FV_COMP_BIT, comp);
++		if (ret)
++			return ret;
++	}
++
++	if (!of_property_read_u32(np, "qcom,charging-timeout-mins", &val)) {
++		for (i = 0; i < ARRAY_SIZE(timeout_mins); i++)
++			if (timeout_mins[i] == val)
++				break;
++		if (i == ARRAY_SIZE(timeout_mins))
++			return -EINVAL;
++		ret = smbchg_sec_masked_write(chip,
++					      chip->base + SMBCHG_CHGR_SFT_CFG,
++					      SFT_TIMER_DISABLE_BIT | SFT_TO_MASK,
++					      FIELD_PREP(SFT_TO_MASK, i));
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ /**
+  * @brief smbchg_init() - Main initialization routine
+  *
+@@ -1652,6 +1727,13 @@ static int smbchg_init(struct smbchg_chip *chip)
+ 		return ret;
+ 	}
+ 
++	ret = smbchg_init_battery_protection(chip);
++	if (ret) {
++		dev_err(chip->dev, "Failed to set battery limits: %pe\n",
++			ERR_PTR(ret));
++		return ret;
++	}
++
+ 	/* Enable charging */
+ 	ret = smbchg_charging_enable(chip, true);
+ 	if (ret) {
+diff --git a/drivers/power/supply/qcom-smbchg.h b/drivers/power/supply/qcom-smbchg.h
+index 4f2bab96c..3a10001ae 100644
+--- a/drivers/power/supply/qcom-smbchg.h
++++ b/drivers/power/supply/qcom-smbchg.h
+@@ -90,6 +90,23 @@
+ /* CHGR_FV_CFG bits */
+ #define FV_MASK				GENMASK(5, 0)
+ 
++/* CHGR_FCC_CMP_CFG bits */
++#define FCC_COMP_MASK			GENMASK(1, 0)
++
++/* CHGR_FV_CMP bits: float voltage reduction, in CHGR_FV_CFG steps */
++#define FV_COMP_MASK			GENMASK(5, 0)
++
++/* CHGR_CCMP_CFG bits */
++#define COLD_SL_CHG_I_COMP_BIT		BIT(0)
++#define HOT_SL_CHG_I_COMP_BIT		BIT(1)
++#define COLD_SL_FV_COMP_BIT		BIT(2)
++#define HOT_SL_FV_COMP_BIT		BIT(3)
++#define JEITA_TEMP_HARD_LIMIT_DIS_BIT	BIT(5)
++
++/* CHGR_SFT_CFG bits */
++#define SFT_TIMER_DISABLE_BIT		BIT(5)
++#define SFT_TO_MASK			GENMASK(3, 2)
++
+ /* CHGR_TCC_CFG bits */
+ #define CHG_ITERM_MASK			GENMASK(2, 0)
+ 
+-- 
+2.43.0
+

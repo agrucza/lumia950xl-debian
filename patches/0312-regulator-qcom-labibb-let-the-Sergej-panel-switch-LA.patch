@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Tue, 29 Dec 2026 08:49:54 +0000
+Subject: [PATCH] regulator: qcom-labibb: let the Sergej panel switch LAB/IBB
+ through S-Wire
+
+---
+ .../regulator/qcom-labibb-regulator.yaml      |   7 ++
+ .../msm8994-msft-lumia-octagon-cityman.dts    |  19 +--
+ drivers/regulator/qcom-labibb-regulator.c     | 116 +++++++++++++++++-
+ 3 files changed, 127 insertions(+), 15 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/regulator/qcom-labibb-regulator.yaml b/Documentation/devicetree/bindings/regulator/qcom-labibb-regulator.yaml
+index f29b1bd0c..a25561586 100644
+--- a/Documentation/devicetree/bindings/regulator/qcom-labibb-regulator.yaml
++++ b/Documentation/devicetree/bindings/regulator/qcom-labibb-regulator.yaml
+@@ -32,6 +32,13 @@ properties:
+       parameters produce a green tint. 3.10 qpnp,qpnp-labibb-mode
+       "amoled" / Microsoft "oled".
+ 
++  qcom,swire-control:
++    type: boolean
++    description:
++      The AMOLED panel switches LAB and IBB and sets the IBB voltage through
++      its S-Wire output. The regulators must not be enabled by software then.
++      Implies AMOLED mode.
++
+   lab:
+     type: object
+     $ref: regulator.yaml#
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+index 8e967cf33..69883c97e 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+@@ -254,36 +254,27 @@ &mdp {
+ };
+ 
+ /*
+- * PMI8994 LAB @ 0xde00 / IBB @ 0xdc00 (SID 3). 3.10 msm8994-chi.dtsi
+- * enables &labibb with qpnp,qpnp-labibb-mode = "oled" (AMOLED; CAF
+- * string is "amoled"). LCD_AMOLED_SEL 0x44 BIT(7), LAB 4.6 V / IBB
+- * 4.0 V init-amoled, IBB discharge 32 kOhm. LCD mode on this OLED
+- * is a green tint and blacks that still emit (Snaccy 2026-08-27).
+- * Mainline msm8994_dsi_cfg bulk_gets lab_reg / ibb_reg. Probe reads
+- * PERPH_TYPE (0x24 / 0x20); do not stub.
++ * PMI8994 LAB @ 0xde00 / IBB @ 0xdc00 (SID 3) feed the panel's ELVDD and
++ * ELVSS. Sergej switches them itself through S-Wire once it is initialised;
++ * Microsoft's UEFI only sets SWIRE_RDY for OLED panels and never the module
++ * enable bits. No voltage constraints: the panel selects the voltage.
+  */
+ &spmi_bus {
+ 	pmic@3 {
+ 		labibb {
+ 			compatible = "qcom,pmi8994-lab-ibb", "qcom,pmi8998-lab-ibb";
+-			qcom,amoled-mode;
++			qcom,swire-control;
+ 
+ 			ibb: ibb {
+ 				interrupts = <0x3 0xdc 0x2 IRQ_TYPE_EDGE_RISING>,
+ 					     <0x3 0xdc 0x0 IRQ_TYPE_LEVEL_LOW>;
+ 				interrupt-names = "sc-err", "ocp";
+-				regulator-min-microvolt = <4000000>;
+-				regulator-max-microvolt = <6000000>;
+-				qcom,discharge-resistor-kohms = <32>;
+ 			};
+ 
+ 			lab: lab {
+ 				interrupts = <0x3 0xde 0x1 IRQ_TYPE_EDGE_RISING>,
+ 					     <0x3 0xde 0x0 IRQ_TYPE_LEVEL_LOW>;
+ 				interrupt-names = "sc-err", "ocp";
+-				regulator-min-microvolt = <4600000>;
+-				regulator-max-microvolt = <6000000>;
+-				qcom,soft-start-us = <800>;
+ 			};
+ 		};
+ 	};
+diff --git a/drivers/regulator/qcom-labibb-regulator.c b/drivers/regulator/qcom-labibb-regulator.c
+index 04f47b103..7d11c9e5e 100644
+--- a/drivers/regulator/qcom-labibb-regulator.c
++++ b/drivers/regulator/qcom-labibb-regulator.c
+@@ -44,8 +44,12 @@
+ #define LAB_AMOLED_UV			4600000
+ #define IBB_AMOLED_UV			4000000
+ 
++#define REG_LABIBB_MODULE_RDY		0x45
++ #define LABIBB_MODULE_RDY_EN		BIT(7)
++
+ #define REG_LABIBB_ENABLE_CTL		0x46
+  #define LABIBB_CONTROL_ENABLE		BIT(7)
++ #define IBB_CONTROL_SWIRE_RDY		BIT(6)
+ 
+ #define REG_LABIBB_PD_CTL		0x47
+  #define LAB_PD_CTL_MASK		GENMASK(1, 0)
+@@ -54,19 +58,39 @@
+  #define IBB_PD_CTL_HALF_STRENGTH	BIT(0)
+  #define IBB_PD_CTL_EN			BIT(7)
+ 
++/* LAB follows IBB instead of its own enable bit */
++#define REG_LAB_IBB_EN_RDY		0x49
++ #define LAB_IBB_EN_RDY_EN		BIT(7)
++
+ #define REG_LABIBB_CURRENT_LIMIT	0x4b
+  #define LAB_CURRENT_LIMIT_MASK		GENMASK(2, 0)
+  #define IBB_CURRENT_LIMIT_MASK		GENMASK(4, 0)
+  #define LAB_CURRENT_LIMIT_OVERRIDE_EN	BIT(3)
+  #define LABIBB_CURRENT_LIMIT_EN	BIT(7)
+ 
++#define REG_LAB_CURRENT_SENSE		0x4c
++ #define LAB_CURRENT_SENSE_MASK		GENMASK(3, 0)
++ #define LAB_CURRENT_SENSE_AMOLED	0x0a
++
++#define REG_LAB_PS_CTL			0x50
++ #define LAB_PS_CTL_MASK		(BIT(7) | GENMASK(3, 0))
++ #define LAB_PS_CTL_EN			BIT(7)
++
+ #define REG_IBB_PWRUP_PWRDN_CTL_1	0x58
+  #define IBB_CTL_1_DISCHARGE_EN		BIT(2)
+ 
++/* IBB voltage for one S-Wire pulse, 1.4 V + 100 mV steps */
++#define REG_IBB_SWIRE_CTL		0x5a
++ #define IBB_SWIRE_ONE_PULSE_MASK	GENMASK(5, 0)
++ #define IBB_SWIRE_ONE_PULSE_5P3V	0x27
++
+ #define REG_LABIBB_SOFT_START_CTL	0x5f
+ #define REG_LABIBB_SEC_ACCESS		0xd0
+  #define LABIBB_SEC_UNLOCK_CODE		0xa5
+ 
++#define IBB_DISCHARGE_MASK		GENMASK(1, 0)
++#define IBB_DISCHARGE_300K		0
++
+ #define LAB_ENABLE_CTL_MASK		BIT(7)
+ #define IBB_ENABLE_CTL_MASK		(BIT(7) | BIT(6))
+ 
+@@ -695,6 +719,17 @@ static const struct regulator_ops qcom_labibb_ops = {
+ 	.set_over_current_protection = qcom_labibb_set_ocp,
+ };
+ 
++/*
++ * S-Wire mode: the AMOLED panel switches LAB and IBB and sets the IBB
++ * voltage with pulses on its S-Wire output. Enabling only lets the PMIC
++ * follow that line, so there is no voltage to program.
++ */
++static const struct regulator_ops qcom_labibb_swire_ops = {
++	.enable			= regulator_enable_regmap,
++	.disable		= regulator_disable_regmap,
++	.is_enabled		= regulator_is_enabled_regmap,
++};
++
+ static const struct regulator_desc pmi8998_lab_desc = {
+ 	.enable_mask		= LAB_ENABLE_CTL_MASK,
+ 	.enable_reg		= (PMI8998_LAB_REG_BASE + REG_LABIBB_ENABLE_CTL),
+@@ -825,6 +860,66 @@ static int qcom_labibb_configure_amoled(struct device *dev, struct regmap *map)
+ 	return 0;
+ }
+ 
++/*
++ * Hand LAB/IBB over to the panel's S-Wire line, with the values Microsoft's
++ * UEFI uses for its OLED panels (DisplayDxe, Panel_CDP_PeripheralPower).
++ * Neither module enable bit may be set here: the panel must be initialised
++ * before it gets its emission supplies.
++ */
++static int qcom_labibb_configure_swire(struct device *dev, struct regmap *map)
++{
++	const u16 lab = PMI8998_LAB_REG_BASE, ibb = PMI8998_IBB_REG_BASE;
++	int ret;
++
++	ret = regmap_update_bits(map, ibb + REG_LABIBB_ENABLE_CTL,
++				 LABIBB_CONTROL_ENABLE, 0);
++	if (!ret)
++		ret = regmap_update_bits(map, lab + REG_LABIBB_ENABLE_CTL,
++					 LABIBB_CONTROL_ENABLE, 0);
++	/* An override left set across a warm reset would beat the pulses */
++	if (!ret)
++		ret = regmap_update_bits(map, ibb + REG_LABIBB_VOLTAGE,
++					 LABIBB_VOLTAGE_OVERRIDE_EN |
++					 IBB_VOLTAGE_SET_MASK, 0);
++	if (!ret)
++		ret = regmap_update_bits(map, lab + REG_LABIBB_VOLTAGE,
++					 LABIBB_VOLTAGE_OVERRIDE_EN |
++					 LAB_VOLTAGE_SET_MASK, 0);
++
++	if (!ret)
++		ret = qcom_labibb_sec_write(map, ibb, REG_LABIBB_LCD_AMOLED_SEL,
++					    LABIBB_AMOLED_MODE);
++	if (!ret)
++		ret = regmap_update_bits(map, ibb + REG_LABIBB_SOFT_START_CTL,
++					 IBB_DISCHARGE_MASK, IBB_DISCHARGE_300K);
++	if (!ret)
++		ret = regmap_update_bits(map, ibb + REG_IBB_SWIRE_CTL,
++					 IBB_SWIRE_ONE_PULSE_MASK,
++					 IBB_SWIRE_ONE_PULSE_5P3V);
++	if (!ret)
++		ret = regmap_update_bits(map, ibb + REG_LABIBB_MODULE_RDY,
++					 LABIBB_MODULE_RDY_EN,
++					 LABIBB_MODULE_RDY_EN);
++
++	if (!ret)
++		ret = regmap_update_bits(map, lab + REG_LAB_CURRENT_SENSE,
++					 LAB_CURRENT_SENSE_MASK,
++					 LAB_CURRENT_SENSE_AMOLED);
++	if (!ret)
++		ret = regmap_update_bits(map, lab + REG_LAB_PS_CTL,
++					 LAB_PS_CTL_MASK, LAB_PS_CTL_EN);
++	if (!ret)
++		ret = qcom_labibb_sec_write(map, lab, REG_LABIBB_LCD_AMOLED_SEL,
++					    LABIBB_AMOLED_MODE);
++	if (!ret)
++		ret = regmap_update_bits(map, lab + REG_LABIBB_MODULE_RDY,
++					 LABIBB_MODULE_RDY_EN,
++					 LABIBB_MODULE_RDY_EN);
++	if (!ret)
++		dev_info(dev, "labibb: AMOLED supplies under S-Wire control\n");
++	return ret;
++}
++
+ static int qcom_labibb_regulator_probe(struct platform_device *pdev)
+ {
+ 	struct labibb_regulator *vreg;
+@@ -834,6 +929,7 @@ static int qcom_labibb_regulator_probe(struct platform_device *pdev)
+ 	const struct labibb_regulator_data *reg_data;
+ 	struct regmap *reg_regmap;
+ 	unsigned int type;
++	bool swire;
+ 	int ret;
+ 
+ 	reg_regmap = dev_get_regmap(pdev->dev.parent, NULL);
+@@ -846,7 +942,13 @@ static int qcom_labibb_regulator_probe(struct platform_device *pdev)
+ 	if (!reg_data)
+ 		return -ENODEV;
+ 
+-	if (of_property_read_bool(dev->of_node, "qcom,amoled-mode")) {
++	swire = of_property_read_bool(dev->of_node, "qcom,swire-control");
++	if (swire) {
++		ret = qcom_labibb_configure_swire(dev, reg_regmap);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "labibb: S-Wire setup failed\n");
++	} else if (of_property_read_bool(dev->of_node, "qcom,amoled-mode")) {
+ 		ret = qcom_labibb_configure_amoled(dev, reg_regmap);
+ 		if (ret) {
+ 			dev_err(dev, "labibb: AMOLED LCD_AMOLED_SEL failed %d\n",
+@@ -942,6 +1044,18 @@ static int qcom_labibb_regulator_probe(struct platform_device *pdev)
+ 		memcpy(&vreg->desc, reg_data->desc, sizeof(vreg->desc));
+ 		vreg->desc.of_match = reg_data->name;
+ 		vreg->desc.name = reg_data->name;
++		if (swire) {
++			vreg->desc.ops = &qcom_labibb_swire_ops;
++			vreg->desc.n_voltages = 0;
++			if (vreg->type == QCOM_IBB_TYPE) {
++				vreg->desc.enable_val = IBB_CONTROL_SWIRE_RDY;
++			} else {
++				vreg->desc.enable_reg = vreg->base +
++							REG_LAB_IBB_EN_RDY;
++				vreg->desc.enable_mask = LAB_IBB_EN_RDY_EN;
++				vreg->desc.enable_val = LAB_IBB_EN_RDY_EN;
++			}
++		}
+ 
+ 		cfg.dev = vreg->dev;
+ 		cfg.driver_data = vreg;
+-- 
+2.43.0
+

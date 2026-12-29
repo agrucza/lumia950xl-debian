@@ -1,0 +1,276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 28 Dec 2026 19:14:21 +0000
+Subject: [PATCH] drm/msm/mdp5, iommu/qcom: msm8994: restore the MDSS secure
+ configuration
+
+Combines these earlier patches of this series:
+
+* drm/msm/mdp5, iommu/qcom: msm8994: restore the MDSS secure config once the DSI link is up
+
+On the Lumia 950 XL (MSM8994), TZ leaves the MDP SMMU in bypass
+until restore_sec_cfg is issued for the MDSS (TZ device 1). In bypass
+every MDSS DMA, both the DSI command buffer and the scanout, reads its
+IOVA as a physical address: panel commands and the picture are garbage.
+
+Issued from the SMMU (domain init, runtime resume) or from
+mdp5_hw_reset_after_pc(), the same call resets the SoC. Windows
+(qcdxkm8994.sys) issues it only with the whole display component
+powered, including the DSI pclk, byte and esc clocks. Issued with the
+DSI link running, it returns 0, the stream is routed to context bank 0
+and the MDP scans out the real framebuffer through our page table.
+
+Add an optional msm_kms_funcs.dsi_link_up hook that the DSI manager
+calls after powering the DSI host(s) and before the first DSI command.
+MDP5 uses it on MSM8994 to issue restore_sec_cfg(MDSS, 0) and then
+reprogram the MDP context bank, since TZ may rewrite SMMU state. The
+MSM8994 MDP SMMU no longer issues the call itself, and
+mdp5_hw_reset_after_pc() skips it there. Other SoCs are unchanged.
+
+* drm/msm/mdp5: restore the MSM8994 MDSS secure config whenever the GDSC powers up
+
+When the MDSS GDSC powers off (display blanked), the MDSS loses the
+secure configuration TZ keeps for it. The next MDP runtime resume then
+takes a synchronous external abort in the MDP SMMU context programming
+(qcom_iommu_resume() -> qcom_iommu_program_ctx()), and with that
+skipped, an asynchronous SError on the following commit flush, because
+restore_sec_cfg(MDSS) only ran in mdp5_dsi_link_up(), long after the
+first MDSS access.
+
+Both references restore it right when the display power comes back,
+before any register access: the 3.10 vendor kernel for MSM8994 from a
+GDSC regulator notifier with the MDSS AHB, AXI and core clocks on
+(mdss_mdp_gdsc_notifier_call()), Windows (qcdxkm8994.sys) on every
+power-up of its display power components.
+
+Do the same: watch the MDSS GDSC through a genpd notifier and on
+GENPD_NOTIFY_ON enable the AHB, AXI and core clocks, issue
+restore_sec_cfg(MDSS) and drop the clocks again. mdp5_dsi_link_up()
+now only restores it for the display the firmware left running, whose
+GDSC has not cycled since boot.
+---
+ .../msm8994-msft-lumia-octagon-cityman.dts    |  6 ++
+ drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c      |  6 +-
+ drivers/gpu/drm/msm/msm_kms.h                 |  1 +
+ drivers/iommu/arm/arm-smmu/qcom_iommu.c       | 83 ++++++++++++++++++-
+ 4 files changed, 93 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+index c36cc6ea6..8e967cf33 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+@@ -219,6 +219,12 @@ &ocmem {
+  */
+ &mdp_iommu {
+ 	compatible = "qcom,msm8994-mdp-iommu";
++
++	/* the core clock has to run while TZ restores the MDSS config */
++	clocks = <&mmcc MDSS_AHB_CLK>,
++		 <&mmcc MDSS_AXI_CLK>,
++		 <&mmcc MDSS_MDP_CLK>;
++	clock-names = "iface", "bus", "tbu";
+ };
+ 
+ /*
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+index 0baddf190..9b6622c50 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c
+@@ -11,6 +11,7 @@
+ #include <linux/of.h>
+ #include <linux/of_irq.h>
+ #include <linux/of_platform.h>
++#include <linux/pm_domain.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/soc/qcom/smd-rpm.h>
+ 
+@@ -27,6 +28,7 @@
+ #include "mdp5_kms.h"
+ 
+ void qcom_iommu_restore_ctx_after_pc(struct device *master);
++bool qcom_iommu_mdp_sec_cfg_by_master(struct device *master);
+ void qcom_iommu_dump_mdp_hang(struct device *master);
+ void qcom_iommu_mdp_hold(struct device *master);
+ void qcom_iommu_mdp_release(struct device *master);
+@@ -372,7 +374,9 @@ void mdp5_hw_reset_after_pc(struct mdp5_kms *mdp5_kms)
+ 
+ 	hw = mdp5_cfg_get_hw_config(mdp5_kms->cfg);
+ 
+-	if (qcom_scm_restore_sec_cfg_available()) {
++	/* MSM8994: the MDP SMMU driver does it when the GDSC comes up */
++	if (qcom_scm_restore_sec_cfg_available() &&
++	    !qcom_iommu_mdp_sec_cfg_by_master(&mdp5_kms->pdev->dev)) {
+ 		ret = qcom_scm_restore_sec_cfg(MDP5_SCM_MDSS_DEV_ID, 0);
+ 		pr_info("talkman-mdss: restore_sec_cfg mdss ret=%d\n", ret);
+ 	}
+diff --git a/drivers/gpu/drm/msm/msm_kms.h b/drivers/gpu/drm/msm/msm_kms.h
+index f25b31e50..7427e23e2 100644
+--- a/drivers/gpu/drm/msm/msm_kms.h
++++ b/drivers/gpu/drm/msm/msm_kms.h
+@@ -104,6 +104,7 @@ struct msm_kms_funcs {
+ 	/* misc: */
+ 	long (*round_pixclk)(struct msm_kms *kms, unsigned long rate,
+ 			struct drm_encoder *encoder);
++
+ 	/* cleanup: */
+ 	void (*destroy)(struct msm_kms *kms);
+ 
+diff --git a/drivers/iommu/arm/arm-smmu/qcom_iommu.c b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+index 604d23f48..3999db24e 100644
+--- a/drivers/iommu/arm/arm-smmu/qcom_iommu.c
++++ b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
+@@ -25,12 +25,14 @@
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm.h>
++#include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
+ 
+ void qcom_iommu_restore_ctx_after_pc(struct device *master);
++bool qcom_iommu_mdp_sec_cfg_by_master(struct device *master);
+ void qcom_iommu_dump_mdp_hang(struct device *master);
+ void qcom_iommu_mdp_hold(struct device *master);
+ void qcom_iommu_mdp_release(struct device *master);
+@@ -106,6 +108,7 @@ struct qcom_iommu_dev {
+ 	struct device		*dev;
+ 	const struct qcom_iommu_cfg *cfg;
+ 	struct clk_bulk_data clks[CLK_NUM];
++	struct notifier_block	 gdsc_nb;
+ 	void __iomem		*local_base;
+ 	void __iomem		*global_base;
+ 	u32			 sec_id;
+@@ -286,6 +289,19 @@ static bool qcom_iommu_is_gpu(const struct device *dev)
+ 					"qcom,msm8994-gpu-iommu"));
+ }
+ 
++/*
++ * MSM8994: when the MDSS GDSC powers off, the MDSS loses the secure
++ * configuration TZ keeps for it, and any access to the MDP SMMU or the
++ * fetch path takes an external abort until it is restored. This SMMU
++ * restores it from a GDSC notifier, see qcom_iommu_mdp_gdsc_notify(),
++ * and not on every resume.
++ */
++static bool qcom_iommu_sec_cfg_by_master(const struct device *dev)
++{
++	return dev && dev->of_node &&
++	       of_device_is_compatible(dev->of_node, "qcom,msm8994-mdp-iommu");
++}
++
+ static bool qcom_iommu_is_msm8994_gpu(const struct device *dev)
+ {
+ 	return dev && dev->of_node &&
+@@ -520,6 +536,10 @@ static int qcom_iommu_init_domain(struct iommu_domain *domain,
+ 	for (i = 0; i < fwspec->num_ids; i++) {
+ 		struct qcom_iommu_ctx *ctx = to_ctx(qcom_domain, fwspec->ids[i]);
+ 
++		/* MSM8994 MDP: the display driver restores the secure config. */
++		if (qcom_iommu_sec_cfg_by_master(qcom_iommu->dev))
++			ctx->secure_init = true;
++
+ 		if (!qcom_iommu->non_secure && !ctx->secure_init) {
+ 			ret = qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, ctx->asid);
+ 			if (ret) {
+@@ -1113,6 +1133,39 @@ static bool qcom_iommu_has_secure_context(struct qcom_iommu_dev *qcom_iommu)
+ 	return false;
+ }
+ 
++/*
++ * As the 3.10 vendor kernel does (mdss_mdp_gdsc_notifier_call()): restore
++ * the MDSS secure configuration as soon as the GDSC is on, with the MDSS
++ * AHB, AXI and core clocks running, before any MDSS register access.
++ * Windows (qcdxkm8994.sys) also restores it on every display power-up.
++ */
++static int qcom_iommu_mdp_gdsc_notify(struct notifier_block *nb,
++				      unsigned long action, void *data)
++{
++	struct qcom_iommu_dev *qcom_iommu =
++		container_of(nb, struct qcom_iommu_dev, gdsc_nb);
++	int ret;
++
++	if (action != GENPD_NOTIFY_ON)
++		return NOTIFY_OK;
++
++	ret = clk_bulk_prepare_enable(CLK_NUM, qcom_iommu->clks);
++	if (!ret) {
++		ret = qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, 0);
++		clk_bulk_disable_unprepare(CLK_NUM, qcom_iommu->clks);
++	}
++	if (ret)
++		dev_err(qcom_iommu->dev,
++			"cannot restore the MDSS secure config: %d\n", ret);
++
++	return NOTIFY_OK;
++}
++
++static void qcom_iommu_mdp_gdsc_unwatch(void *data)
++{
++	dev_pm_genpd_remove_notifier(data);
++}
++
+ static int qcom_iommu_device_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *child;
+@@ -1197,6 +1250,18 @@ static int qcom_iommu_device_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, qcom_iommu);
+ 
++	if (qcom_iommu_sec_cfg_by_master(dev)) {
++		qcom_iommu->gdsc_nb.notifier_call = qcom_iommu_mdp_gdsc_notify;
++		ret = dev_pm_genpd_add_notifier(dev, &qcom_iommu->gdsc_nb);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "cannot watch the MDSS GDSC\n");
++		ret = devm_add_action_or_reset(dev, qcom_iommu_mdp_gdsc_unwatch,
++					       dev);
++		if (ret)
++			return ret;
++	}
++
+ 	ret = devm_pm_runtime_enable(dev);
+ 	if (ret)
+ 		return ret;
+@@ -1259,7 +1324,8 @@ static void qcom_iommu_mdp_reprogram(struct qcom_iommu_dev *qcom_iommu)
+ 	unsigned int i;
+ 	int ret;
+ 
+-	if (qcom_iommu->dev->pm_domain && !qcom_iommu->non_secure) {
++	if (qcom_iommu->dev->pm_domain && !qcom_iommu->non_secure &&
++	    !qcom_iommu_sec_cfg_by_master(qcom_iommu->dev)) {
+ 		ret = qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, 0);
+ 		pr_info("talkman-iommu: mdp restore_sec_cfg ret=%d\n", ret);
+ 	}
+@@ -1310,6 +1376,19 @@ void qcom_iommu_restore_ctx_after_pc(struct device *master)
+ }
+ EXPORT_SYMBOL_GPL(qcom_iommu_restore_ctx_after_pc);
+ 
++/*
++ * True if the display driver, not this SMMU, has to issue
++ * restore_sec_cfg for the MDSS (MSM8994 MDP SMMU, see
++ * qcom_iommu_sec_cfg_by_master()).
++ */
++bool qcom_iommu_mdp_sec_cfg_by_master(struct device *master)
++{
++	struct qcom_iommu_dev *qcom_iommu = dev_iommu_priv_get(master);
++
++	return qcom_iommu && qcom_iommu_sec_cfg_by_master(qcom_iommu->dev);
++}
++EXPORT_SYMBOL_GPL(qcom_iommu_mdp_sec_cfg_by_master);
++
+ static int qcom_iommu_mdp_hold_count;
+ 
+ /*
+@@ -1465,7 +1544,7 @@ static int __maybe_unused qcom_iommu_resume(struct device *dev)
+ 		ret = qcom_iommu_reset_ns(qcom_iommu);
+ 		if (ret)
+ 			return ret;
+-	} else if (dev->pm_domain) {
++	} else if (dev->pm_domain && !qcom_iommu_sec_cfg_by_master(dev)) {
+ 		ret = qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, 0);
+ 		if (ret)
+ 			return ret;
+-- 
+2.43.0
+

@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Tue, 29 Dec 2026 09:09:08 +0000
+Subject: [PATCH] arm64: dts: qcom: lumia-octagon: pull the side keys up,
+ camera key is a key
+
+The volume-up, camera and focus keys had no pin configuration, so their
+lines kept whatever the firmware left. Windows (ACPI device BTNS) sets a
+pull-up on all three. A line without one can read as pressed, and with
+autorepeat the input core then sends key events all the time, which keep
+waking the text console.
+
+The focus position of the camera key reported KEY_VOLUMEUP; Windows
+describes it as camera focus. Report KEY_CAMERA_FOCUS.
+
+Drop talkman-camera-reboot: it restarted the phone without syncing the
+file systems whenever the camera key was pressed.
+---
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  | 19 +++-
+ drivers/input/misc/Makefile                   |  1 -
+ drivers/input/misc/talkman-camera-reboot.c    | 89 -------------------
+ 3 files changed, 18 insertions(+), 91 deletions(-)
+ delete mode 100644 drivers/input/misc/talkman-camera-reboot.c
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+index fb09f45f7..e7476eda3 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+@@ -135,6 +135,8 @@ wlan_en: wlan-en {
+ 
+ 	gpio-keys {
+ 		compatible = "gpio-keys";
++		pinctrl-names = "default";
++		pinctrl-0 = <&side_keys_default>;
+ 		autorepeat;
+ 
+ 		volup-key {
+@@ -159,7 +161,7 @@ camfocus-key {
+ 			label = "Camera Focus";
+ 			gpios = <&pm8994_gpios 5 GPIO_ACTIVE_LOW>;
+ 			linux,input-type = <1>;
+-			linux,code = <KEY_VOLUMEUP>;
++			linux,code = <KEY_CAMERA_FOCUS>;
+ 			wakeup-source;
+ 			debounce-interval = <15>;
+ 		};
+@@ -754,6 +756,21 @@ pinconf {
+ 		};
+ 	};
+ 
++	/*
++	 * The keys only pull their line low. Windows (ACPI BTNS) sets a
++	 * pull-up on all three; without one a line can read as pressed.
++	 */
++	side_keys_default: side-keys-state {
++		pinconf {
++			pins = "gpio3", "gpio4", "gpio5";
++			function = PMIC_GPIO_FUNC_NORMAL;
++			power-source = <PM8994_GPIO_S4>;
++			qcom,pull-up-strength = <PMIC_GPIO_PULL_UP_30>;
++			bias-pull-up;
++			input-enable;
++		};
++	};
++
+ 	wlan_vreg_default: wlan-vreg-state {
+ 		pinconf {
+ 			pins = "gpio9";
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index 08185bf1a..1339619f0 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -97,4 +97,3 @@ obj-$(CONFIG_INPUT_WM831X_ON)		+= wm831x-on.o
+ obj-$(CONFIG_INPUT_XEN_KBDDEV_FRONTEND)	+= xen-kbdfront.o
+ obj-$(CONFIG_INPUT_YEALINK)		+= yealink.o
+ obj-$(CONFIG_INPUT_IDEAPAD_SLIDEBAR)	+= ideapad_slidebar.o
+-obj-$(CONFIG_INPUT) += talkman-camera-reboot.o
+diff --git a/drivers/input/misc/talkman-camera-reboot.c b/drivers/input/misc/talkman-camera-reboot.c
+deleted file mode 100644
+index 1057b0814..000000000
+--- a/drivers/input/misc/talkman-camera-reboot.c
++++ /dev/null
+@@ -1,89 +0,0 @@
+-// SPDX-License-Identifier: GPL-2.0-only
+-/*
+- * Talkman lab convenience: octagon camsnap-key is PM8994 GPIO 4,
+- * KEY_CAMERA (msm8994-msft-lumia-octagon.dtsi). On a living mainline
+- * boot, a full camera-button press emergency_restarts with a unique
+- * printk so pstore is not read as a crash.
+- *
+- * BCD/lk1st still own the button before Linux. After a panic the
+- * IRQ does not run; Power long-press is still required.
+- * Do not reboot on camfocus (octagon maps that to KEY_VOLUMEUP).
+- */
+-#include <linux/input.h>
+-#include <linux/module.h>
+-#include <linux/reboot.h>
+-#include <linux/slab.h>
+-
+-static void talkman_camera_event(struct input_handle *handle,
+-				 unsigned int type, unsigned int code, int value)
+-{
+-	if (type != EV_KEY || code != KEY_CAMERA || value != 1)
+-		return;
+-
+-	pr_emerg("talkman: camera button reboot (not a crash)\n");
+-	emergency_restart();
+-}
+-
+-static int talkman_camera_connect(struct input_handler *handler,
+-				  struct input_dev *dev,
+-				  const struct input_device_id *id)
+-{
+-	struct input_handle *handle;
+-	int error;
+-
+-	handle = kzalloc(sizeof(*handle), GFP_KERNEL);
+-	if (!handle)
+-		return -ENOMEM;
+-
+-	handle->dev = dev;
+-	handle->handler = handler;
+-	handle->name = "talkman-camera-reboot";
+-
+-	error = input_register_handle(handle);
+-	if (error)
+-		goto err_free;
+-
+-	error = input_open_device(handle);
+-	if (error)
+-		goto err_unregister;
+-
+-	pr_info("talkman: camera snapshot reboot armed on %s\n", dev->name);
+-	return 0;
+-
+-err_unregister:
+-	input_unregister_handle(handle);
+-err_free:
+-	kfree(handle);
+-	return error;
+-}
+-
+-static void talkman_camera_disconnect(struct input_handle *handle)
+-{
+-	input_close_device(handle);
+-	input_unregister_handle(handle);
+-	kfree(handle);
+-}
+-
+-static const struct input_device_id talkman_camera_ids[] = {
+-	{
+-		.flags = INPUT_DEVICE_ID_MATCH_EVBIT |
+-			 INPUT_DEVICE_ID_MATCH_KEYBIT,
+-		.evbit = { BIT_MASK(EV_KEY) },
+-		.keybit = { [BIT_WORD(KEY_CAMERA)] = BIT_MASK(KEY_CAMERA) },
+-	},
+-	{ },
+-};
+-
+-static struct input_handler talkman_camera_handler = {
+-	.event = talkman_camera_event,
+-	.connect = talkman_camera_connect,
+-	.disconnect = talkman_camera_disconnect,
+-	.name = "talkman-camera-reboot",
+-	.id_table = talkman_camera_ids,
+-};
+-
+-static int __init talkman_camera_init(void)
+-{
+-	return input_register_handler(&talkman_camera_handler);
+-}
+-late_initcall(talkman_camera_init);
+-- 
+2.43.0
+

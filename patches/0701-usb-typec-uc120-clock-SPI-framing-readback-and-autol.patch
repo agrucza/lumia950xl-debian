@@ -1,0 +1,191 @@
+From 61479ea82a31f0c7f6904b3a97486295367ecc8f Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 28 Dec 2026 18:57:51 +0000
+Subject: [PATCH 32/33] usb: typec: uc120: clock, SPI framing, readback and
+ autoload
+
+Clock: the PHY logic runs from PM8994 DIV_CLK3. Windows switches it on
+in the D0 state of the SPI bus (PEP \_SB.SP10: PMICDIVCLK
+PPP_RESOURCE_ID_DIV_CLK_3_A, then a short delay) and of the USB role
+switch (\_SB.URS0). On the Lumia the USB controller node holds it too,
+but the PHY should not depend on that driver. Take the clock from the
+device tree and keep it on while the driver is bound.
+
+Reads: Microsoft's driver (Ice5Lp_2k.sys) and the WOA-Project
+clean-room Ice5Lp2k read a register with IOCTL_SPB_FULL_DUPLEX
+(0x41814): a one-byte write buffer with the command and a 2 + len byte
+read buffer. Both buffers start together, so the command is clocked
+out during the first of 2 + len bytes and the value is at offset 2; a
+bit-banged read on the phone returned the written value there. This
+driver sent the command and then read 2 + len bytes in a second
+transfer, one byte too late. Ankit's linux-talkman work on the
+Lumia 950 pointed this out first. Use one transfer.
+
+Readback: read register 5 back after the D0 writes and fail the probe
+if it does not hold what was written (bit 6 excepted, the Windows
+driver treats it as changeable). Before, a PHY that never answered
+still gave a registered, silent Type-C port.
+
+Autoload: an SPI device reports the modalias "spi:uc120", and the
+driver had only an OF table, so udev never loaded the module. Add an
+spi_device_id table.
+---
+ drivers/usb/typec/uc120.c | 78 ++++++++++++++++++++++++++++++++-------
+ 1 file changed, 64 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/usb/typec/uc120.c b/drivers/usb/typec/uc120.c
+index dbeac5d05..d952744a9 100644
+--- a/drivers/usb/typec/uc120.c
++++ b/drivers/usb/typec/uc120.c
+@@ -7,6 +7,8 @@
+  */
+ 
+ #include <linux/bitfield.h>
++#include <linux/clk.h>
++#include <linux/delay.h>
+ #include <linux/device.h>
+ #include <linux/firmware.h>
+ #include <linux/gpio/consumer.h>
+@@ -72,6 +74,7 @@ struct uc120 {
+ 	struct typec_port *port;
+ 	struct typec_partner *partner;
+ 	struct gpio_desc *orient_gpio;
++	struct clk *clk;
+ 	struct power_supply *usb_psy;
+ 	const char *usb_psy_name;
+ 	u8 last_state;
+@@ -88,24 +91,31 @@ struct uc120 {
+ 
+ static int uc120_spi_read(struct uc120 *uc, u8 reg, u8 *val, size_t len)
+ {
+-	u8 cmd = reg << 3;
+-	u8 *rx;
+-	struct spi_transfer xfers[2] = { };
+-	struct spi_message msg;
++	struct spi_transfer xfer = { };
++	u8 *tx, *rx;
+ 	int ret, tries;
+ 
++	/*
++	 * Ice5Lp2k UC120SpiRead sends IOCTL_SPB_FULL_DUPLEX with a one-byte
++	 * write buffer (the command) and a 2 + len byte read buffer. In a
++	 * full-duplex SPB transfer both buffers start together, so the
++	 * command goes out during the first of the 2 + len clocked bytes and
++	 * the value is read from offset 2 of that same transfer. Two separate
++	 * transfers (command, then 2 + len bytes) sample one byte too late.
++	 */
++	tx = kzalloc(2 + len, GFP_KERNEL);
++	if (!tx)
++		return -ENOMEM;
+ 	rx = kzalloc(2 + len, GFP_KERNEL);
+-	if (!rx)
++	if (!rx) {
++		kfree(tx);
+ 		return -ENOMEM;
++	}
+ 
+-	xfers[0].tx_buf = &cmd;
+-	xfers[0].len = 1;
+-	xfers[1].rx_buf = rx;
+-	xfers[1].len = 2 + len;
+-
+-	spi_message_init(&msg);
+-	spi_message_add_tail(&xfers[0], &msg);
+-	spi_message_add_tail(&xfers[1], &msg);
++	tx[0] = reg << 3;
++	xfer.tx_buf = tx;
++	xfer.rx_buf = rx;
++	xfer.len = 2 + len;
+ 
+ 	/*
+ 	 * Ice5Lp2k UC120SpiRead retries the SPB transfer three times on
+@@ -114,7 +124,7 @@ static int uc120_spi_read(struct uc120 *uc, u8 reg, u8 *val, size_t len)
+ 	 */
+ 	ret = -EIO;
+ 	for (tries = 0; tries < UC120_SPI_RETRIES; tries++) {
+-		ret = spi_sync(uc->spi, &msg);
++		ret = spi_sync_transfer(uc->spi, &xfer, 1);
+ 		if (!ret)
+ 			break;
+ 	}
+@@ -122,6 +132,7 @@ static int uc120_spi_read(struct uc120 *uc, u8 reg, u8 *val, size_t len)
+ 		memcpy(val, rx + 2, len);
+ 
+ 	kfree(rx);
++	kfree(tx);
+ 	return ret;
+ }
+ 
+@@ -617,6 +628,7 @@ static int uc120_calibrate(struct uc120 *uc)
+ 
+ static int uc120_hw_init(struct uc120 *uc)
+ {
++	u8 val;
+ 	int ret;
+ 
+ 	/* Ice5Lp2k D0: cached Register4 |= 6, Register5 = 0x88, Register13 = (x & 0xFC) | 2. */
+@@ -632,6 +644,23 @@ static int uc120_hw_init(struct uc120 *uc)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Read register 5 back, so a PHY that does not answer (no SPI clock,
++	 * wrong framing, FPGA not configured) fails the probe instead of
++	 * looking like an empty port. Ice5Lp2k reads register 5 before each
++	 * read-modify-write (SetVConn, SetPowerRole) and treats bit 6 as
++	 * changeable (it clears it on detach), so bit 6 is not compared.
++	 */
++	ret = uc120_read8(uc, UC120_REG_5, &val);
++	if (ret)
++		return ret;
++	if ((val & ~UC120_REG5_VBUS) != (uc->reg5 & ~UC120_REG5_VBUS)) {
++		dev_err(&uc->spi->dev,
++			"register 5 reads 0x%02x after writing 0x%02x, no answer from the PHY\n",
++			val, uc->reg5);
++		return -ENODEV;
++	}
++
+ 	ret = uc120_calibrate(uc);
+ 	if (ret)
+ 		return ret;
+@@ -683,6 +712,19 @@ static int uc120_probe(struct spi_device *spi)
+ 
+ 	uc->spi = spi;
+ 	mutex_init(&uc->lock);
++
++	/*
++	 * The PHY logic runs from PM8994 DIV_CLK3. Windows switches it on in
++	 * the D0 state of the SPI bus (PEP \_SB.SP10: PMICDIVCLK
++	 * PPP_RESOURCE_ID_DIV_CLK_3_A, then a delay of 1) and of the USB
++	 * role switch. Here the USB controller holds it as well, but the PHY
++	 * should not depend on that driver.
++	 */
++	uc->clk = devm_clk_get_optional_enabled(dev, NULL);
++	if (IS_ERR(uc->clk))
++		return dev_err_probe(dev, PTR_ERR(uc->clk),
++				     "failed to enable the PHY clock\n");
++	usleep_range(1000, 2000);
+ 	INIT_DELAYED_WORK(&uc->vbus_off_work, uc120_vbus_off_work);
+ 	INIT_DELAYED_WORK(&uc->pd_en_work, uc120_pd_en_work);
+ 	spi_set_drvdata(spi, uc);
+@@ -783,9 +825,17 @@ static const struct of_device_id uc120_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, uc120_of_match);
+ 
++/* SPI modaliases are "spi:<compatible without vendor>", needed for autoloading */
++static const struct spi_device_id uc120_spi_ids[] = {
++	{ "uc120" },
++	{ }
++};
++MODULE_DEVICE_TABLE(spi, uc120_spi_ids);
++
+ static struct spi_driver uc120_driver = {
+ 	.probe = uc120_probe,
+ 	.remove = uc120_remove,
++	.id_table = uc120_spi_ids,
+ 	.driver = {
+ 		.name = "uc120",
+ 		.of_match_table = uc120_of_match,
+-- 
+2.43.0
+

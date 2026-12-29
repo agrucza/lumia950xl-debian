@@ -1,0 +1,160 @@
+From 331a7b1df52383a47ccf8ce6e016c87b0d2a12f0 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 28 Dec 2026 19:14:28 +0000
+Subject: [PATCH 28/33] arm64: dts: qcom: msm8994 lumia: regulators the kernel
+ must keep on, and no more
+
+Combines these earlier patches of this series:
+
+* arm64: dts: qcom: pm8994: keep the CPU cluster rails on
+
+s8 and s11 supply the A53 and A57 clusters (cpu-supply in
+msm8994.dtsi). They have a node, so the regulator core may switch
+them, but no consumer enables them: CPU frequency scaling only sets
+their voltage. Without regulator_ignore_unused on the command line,
+regulator_late_cleanup() would switch both rails off under the
+running CPUs.
+
+Mark them always-on. The 3.10 kernel drives them through the SPM
+regulator, which never switches them off either.
+
+* arm64: dts: qcom: lumia-octagon: do not keep unused LDOs always on
+
+Ten RPM LDOs were always-on with a fixed system load, so they stayed
+on in high power mode all the time, also in suspend. The Windows PEP
+tables of this phone and the 3.10 kernel (where only the CX corner is
+always-on) both switch them per device.
+
+Drop regulator-always-on where a driver enables the rail itself or
+where nothing uses it yet:
+
+  l13, l21  SD card vqmmc/vmmc (sdhci-msm also sets the load, so drop
+            the fixed system load too)
+  l22       touchscreen vdd
+  l18       magnetometer vdd
+  l11       audio codec (no driver yet)
+  l3, l17, l23, l25, l29
+            cameras (no driver yet)
+
+Still always-on, because their loads have no supply in the device
+tree yet: s3 (QCA6174 core), s4 (1.8 V I/O), l6/l24/l28 (USB PHY),
+l12 (multimedia PLLs), l20 (eMMC), l30 (Wi-Fi/Bluetooth crystal), and
+l19, l27, l31, which Windows only votes for an unnamed PEP device.
+---
+ .../boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi    | 12 ------------
+ arch/arm64/boot/dts/qcom/pm8994.dtsi                 |  4 ++++
+ 2 files changed, 4 insertions(+), 12 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+index 807f91f00..7ecda2f38 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+@@ -1080,7 +1080,6 @@ vreg_l2a_1p25: l2 {
+ 		vreg_l3a_1p2: l3 {
+ 			regulator-min-microvolt = <1200000>;
+ 			regulator-max-microvolt = <1200000>;
+-			regulator-always-on;
+ 			regulator-allow-set-load;
+ 			regulator-system-load = <80000>;
+ 		};
+@@ -1122,7 +1121,6 @@ vreg_l10a_1p8: l10 {
+ 		vreg_l11a_1p2: l11 {
+ 			regulator-min-microvolt = <1200000>;
+ 			regulator-max-microvolt = <1200000>;
+-			regulator-always-on;
+ 			regulator-allow-set-load;
+ 			regulator-system-load = <35000>;
+ 		};
+@@ -1138,9 +1136,7 @@ vreg_l12a_1p8: l12 {
+ 		vreg_l13a_2p95: l13 {
+ 			regulator-min-microvolt = <1850000>;
+ 			regulator-max-microvolt = <2950000>;
+-			regulator-always-on;
+ 			regulator-allow-set-load;
+-			regulator-system-load = <22000>;
+ 		};
+ 
+ 		vreg_l14a_1p8: l14 {
+@@ -1164,7 +1160,6 @@ vreg_l16a_2p7: l16 {
+ 		vreg_l17a_2p7: l17 {
+ 			regulator-min-microvolt = <2800000>;
+ 			regulator-max-microvolt = <2800000>;
+-			regulator-always-on;
+ 			regulator-allow-set-load;
+ 			regulator-system-load = <300000>;
+ 		};
+@@ -1172,7 +1167,6 @@ vreg_l17a_2p7: l17 {
+ 		vreg_l18a_2p85: l18 {
+ 			regulator-min-microvolt = <2850000>;
+ 			regulator-max-microvolt = <2850000>;
+-			regulator-always-on;
+ 			regulator-allow-set-load;
+ 			regulator-system-load = <600000>;
+ 		};
+@@ -1197,15 +1191,12 @@ vreg_l20a_2p95: l20 {
+ 		vreg_l21a_2p95: l21 {
+ 			regulator-min-microvolt = <2950000>;
+ 			regulator-max-microvolt = <2950000>;
+-			regulator-always-on;
+ 			regulator-allow-set-load;
+-			regulator-system-load = <800000>;
+ 		};
+ 
+ 		vreg_l22a_3p0: l22 {
+ 			regulator-min-microvolt = <3000000>;
+ 			regulator-max-microvolt = <3000000>;
+-			regulator-always-on;
+ 			regulator-allow-set-load;
+ 			regulator-system-load = <150000>;
+ 		};
+@@ -1213,7 +1204,6 @@ vreg_l22a_3p0: l22 {
+ 		vreg_l23a_2p8: l23 {
+ 			regulator-min-microvolt = <2850000>;
+ 			regulator-max-microvolt = <2850000>;
+-			regulator-always-on;
+ 			regulator-allow-set-load;
+ 			regulator-system-load = <80000>;
+ 		};
+@@ -1231,7 +1221,6 @@ vreg_l24a_3p075: l24 {
+ 		vreg_l25a_1p1: l25 {
+ 			regulator-min-microvolt = <1150000>;
+ 			regulator-max-microvolt = <1150000>;
+-			regulator-always-on;
+ 			regulator-allow-set-load;
+ 			regulator-system-load = <80000>;
+ 		};
+@@ -1260,7 +1249,6 @@ vreg_l28a_1p0: l28 {
+ 		vreg_l29a_2p8: l29 {
+ 			regulator-min-microvolt = <2850000>;
+ 			regulator-max-microvolt = <2850000>;
+-			regulator-always-on;
+ 			regulator-allow-set-load;
+ 			regulator-system-load = <80000>;
+ 		};
+diff --git a/arch/arm64/boot/dts/qcom/pm8994.dtsi b/arch/arm64/boot/dts/qcom/pm8994.dtsi
+index 24ef05fa8..89dafff39 100644
+--- a/arch/arm64/boot/dts/qcom/pm8994.dtsi
++++ b/arch/arm64/boot/dts/qcom/pm8994.dtsi
+@@ -149,15 +149,19 @@ pm8994_spmi_regulators: regulators {
+ 
+ 			/*
+ 			 * FTS APC rails. 3.10 qcom,spm-regulator limits.
++			 * They supply the CPU clusters, so they must never be
++			 * switched off.
+ 			 */
+ 			pm8994_s8: s8 {
+ 				regulator-min-microvolt = <700000>;
+ 				regulator-max-microvolt = <1180000>;
++				regulator-always-on;
+ 			};
+ 
+ 			pm8994_s11: s11 {
+ 				regulator-min-microvolt = <700000>;
+ 				regulator-max-microvolt = <1225000>;
++				regulator-always-on;
+ 			};
+ 		};
+ 	};
+-- 
+2.43.0
+

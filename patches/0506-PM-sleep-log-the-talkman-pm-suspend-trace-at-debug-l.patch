@@ -1,0 +1,229 @@
+From b01a83c37c1dfe8cc174d19d6a6a322247446bd9 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 28 Dec 2026 19:14:57 +0000
+Subject: [PATCH 29/33] PM: sleep: log the talkman-pm suspend trace at debug
+ level
+
+The talkman-pm lines trace every device callback of a system suspend
+and resume at info level, about 2000 lines per suspend. Printed on the
+console after the resume they delayed it by about 9 s; with quiet they
+still fill the kernel log buffer and push out the boot messages.
+
+Make them pr_debug. They are compiled out unless the file is built with
+DEBUG or the kernel has CONFIG_DYNAMIC_DEBUG, which allows switching
+them on at run time:
+
+  echo 'format "talkman-pm" +p' > /sys/kernel/debug/dynamic_debug/control
+---
+ drivers/base/power/main.c | 32 ++++++++++++++++----------------
+ kernel/power/suspend.c    | 28 ++++++++++++++--------------
+ 2 files changed, 30 insertions(+), 30 deletions(-)
+
+diff --git a/drivers/base/power/main.c b/drivers/base/power/main.c
+index d7891731c..c5e4c7933 100644
+--- a/drivers/base/power/main.c
++++ b/drivers/base/power/main.c
+@@ -824,13 +824,13 @@ static void device_resume_noirq(struct device *dev, pm_message_t state, bool asy
+ 		goto Out;
+ 	}
+ 
+-	pr_info("talkman-pm: res-noirq %s parent=%s\n",
++	pr_debug("talkman-pm: res-noirq %s parent=%s\n",
+ 		dev_name(dev),
+ 		dev->parent ? dev_name(dev->parent) : "-");
+ 
+ 	if (!dpm_wait_for_superior(dev, async))
+ 		goto Out;
+-	pr_info("talkman-pm: res-noirq-waited %s\n", dev_name(dev));
++	pr_debug("talkman-pm: res-noirq-waited %s\n", dev_name(dev));
+ 
+ 	skip_resume = dev_pm_skip_resume(dev);
+ 	/*
+@@ -877,7 +877,7 @@ static void device_resume_noirq(struct device *dev, pm_message_t state, bool asy
+ 
+ Skip:
+ 	dev->power.is_noirq_suspended = false;
+-	pr_info("talkman-pm: res-noirq-ok %s\n", dev_name(dev));
++	pr_debug("talkman-pm: res-noirq-ok %s\n", dev_name(dev));
+ 
+ Out:
+ 	complete_all(&dev->power.completion);
+@@ -957,13 +957,13 @@ static void dpm_noirq_resume_devices(pm_message_t state)
+ void dpm_resume_noirq(pm_message_t state)
+ {
+ 	dpm_noirq_resume_devices(state);
+-	pr_info("talkman-pm: noirq devices done\n");
++	pr_debug("talkman-pm: noirq devices done\n");
+ 
+-	pr_info("talkman-pm: resume_device_irqs\n");
++	pr_debug("talkman-pm: resume_device_irqs\n");
+ 	resume_device_irqs();
+-	pr_info("talkman-pm: resume_device_irqs ok\n");
++	pr_debug("talkman-pm: resume_device_irqs ok\n");
+ 	device_wakeup_disarm_wake_irqs();
+-	pr_info("talkman-pm: wakeup_disarm ok\n");
++	pr_debug("talkman-pm: wakeup_disarm ok\n");
+ }
+ 
+ static void async_resume_early(void *data, async_cookie_t cookie);
+@@ -994,7 +994,7 @@ static void device_resume_early(struct device *dev, pm_message_t state, bool asy
+ 	if (dev->power.syscore)
+ 		goto Skip;
+ 
+-	pr_info("talkman-pm: res-early %s\n", dev_name(dev));
++	pr_debug("talkman-pm: res-early %s\n", dev_name(dev));
+ 
+ 	if (!dpm_wait_for_superior(dev, async))
+ 		goto Out;
+@@ -1029,7 +1029,7 @@ static void device_resume_early(struct device *dev, pm_message_t state, bool asy
+ Skip:
+ 	dev->power.is_late_suspended = false;
+ 	pm_runtime_enable(dev);
+-	pr_info("talkman-pm: res-early-ok %s\n", dev_name(dev));
++	pr_debug("talkman-pm: res-early-ok %s\n", dev_name(dev));
+ 
+ Out:
+ 	TRACE_RESUME(error);
+@@ -1154,7 +1154,7 @@ static void device_resume(struct device *dev, pm_message_t state, bool async)
+ 		goto Complete;
+ 	}
+ 
+-	pr_info("talkman-pm: res %s\n", dev_name(dev));
++	pr_debug("talkman-pm: res %s\n", dev_name(dev));
+ 
+ 	if (!dpm_wait_for_superior(dev, async))
+ 		goto Complete;
+@@ -1205,7 +1205,7 @@ static void device_resume(struct device *dev, pm_message_t state, bool async)
+ 
+  End:
+ 	error = dpm_run_callback(callback, dev, state, info);
+-	pr_info("talkman-pm: res-ok %s\n", dev_name(dev));
++	pr_debug("talkman-pm: res-ok %s\n", dev_name(dev));
+ 
+ 	device_unlock(dev);
+ 	dpm_watchdog_clear(&wd);
+@@ -1324,9 +1324,9 @@ static void device_complete(struct device *dev, pm_message_t state)
+ 
+ 	if (callback) {
+ 		pm_dev_dbg(dev, state, info);
+-		pr_info("talkman-pm: complete %s\n", dev_name(dev));
++		pr_debug("talkman-pm: complete %s\n", dev_name(dev));
+ 		callback(dev);
+-		pr_info("talkman-pm: complete-ok %s\n", dev_name(dev));
++		pr_debug("talkman-pm: complete-ok %s\n", dev_name(dev));
+ 	}
+ 
+ 	device_unlock(dev);
+@@ -1388,12 +1388,12 @@ void dpm_complete(pm_message_t state)
+  */
+ void dpm_resume_end(pm_message_t state)
+ {
+-	pr_info("talkman-pm: dpm_resume\n");
++	pr_debug("talkman-pm: dpm_resume\n");
+ 	dpm_resume(state);
+-	pr_info("talkman-pm: dpm_resume ok\n");
++	pr_debug("talkman-pm: dpm_resume ok\n");
+ 	pm_restore_gfp_mask();
+ 	dpm_complete(state);
+-	pr_info("talkman-pm: dpm_complete ok\n");
++	pr_debug("talkman-pm: dpm_complete ok\n");
+ }
+ EXPORT_SYMBOL_GPL(dpm_resume_end);
+ 
+diff --git a/kernel/power/suspend.c b/kernel/power/suspend.c
+index ea8fa3aca..15d91f44c 100644
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -109,7 +109,7 @@ static void s2idle_enter(void)
+ 	s2idle_state = S2IDLE_STATE_ENTER;
+ 	raw_spin_unlock_irq(&s2idle_lock);
+ 
+-	pr_info("talkman-pm: s2idle enter\n");
++	pr_debug("talkman-pm: s2idle enter\n");
+ 
+ 	/* Push all the CPUs into the idle loop. */
+ 	wake_up_all_idle_cpus();
+@@ -117,7 +117,7 @@ static void s2idle_enter(void)
+ 	swait_event_exclusive(s2idle_wait_head,
+ 		    s2idle_state == S2IDLE_STATE_WAKE);
+ 
+-	pr_info("talkman-pm: s2idle wake\n");
++	pr_debug("talkman-pm: s2idle wake\n");
+ 
+ 	/*
+ 	 * Kick all CPUs to ensure that they resume their timers and restore
+@@ -428,24 +428,24 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 	if (error)
+ 		goto Platform_finish;
+ 
+-	pr_info("talkman-pm: dpm_suspend_late\n");
++	pr_debug("talkman-pm: dpm_suspend_late\n");
+ 	error = dpm_suspend_late(PMSG_SUSPEND);
+ 	if (error) {
+ 		pr_err("late suspend of devices failed\n");
+ 		goto Platform_finish;
+ 	}
+-	pr_info("talkman-pm: dpm_suspend_late ok\n");
++	pr_debug("talkman-pm: dpm_suspend_late ok\n");
+ 	error = platform_suspend_prepare_late(state);
+ 	if (error)
+ 		goto Devices_early_resume;
+ 
+-	pr_info("talkman-pm: dpm_suspend_noirq\n");
++	pr_debug("talkman-pm: dpm_suspend_noirq\n");
+ 	error = dpm_suspend_noirq(PMSG_SUSPEND);
+ 	if (error) {
+ 		pr_err("noirq suspend of devices failed\n");
+ 		goto Platform_early_resume;
+ 	}
+-	pr_info("talkman-pm: dpm_suspend_noirq ok\n");
++	pr_debug("talkman-pm: dpm_suspend_noirq ok\n");
+ 	error = platform_suspend_prepare_noirq(state);
+ 	if (error)
+ 		goto Platform_wake;
+@@ -491,20 +491,20 @@ static int suspend_enter(suspend_state_t state, bool *wakeup)
+ 	pm_sleep_enable_secondary_cpus();
+ 
+  Platform_wake:
+-	pr_info("talkman-pm: resume noirq\n");
++	pr_debug("talkman-pm: resume noirq\n");
+ 	platform_resume_noirq(state);
+-	pr_info("talkman-pm: dpm_resume_noirq\n");
++	pr_debug("talkman-pm: dpm_resume_noirq\n");
+ 	dpm_resume_noirq(PMSG_RESUME);
+-	pr_info("talkman-pm: dpm_resume_noirq ok\n");
++	pr_debug("talkman-pm: dpm_resume_noirq ok\n");
+ 
+  Platform_early_resume:
+-	pr_info("talkman-pm: resume early\n");
++	pr_debug("talkman-pm: resume early\n");
+ 	platform_resume_early(state);
+ 
+  Devices_early_resume:
+-	pr_info("talkman-pm: dpm_resume_early\n");
++	pr_debug("talkman-pm: dpm_resume_early\n");
+ 	dpm_resume_early(PMSG_RESUME);
+-	pr_info("talkman-pm: dpm_resume_early ok\n");
++	pr_debug("talkman-pm: dpm_resume_early ok\n");
+ 
+  Platform_finish:
+ 	platform_resume_finish(state);
+@@ -534,13 +534,13 @@ int suspend_devices_and_enter(suspend_state_t state)
+ 
+ 	console_suspend_all();
+ 	suspend_test_start();
+-	pr_info("talkman-pm: dpm_suspend_start\n");
++	pr_debug("talkman-pm: dpm_suspend_start\n");
+ 	error = dpm_suspend_start(PMSG_SUSPEND);
+ 	if (error) {
+ 		pr_err("Some devices failed to suspend, or early wake event detected\n");
+ 		goto Recover_platform;
+ 	}
+-	pr_info("talkman-pm: dpm_suspend_start ok\n");
++	pr_debug("talkman-pm: dpm_suspend_start ok\n");
+ 	suspend_test_finish("suspend devices");
+ 	if (suspend_test(TEST_DEVICES))
+ 		goto Recover_platform;
+-- 
+2.43.0
+
