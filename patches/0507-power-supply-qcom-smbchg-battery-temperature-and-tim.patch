@@ -15,15 +15,28 @@ Fuel gauge: the battery profile recognises the end of charge only above
 driver (qcom,fg-cc-cv-threshold-mv) and set it to 4340 mV. Report empty at
 3.3 V, where Microsoft shuts the phone down, instead of 2.8 V. Recharge at
 95 % as the 3.10 device tree, not at 99 %.
+
+Input current as Microsoft's battery manager sets it: the Type-C current,
+from Rp or from a USB PD contract, up to 3 A with AICL (was 1.5 A), 2 A
+for a wall charger, 500 mA for a PC port or an unknown source. APSD must
+not limit a Type-C source that leaves D+/D- open, so override its result
+then. When a source collapses while at least 1.5 A are allowed and comes
+back within 3 s, limit it to 1 A until it is unplugged. Restart AICL with
+the 50 ms pause of the 3.10 driver when its ceiling changes.
+
+Apply the Type-C current from a work item: the Type-C driver must not wait
+for the charger detection while it answers USB PD messages. Note a
+lowered current at once: a source that removes VBUS after a hard reset did
+not collapse.
 ---
- .../power/supply/qcom,pmi8994-fg.yaml         |  5 ++
- .../bindings/power/supply/qcom,smbchg.yaml    | 17 ++++
- .../msm8994-msft-lumia-octagon-cityman.dts    |  9 ++
- .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  | 15 ++--
- drivers/power/supply/qcom-pmi8994-fg.c        | 15 ++++
- drivers/power/supply/qcom-smbchg.c            | 82 +++++++++++++++++++
- drivers/power/supply/qcom-smbchg.h            | 17 ++++
- 7 files changed, 155 insertions(+), 5 deletions(-)
+ .../power/supply/qcom,pmi8994-fg.yaml         |   5 +
+ .../bindings/power/supply/qcom,smbchg.yaml    |  17 ++
+ .../msm8994-msft-lumia-octagon-cityman.dts    |   9 +
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  |  15 +-
+ drivers/power/supply/qcom-pmi8994-fg.c        |  15 +
+ drivers/power/supply/qcom-smbchg.c            | 276 +++++++++++++++---
+ drivers/power/supply/qcom-smbchg.h            |  21 ++
+ 7 files changed, 308 insertions(+), 50 deletions(-)
 
 diff --git a/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml b/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml
 index 62a05dad2..2bfbe0b66 100644
@@ -90,10 +103,10 @@ index bf66573d0..241150d3a 100644
  
  &pmi8994_fg {
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
-index 7ecda2f38..780c3429b 100644
+index c28fd7e11..2bba69a73 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
 +++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
-@@ -873,12 +873,17 @@ &pmi8994_fg {
+@@ -876,12 +876,17 @@ &pmi8994_fg {
  	qcom,thermal-coefficients = [EC 85 76 4A FC 35];
  	qcom,warm-bat-decidegc = <450>;
  	qcom,hot-bat-decidegc = <550>;
@@ -164,7 +177,7 @@ index a300e674e..0062bb54e 100644
  	fg->has_rslow =
  		!device_property_read_u32(dev, "qcom,chg-rs-to-rslow", &fg->rslow_rs) &&
 diff --git a/drivers/power/supply/qcom-smbchg.c b/drivers/power/supply/qcom-smbchg.c
-index 900fd9a57..67d78eb31 100644
+index 900fd9a57..ebf6e9a3b 100644
 --- a/drivers/power/supply/qcom-smbchg.c
 +++ b/drivers/power/supply/qcom-smbchg.c
 @@ -6,6 +6,7 @@
@@ -175,7 +188,286 @@ index 900fd9a57..67d78eb31 100644
  #include <linux/delay.h>
  #include <linux/errno.h>
  #include <linux/extcon-provider.h>
-@@ -1575,6 +1576,80 @@ static const struct power_supply_desc smbchg_usb_psy_desc = {
+@@ -153,6 +154,7 @@ static enum power_supply_usb_type smbchg_usb_get_type(struct smbchg_chip *chip)
+  */
+ static int smbchg_usb_get_ilim(struct smbchg_chip *chip)
+ {
++	unsigned int aicl;
+ 	bool usb_3, full_current;
+ 	int value, ret;
+ 
+@@ -181,8 +183,13 @@ static int smbchg_usb_get_ilim(struct smbchg_chip *chip)
+ 		return smbchg_lc_ilim(usb_3, full_current);
+ 	}
+ 
++	ret = regmap_read(chip->regmap,
++			  chip->base + SMBCHG_USB_CHGPTH_AICL_CFG, &aicl);
++	if (ret)
++		return ret;
++
+ 	/* High current mode */
+-	if (value & ICL_OVERRIDE_BIT) {
++	if ((value & ICL_OVERRIDE_BIT) && !(aicl & USB_CHGPTH_AICL_EN)) {
+ 		/*
+ 		 * Read the ilim index set in the USB charge path input
+ 		 * limiting configuration register and look up the
+@@ -415,13 +422,14 @@ static int smbchg_usb_set_ilim(struct smbchg_chip *chip, int current_ua)
+  *
+  * @param chip       Pointer to smbchg_chip
+  * @param ceiling_ua HC-mode ceiling AICL may not exceed (microamperes)
++ * @param override   true if APSD's result must not limit the current
+  * @return 0 on success, -errno on failure
+  *
+  * @details: 3.10 qpnp-smbcharger sets usb_target_current_ma then lets
+- * AICL walk down from that. Type-C 1.5 A / 3 A Rp still override via
+- * typec_icl_ua (HC, no AICL).
++ * AICL walk down from that, also for Type-C sources.
+  */
+-static int smbchg_usb_aicl_enable(struct smbchg_chip *chip, int ceiling_ua)
++static int smbchg_usb_aicl_enable(struct smbchg_chip *chip, int ceiling_ua,
++				  bool override)
+ {
+ 	size_t ilim_index;
+ 	int ret;
+@@ -432,12 +440,17 @@ static int smbchg_usb_aicl_enable(struct smbchg_chip *chip, int ceiling_ua)
+ 	ilim_index = smbchg_closest_below(ceiling_ua, chip->data->ilim_table,
+ 					  (unsigned int)chip->data->ilim_table_len);
+ 
+-	/* Clear AICL override to make its input current limits effective */
++	/*
++	 * Normally APSD's result limits the current. The vendor kernel
++	 * overrides it for Type-C sources that APSD takes for a PC port
++	 * (D+/D- open); AICL keeps running in both cases.
++	 */
+ 	ret = regmap_update_bits(chip->regmap,
+ 				 chip->base + SMBCHG_USB_CHGPTH_CMD_IL,
+-				 ICL_OVERRIDE_BIT, 0);
++				 ICL_OVERRIDE_BIT,
++				 override ? ICL_OVERRIDE_BIT : 0);
+ 	if (ret) {
+-		dev_err(chip->dev, "Failed to clear ICL override: %pe\n",
++		dev_err(chip->dev, "Failed to set ICL override: %pe\n",
+ 			ERR_PTR(ret));
+ 		return ret;
+ 	}
+@@ -995,7 +1008,11 @@ static irqreturn_t smbchg_handle_batt_presence(int irq, void *data)
+ #define APSD_SETTLE_MS		300
+ #define SRC_DET_DEBOUNCE_MS	150
+ #define SDP_HOST_ICL_UA		500000
+-#define DEFAULT_WALL_UA		1800000
++#define DEFAULT_WALL_UA		2000000
++#define AICL_CLEAR_MS		50
++#define COLLAPSE_MIN_UA		1500000
++#define COLLAPSE_ICL_UA		1000000
++#define COLLAPSE_WINDOW_MS	3000
+ #define DEFAULT_CDP_UA		1500000
+ 
+ static void smbchg_notify(struct smbchg_chip *chip)
+@@ -1022,14 +1039,86 @@ static int smbchg_apsd_rerun(struct smbchg_chip *chip)
+ }
+ 
+ /*
+- * SDP is 100 mA until the USB stack raises INPUT_CURRENT_LIMIT.
+- * CDP is 1500 mA. Anything else is 1800 mA AICL (including an SDP
+- * with no host vote: PD bricks leave D+/D- open). Type-C 1.5 A /
+- * 3 A Rp wins via typec_icl_ua.
++ * As Windows (qcbattmngr8994): when a source goes away while at least 1.5 A
++ * may be drawn from it and returns within 3 s, it could not deliver the
++ * current. Use 1 A for it until it is unplugged.
++ */
++static void smbchg_check_collapse(struct smbchg_chip *chip, bool present)
++{
++	unsigned long window = msecs_to_jiffies(COLLAPSE_WINDOW_MS);
++
++	if (!present) {
++		if (chip->icl_cap_ua &&
++		    time_after(jiffies, chip->collapse_time + window))
++			chip->icl_cap_ua = 0;
++		else if (chip->icl_cap_ua ||
++			 chip->applied_icl_ua >= COLLAPSE_MIN_UA)
++			chip->icl_cap_ua = COLLAPSE_ICL_UA;
++		chip->applied_icl_ua = 0;
++		chip->collapse_time = jiffies;
++		return;
++	}
++
++	if (chip->icl_cap_ua &&
++	    time_after(jiffies, chip->collapse_time + window))
++		chip->icl_cap_ua = 0;
++	if (chip->icl_cap_ua) {
++		chip->collapse_time = jiffies;
++		dev_warn(chip->dev,
++			 "USB source collapsed, limiting it to %u mA\n",
++			 COLLAPSE_ICL_UA / 1000);
++	}
++}
++
++static int smbchg_usb_aicl_limit(struct smbchg_chip *chip, unsigned int ua,
++				 bool override)
++{
++	bool restart;
++	int ret;
++
++	if (chip->icl_cap_ua)
++		ua = min(ua, chip->icl_cap_ua);
++	restart = ua != chip->applied_icl_ua;
++	if (smbchg_usb_src_detected(chip))
++		chip->applied_icl_ua = ua;
++	if (restart) {
++		/* Stop AICL, so that it starts over with the new ceiling */
++		ret = smbchg_sec_masked_write(chip, chip->base +
++					      SMBCHG_USB_CHGPTH_AICL_CFG,
++					      USB_CHGPTH_AICL_EN, 0);
++		if (ret)
++			return ret;
++		msleep(AICL_CLEAR_MS);
++	}
++	ret = smbchg_usb_aicl_enable(chip, ua, override);
++	if (ret)
++		return ret;
++	return smbchg_usb_enable(chip, true);
++}
++
++static int smbchg_usb_fixed_limit(struct smbchg_chip *chip, unsigned int ua)
++{
++	int ret;
++
++	if (chip->icl_cap_ua)
++		ua = min(ua, chip->icl_cap_ua);
++	if (smbchg_usb_src_detected(chip))
++		chip->applied_icl_ua = ua;
++	ret = smbchg_usb_set_ilim(chip, ua);
++	return ret < 0 ? ret : 0;
++}
++
++/*
++ * The Type-C current (Rp or USB PD contract) comes first, up to 3 A with
++ * AICL. Otherwise the limits of Microsoft's firmware apply: 2000 mA for a
++ * wall charger (DCP), 500 mA for a PC port and for anything unknown. CDP
++ * is 1500 mA as the USB battery charging specification allows.
+  */
+ static int smbchg_apply_input_policy(struct smbchg_chip *chip)
+ {
+ 	enum power_supply_usb_type usb_type;
++	unsigned int typec_ua = READ_ONCE(chip->typec_icl_ua);
++	bool sdp;
+ 	int ret;
+ 
+ 	if (!chip->usb_present) {
+@@ -1041,40 +1130,26 @@ static int smbchg_apply_input_policy(struct smbchg_chip *chip)
+ 	if (ret)
+ 		return ret;
+ 
+-	if (chip->typec_icl_ua) {
+-		chip->sdp_icl_from_host = false;
+-		ret = smbchg_usb_set_ilim(chip, chip->typec_icl_ua);
+-		if (ret < 0)
+-			return ret;
+-		return smbchg_usb_enable(chip, true);
+-	}
+-
+ 	usb_type = smbchg_usb_get_type(chip);
+-	dev_dbg(chip->dev, "USB present, APSD type %d\n", usb_type);
++	sdp = usb_type == POWER_SUPPLY_USB_TYPE_SDP ||
++	      usb_type == POWER_SUPPLY_USB_TYPE_UNKNOWN;
++	dev_dbg(chip->dev, "USB present, APSD type %d, Type-C %u uA\n",
++		usb_type, typec_ua);
+ 
+-	if (usb_type == POWER_SUPPLY_USB_TYPE_SDP ||
+-	    usb_type == POWER_SUPPLY_USB_TYPE_UNKNOWN) {
+-		if (chip->sdp_icl_from_host) {
+-			ret = smbchg_usb_set_ilim(chip, SDP_HOST_ICL_UA);
+-			return ret < 0 ? ret : 0;
+-		}
+-		ret = smbchg_usb_aicl_enable(chip, DEFAULT_WALL_UA);
+-		if (ret)
+-			return ret;
+-		return smbchg_usb_enable(chip, true);
++	if (typec_ua) {
++		chip->sdp_icl_from_host = false;
++		if (typec_ua <= SDP_HOST_ICL_UA)
++			return smbchg_usb_fixed_limit(chip, typec_ua);
++		return smbchg_usb_aicl_limit(chip, typec_ua, sdp);
+ 	}
+ 
+-	chip->sdp_icl_from_host = false;
+-
+-	if (usb_type == POWER_SUPPLY_USB_TYPE_CDP) {
+-		ret = smbchg_usb_set_ilim(chip, DEFAULT_CDP_UA);
+-		return ret < 0 ? ret : 0;
+-	}
++	if (sdp)
++		return smbchg_usb_fixed_limit(chip, SDP_HOST_ICL_UA);
+ 
+-	ret = smbchg_usb_aicl_enable(chip, DEFAULT_WALL_UA);
+-	if (ret)
+-		return ret;
+-	return smbchg_usb_enable(chip, true);
++	chip->sdp_icl_from_host = false;
++	if (usb_type == POWER_SUPPLY_USB_TYPE_CDP)
++		return smbchg_usb_fixed_limit(chip, DEFAULT_CDP_UA);
++	return smbchg_usb_aicl_limit(chip, DEFAULT_WALL_UA, false);
+ }
+ 
+ static void smbchg_src_det_work(struct work_struct *work)
+@@ -1093,6 +1168,8 @@ static void smbchg_src_det_work(struct work_struct *work)
+ 	if (changed)
+ 		dev_info(chip->dev, "USB %s\n", present ? "present" : "gone");
+ 	chip->usb_present = present;
++	if (changed)
++		smbchg_check_collapse(chip, present);
+ 
+ 	if (insert && present) {
+ 		int i;
+@@ -1119,6 +1196,25 @@ static void smbchg_src_det_work(struct work_struct *work)
+ 	smbchg_notify(chip);
+ }
+ 
++/*
++ * The Type-C driver sets its current while it holds up USB PD messages,
++ * which have to be answered within 30 ms. Do not make it wait for the
++ * detection above or for AICL.
++ */
++static void smbchg_policy_work(struct work_struct *work)
++{
++	struct smbchg_chip *chip = container_of(work, struct smbchg_chip,
++						policy_work);
++	int ret;
++
++	mutex_lock(&chip->lock);
++	ret = smbchg_apply_input_policy(chip);
++	mutex_unlock(&chip->lock);
++	if (ret)
++		dev_err(chip->dev, "Failed to apply input policy: %pe\n",
++			ERR_PTR(ret));
++}
++
+ static void smbchg_queue_src_det(struct smbchg_chip *chip)
+ {
+ 	mod_delayed_work(system_dfl_wq, &chip->src_det_work,
+@@ -1491,10 +1587,17 @@ static int smbchg_set_property(struct power_supply *psy,
+ 		ret = smbchg_charging_set_ilim(chip, val->intval);
+ 		break;
+ 	case POWER_SUPPLY_PROP_CURRENT_MAX:
+-		mutex_lock(&chip->lock);
+-		chip->typec_icl_ua = val->intval > 0 ? val->intval : 0;
+-		ret = smbchg_apply_input_policy(chip);
+-		mutex_unlock(&chip->lock);
++		WRITE_ONCE(chip->typec_icl_ua, max(val->intval, 0));
++		/*
++		 * A lower current is announced before the source removes
++		 * VBUS on purpose. The work may come too late for that, so
++		 * note it here: this is not a collapse.
++		 */
++		if (val->intval > 0 &&
++		    val->intval < READ_ONCE(chip->applied_icl_ua))
++			WRITE_ONCE(chip->applied_icl_ua, val->intval);
++		queue_work(system_dfl_wq, &chip->policy_work);
++		ret = 0;
+ 		break;
+ 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+ 		mutex_lock(&chip->lock);
+@@ -1575,6 +1678,80 @@ static const struct power_supply_desc smbchg_usb_psy_desc = {
  
  static char *smbchg_supplied_to[] = { "battery" };
  
@@ -256,7 +548,7 @@ index 900fd9a57..67d78eb31 100644
  /**
   * @brief smbchg_init() - Main initialization routine
   *
-@@ -1652,6 +1727,13 @@ static int smbchg_init(struct smbchg_chip *chip)
+@@ -1652,6 +1829,13 @@ static int smbchg_init(struct smbchg_chip *chip)
  		return ret;
  	}
  
@@ -270,8 +562,24 @@ index 900fd9a57..67d78eb31 100644
  	/* Enable charging */
  	ret = smbchg_charging_enable(chip, true);
  	if (ret) {
+@@ -1742,6 +1926,7 @@ static int smbchg_probe(struct platform_device *pdev)
+ 	mutex_init(&chip->lock);
+ 	INIT_WORK(&chip->otg_reset_work, smbchg_otg_reset_worker);
+ 	INIT_DELAYED_WORK(&chip->src_det_work, smbchg_src_det_work);
++	INIT_WORK(&chip->policy_work, smbchg_policy_work);
+ 
+ 	/* Initialize OTG regulator */
+ 	chip->otg_rdesc.id = -1;
+@@ -1862,6 +2047,7 @@ static void smbchg_remove(struct platform_device *pdev)
+ 	struct smbchg_chip *chip = platform_get_drvdata(pdev);
+ 
+ 	cancel_delayed_work_sync(&chip->src_det_work);
++	cancel_work_sync(&chip->policy_work);
+ 	smbchg_usb_enable(chip, false);
+ 	smbchg_charging_enable(chip, false);
+ 	power_supply_put_battery_info(chip->usb_psy, chip->batt_info);
 diff --git a/drivers/power/supply/qcom-smbchg.h b/drivers/power/supply/qcom-smbchg.h
-index 4f2bab96c..3a10001ae 100644
+index 4f2bab96c..9d31bf414 100644
 --- a/drivers/power/supply/qcom-smbchg.h
 +++ b/drivers/power/supply/qcom-smbchg.h
 @@ -90,6 +90,23 @@
@@ -298,6 +606,20 @@ index 4f2bab96c..3a10001ae 100644
  /* CHGR_TCC_CFG bits */
  #define CHG_ITERM_MASK			GENMASK(2, 0)
  
+@@ -256,9 +273,13 @@ struct smbchg_chip {
+ 	struct mutex lock;
+ 	struct work_struct otg_reset_work;
+ 	struct delayed_work src_det_work;
++	struct work_struct policy_work;
+ 	bool usb_present;
+ 	bool sdp_icl_from_host;
+ 	unsigned int typec_icl_ua;
++	unsigned int applied_icl_ua;
++	unsigned int icl_cap_ua;	/* after a source collapsed */
++	unsigned long collapse_time;
+ 
+ 	const struct smbchg_data *data;
+ };
 -- 
 2.43.0
 

@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 28 Dec 2026 22:39:41 +0000
+Subject: [PATCH] clk: qcom: spmi-pmic-div: allow naming the outputs
+
+The outputs are always registered as div_clk1, div_clk2, ... On MSM8994
+the RPM clock driver already registers div_clk1..3 for the same PMIC
+outputs (on/off votes), so the clock framework rejects the second
+registration and the divider cannot be configured at all.
+
+Take the names from clock-output-names when present and keep the old
+names as the default.
+---
+ .../devicetree/bindings/clock/qcom,spmi-clkdiv.yaml  |  7 +++++++
+ drivers/clk/qcom/clk-spmi-pmic-div.c                 | 12 ++++++++++--
+ 2 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/clock/qcom,spmi-clkdiv.yaml b/Documentation/devicetree/bindings/clock/qcom,spmi-clkdiv.yaml
+index 16c95ad6c..fc8613e56 100644
+--- a/Documentation/devicetree/bindings/clock/qcom,spmi-clkdiv.yaml
++++ b/Documentation/devicetree/bindings/clock/qcom,spmi-clkdiv.yaml
+@@ -33,6 +33,13 @@ properties:
+   "#clock-cells":
+     const: 1
+ 
++  clock-output-names:
++    description:
++      Names of the divider outputs, one per CLKDIV peripheral. Defaults to
++      div_clk1, div_clk2, ... when absent.
++    minItems: 1
++    maxItems: 8
++
+   qcom,num-clkdivs:
+     $ref: /schemas/types.yaml#/definitions/uint32
+     description: Number of CLKDIV peripherals.
+diff --git a/drivers/clk/qcom/clk-spmi-pmic-div.c b/drivers/clk/qcom/clk-spmi-pmic-div.c
+index 3e2ac6745..7036816e3 100644
+--- a/drivers/clk/qcom/clk-spmi-pmic-div.c
++++ b/drivers/clk/qcom/clk-spmi-pmic-div.c
+@@ -245,13 +245,21 @@ static int spmi_pmic_clkdiv_probe(struct platform_device *pdev)
+ 	cxo_hz = clk_get_rate(cxo);
+ 	clk_put(cxo);
+ 
+-	init.name = name;
+ 	init.parent_data = &parent_data;
+ 	init.num_parents = 1;
+ 	init.ops = &clk_spmi_pmic_div_ops;
+ 
+ 	for (i = 0, clkdiv = cc->clks; i < nclks; i++) {
+-		snprintf(name, sizeof(name), "div_clk%d", i + 1);
++		/*
++		 * The default names can clash with clocks of the same name
++		 * that RPM provides for these outputs, e.g. div_clk3 on
++		 * MSM8994. Allow the device tree to name the outputs.
++		 */
++		if (of_property_read_string_index(of_node, "clock-output-names",
++						  i, &init.name)) {
++			snprintf(name, sizeof(name), "div_clk%d", i + 1);
++			init.name = name;
++		}
+ 
+ 		spin_lock_init(&clkdiv[i].lock);
+ 		clkdiv[i].base = start + i * 0x100;
+-- 
+2.43.0
+
