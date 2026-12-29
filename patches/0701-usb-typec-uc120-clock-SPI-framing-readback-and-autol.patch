@@ -38,8 +38,7 @@ of the Lumia driver package):
   the fixed 5 V offer with the highest current, request that current, send
   a hard reset when the source does not answer in time (at most three in a
   row), and report the contract to the charger 150 ms after PS_RDY. Answer
-  Soft_Reset, Get_Sink_Cap, Get_Source_Cap and Discover Identity. Data,
-  power and VCONN role swaps are rejected until host mode works. Before,
+  Soft_Reset, Get_Sink_Cap, Get_Source_Cap and Discover Identity. Before,
   the PHY acknowledged messages (GoodCRC) that nobody answered, so a USB
   PD source sent a hard reset and removed VBUS again and again.
 * Draw 500 mA during a hard reset. Microsoft's driver does not do this;
@@ -50,15 +49,48 @@ of the Lumia driver package):
 * When VBUS is present for 500 ms without an attach from the PHY, report
   a sink connection with the default USB current.
 
+Host mode, also after Microsoft's Type-C driver:
+
+* When a device is attached, switch the 5 V boost on, connect it to VBUS
+  100 ms later, supply VCONN and take the USB host role. On detach switch
+  VBUS and the boost off and return to the device role.
+* Offer 5 V, 900 mA over USB PD (up to 50 times, most devices never
+  answer) and accept a Request for it. A hard reset takes VBUS away for
+  660 ms.
+* Accept data, power and VCONN role swaps, so that a hub with its own
+  charger can supply the phone while the phone stays the host. Tell the
+  PHY the data role (register 5 bit 2).
+
+Different from Microsoft's driver: never switch VBUS on when something
+else supplies it already; do not supply a device below 3.5 V battery
+voltage and stop below 3.4 V; switch VBUS off before, not after, the
+PS_RDY of a power role swap, as the USB PD specification asks. Discover
+Identity is not sent, because there are no alternate modes yet.
+
+Log every attach and detach.
+
 Autoload: an SPI device reports the modalias "spi:uc120", and the
 driver had only an OF table, so udev never loaded the module. Add an
 spi_device_id table.
 ---
- drivers/usb/typec/uc120.c | 857 ++++++++++++++++++++++++++++++++------
- 1 file changed, 735 insertions(+), 122 deletions(-)
+ drivers/usb/typec/Kconfig |    1 +
+ drivers/usb/typec/uc120.c | 1721 ++++++++++++++++++++++++++++++++-----
+ 2 files changed, 1524 insertions(+), 198 deletions(-)
 
+diff --git a/drivers/usb/typec/Kconfig b/drivers/usb/typec/Kconfig
+index 0e04dab4d..63d07fb75 100644
+--- a/drivers/usb/typec/Kconfig
++++ b/drivers/usb/typec/Kconfig
+@@ -114,6 +114,7 @@ config TYPEC_UC120
+ 	tristate "Lattice UC120 Type-C CC PHY (iCE5LP2K)"
+ 	depends on SPI
+ 	depends on POWER_SUPPLY
++	depends on USB_ROLE_SWITCH || !USB_ROLE_SWITCH
+ 	help
+ 	  Lattice UC120 USB-C CC PHY, factory-programmed on an iCE5LP2K
+ 	  (Microsoft Octagon / Lumia 950 and 950 XL, ACPI MSHW1006).
 diff --git a/drivers/usb/typec/uc120.c b/drivers/usb/typec/uc120.c
-index dbeac5d05..7db974020 100644
+index dbeac5d05..037270385 100644
 --- a/drivers/usb/typec/uc120.c
 +++ b/drivers/usb/typec/uc120.c
 @@ -7,6 +7,9 @@
@@ -71,13 +103,17 @@ index dbeac5d05..7db974020 100644
  #include <linux/device.h>
  #include <linux/firmware.h>
  #include <linux/gpio/consumer.h>
-@@ -20,17 +23,41 @@
+@@ -18,19 +21,45 @@
+ #include <linux/notifier.h>
+ #include <linux/of.h>
  #include <linux/power_supply.h>
++#include <linux/regulator/consumer.h>
  #include <linux/spi/spi.h>
  #include <linux/string.h>
 +#include <linux/unaligned.h>
 +#include <linux/usb/pd.h>
 +#include <linux/usb/pd_vdo.h>
++#include <linux/usb/role.h>
  #include <linux/usb/typec.h>
  #include <linux/workqueue.h>
  
@@ -113,7 +149,7 @@ index dbeac5d05..7db974020 100644
  #define UC120_REG2_STATE		GENMASK(5, 2)
  #define UC120_REG2_CUR_CHG		GENMASK(7, 6)
  
-@@ -52,7 +79,7 @@
+@@ -52,10 +81,11 @@
  
  #define UC120_REG4_IRQ_EN		BIT(0)
  #define UC120_REG4_UNK1			BIT(1)
@@ -122,7 +158,11 @@ index dbeac5d05..7db974020 100644
  #define UC120_REG4_D0			0x06
  #define UC120_REG5_D0			0x88
  #define UC120_REG5_PWR_SRC		BIT(0)
-@@ -63,7 +90,44 @@
++#define UC120_REG5_DFP			BIT(2)	/* data role */
+ #define UC120_REG5_VCONN		BIT(5)
+ #define UC120_REG5_VBUS			BIT(6)
+ #define UC120_REG13_D0_MASK		0x03
+@@ -63,7 +93,63 @@
  
  #define UC120_FW_NAME			"lattice/ice5lp_2k_cal.bin"
  #define UC120_SPI_RETRIES		3
@@ -143,6 +183,20 @@ index dbeac5d05..7db974020 100644
 +#define UC120_PD_RESET_UA		500000
 +#define UC120_PD_RESET_MS		500
 +
++/* Source side, timing as in Microsoft's driver */
++#define UC120_SRC_CAPS_TRIES		50
++#define UC120_SRC_CAPS_MS		168
++#define UC120_SRC_PS_RDY_MS		30
++#define UC120_SRC_RESET_OFF_MS		660
++#define UC120_SRC_SWAP_OFF_MS		30
++#define UC120_SRC_SWAP_CAPS_MS		20
++#define UC120_PD_SWAP_MS		940
++/* Ours: do not feed devices from a nearly empty battery */
++#define UC120_SRC_START_UV		3500000
++#define UC120_SRC_STOP_UV		3400000
++#define UC120_SRC_CHECK_MS		10000
++#define UC120_SRC_DISCHARGE_MS		1000
++
 +/* 5 V, 900 mA offered and 5 V, 3 A accepted, dual role, USB capable */
 +#define UC120_PD_SRC_PDO		0x3601905a
 +#define UC120_PD_SNK_PDO		0x2601912c
@@ -159,6 +213,11 @@ index dbeac5d05..7db974020 100644
 +	UC120_PD_REQUESTED,		/* Request sent */
 +	UC120_PD_TRANSITION,		/* accepted, waiting for PS_RDY */
 +	UC120_PD_READY,			/* contract */
++	UC120_PD_SRC_CAPS,		/* source: offering 5 V */
++	UC120_PD_SRC_WAIT_REQ,		/* source: offer received */
++	UC120_PD_SRC_READY,		/* source: contract or no PD */
++	UC120_PD_SWAP_TO_SRC,		/* the source gives up its role */
++	UC120_PD_SWAP_TO_SNK,		/* the sink takes over as source */
 +};
 +
 +struct uc120_pd_msg {
@@ -168,7 +227,7 @@ index dbeac5d05..7db974020 100644
  
  struct uc120 {
  	struct spi_device *spi;
-@@ -72,6 +136,7 @@ struct uc120 {
+@@ -72,6 +158,7 @@ struct uc120 {
  	struct typec_port *port;
  	struct typec_partner *partner;
  	struct gpio_desc *orient_gpio;
@@ -176,7 +235,7 @@ index dbeac5d05..7db974020 100644
  	struct power_supply *usb_psy;
  	const char *usb_psy_name;
  	u8 last_state;
-@@ -81,32 +146,81 @@ struct uc120 {
+@@ -81,32 +168,106 @@ struct uc120 {
  	u8 reg5;
  	int typec_icl_ua;
  	bool calibrated;
@@ -204,6 +263,31 @@ index dbeac5d05..7db974020 100644
 +	u8 pd_hard_resets;
 +	u8 pd_pdo_pos;
 +	unsigned int pd_pdo_ma;
++
++	/*
++	 * Roles. src_work runs on pd_wq, too, and makes the port what want_*
++	 * say; the power and the data role are independent of each other.
++	 */
++	struct regulator *vbus_reg;
++	struct regulator *vconn_reg;
++	struct usb_role_switch *role_sw;
++	struct work_struct src_work;
++	struct delayed_work src_check_work;
++	bool want_host;
++	bool want_vbus;
++	bool want_vconn;
++	bool host_on;
++	bool src_on;		/* want_vbus handled, see src_vbus */
++	bool src_vbus;		/* vbus_reg enabled */
++	bool vconn_on;		/* vconn_reg enabled */
++	bool vbus_own;		/* VBUS at the charger is ours */
++	bool src_pd;		/* offer USB PD */
++	bool src_low;		/* battery was low at the last check */
++	bool pd_source;		/* power role in PD messages */
++	u8 src_caps_tries;
++	bool pd_swap;		/* power role swap in progress */
++	bool pd_swap_detach;	/* detach reported meanwhile */
++	bool pd_vconn_swap;	/* the other side may take VCONN over */
  };
  
 -static int uc120_spi_read(struct uc120 *uc, u8 reg, u8 *val, size_t len)
@@ -274,7 +358,7 @@ index dbeac5d05..7db974020 100644
  	/*
  	 * Ice5Lp2k UC120SpiRead retries the SPB transfer three times on
  	 * failure. Do not retry a successful read that returned 0xfc —
-@@ -114,7 +228,7 @@ static int uc120_spi_read(struct uc120 *uc, u8 reg, u8 *val, size_t len)
+@@ -114,7 +275,7 @@ static int uc120_spi_read(struct uc120 *uc, u8 reg, u8 *val, size_t len)
  	 */
  	ret = -EIO;
  	for (tries = 0; tries < UC120_SPI_RETRIES; tries++) {
@@ -283,7 +367,7 @@ index dbeac5d05..7db974020 100644
  		if (!ret)
  			break;
  	}
-@@ -122,6 +236,7 @@ static int uc120_spi_read(struct uc120 *uc, u8 reg, u8 *val, size_t len)
+@@ -122,193 +283,1193 @@ static int uc120_spi_read(struct uc120 *uc, u8 reg, u8 *val, size_t len)
  		memcpy(val, rx + 2, len);
  
  	kfree(rx);
@@ -291,124 +375,179 @@ index dbeac5d05..7db974020 100644
  	return ret;
  }
  
-@@ -136,7 +251,7 @@ static int uc120_spi_write(struct uc120 *uc, u8 reg, const u8 *val, size_t len)
- 
- 	tx[0] = (reg << 3) | 1;
- 	memcpy(tx + 1, val, len);
--	ret = spi_write(uc->spi, tx, 1 + len);
+ static int uc120_spi_write(struct uc120 *uc, u8 reg, const u8 *val, size_t len)
+ {
+-	u8 *tx;
++	u8 *tx;
++	int ret;
++
++	tx = kmalloc(1 + len, GFP_KERNEL);
++	if (!tx)
++		return -ENOMEM;
++
++	tx[0] = (reg << 3) | 1;
++	memcpy(tx + 1, val, len);
 +	ret = uc120_spi_xfer(uc, tx, NULL, 1 + len);
- 	kfree(tx);
- 	return ret;
- }
-@@ -157,8 +272,8 @@ static int uc120_current_ua(u8 code)
- 	case UC120_CUR_1_5A:
- 		return 1500000;
- 	case UC120_CUR_3_0A:
--		/* 3 A Rp sags VBUS on these bricks; stay at 1.5 A. */
--		return 1500000;
++	kfree(tx);
++	return ret;
++}
++
++static int uc120_read8(struct uc120 *uc, u8 reg, u8 *val)
++{
++	return uc120_spi_read(uc, reg, val, 1);
++}
++
++static int uc120_write8(struct uc120 *uc, u8 reg, u8 val)
++{
++	return uc120_spi_write(uc, reg, &val, 1);
++}
++
++static int uc120_current_ua(u8 code)
++{
++	switch (code) {
++	case UC120_CUR_1_5A:
++		return 1500000;
++	case UC120_CUR_3_0A:
 +		/* The charger's AICL finds what the source can really give */
 +		return 3000000;
- 	default:
- 		/* Default USB Rp: leave ICL to smbchg AICL. */
- 		return 0;
-@@ -201,32 +316,6 @@ static void uc120_set_charger_icl(struct uc120 *uc, int ua)
- 	power_supply_set_property(psy, POWER_SUPPLY_PROP_CURRENT_MAX, &val);
- }
- 
--/* Ice5Lp2k UC120PDMessagingEnable: Register4 bit 7 = GoodCRC. */
--static int uc120_pd_enable(struct uc120 *uc, bool enable)
--{
--	u8 val = enable ? (uc->reg4 | UC120_REG4_PD_EN) :
--			  (uc->reg4 & ~UC120_REG4_PD_EN);
--	int ret;
--
--	if (val == uc->reg4)
--		return 0;
--	ret = uc120_write8(uc, UC120_REG_4, val);
--	if (!ret)
--		uc->reg4 = val;
--	return ret;
--}
--
--static void uc120_pd_en_work(struct work_struct *work)
--{
--	struct uc120 *uc = container_of(work, struct uc120, pd_en_work.work);
--
--	mutex_lock(&uc->lock);
--	if (uc->last_state == UC120_STATE_UFP ||
--	    uc->last_state == UC120_STATE_PWR_ACC)
--		uc120_pd_enable(uc, true);
--	mutex_unlock(&uc->lock);
--}
--
- static void uc120_set_orientation(struct uc120 *uc, bool reverse)
- {
- 	if (uc->orient_gpio)
-@@ -247,8 +336,6 @@ static int uc120_reg4_unk1(struct uc120 *uc, bool set)
- 		       (uc->reg4 & ~UC120_REG4_UNK1);
- 	int ret;
- 
--	if (val == uc->reg4)
--		return 0;
- 	ret = uc120_write8(uc, UC120_REG_4, val);
- 	if (!ret)
- 		uc->reg4 = val;
-@@ -256,36 +343,29 @@ static int uc120_reg4_unk1(struct uc120 *uc, bool set)
- }
- 
- /*
-- * Ice5Lp2k SetVConn / SetPowerRole read-modify-write register 5.
-- * A live read returns 0 on this silicon, so keep the software cache
-- * (same as Pmic1 / Pmic2).
++	default:
++		/* Default USB Rp: leave ICL to smbchg AICL. */
++		return 0;
++	}
++}
++
++static enum typec_pwr_opmode uc120_opmode(u8 code)
++{
++	switch (code) {
++	case UC120_CUR_1_5A:
++		return TYPEC_PWR_MODE_1_5A;
++	case UC120_CUR_3_0A:
++		return TYPEC_PWR_MODE_3_0A;
++	default:
++		return TYPEC_PWR_MODE_USB;
++	}
++}
++
++static void uc120_remember(struct uc120 *uc, u8 state, u8 cur, bool reverse)
++{
++	uc->last_state = state;
++	uc->last_cur = cur;
++	uc->last_reverse = reverse;
++}
++
++static void uc120_set_charger_icl(struct uc120 *uc, int ua)
++{
++	union power_supply_propval val = { .intval = ua };
++	struct power_supply *psy = uc->usb_psy;
++
++	if (!psy && uc->usb_psy_name) {
++		psy = power_supply_get_by_name(uc->usb_psy_name);
++		if (psy)
++			uc->usb_psy = psy;
++	}
++	if (!psy)
++		return;
++
++	uc->typec_icl_ua = ua;
++	power_supply_set_property(psy, POWER_SUPPLY_PROP_CURRENT_MAX, &val);
++}
++
++static void uc120_set_orientation(struct uc120 *uc, bool reverse)
++{
++	if (uc->orient_gpio)
++		gpiod_set_value_cansleep(uc->orient_gpio, reverse);
++	if (uc->port)
++		typec_set_orientation(uc->port,
++				      reverse ? TYPEC_ORIENTATION_REVERSE :
++						TYPEC_ORIENTATION_NORMAL);
++}
++
++/*
++ * WOA UC120ToggleReg4YetUnknown: attach clears register 4 bit 1,
++ * detach sets it. D0 sets bits 1 and 2 (0x06) before the first attach.
++ */
++static int uc120_reg4_unk1(struct uc120 *uc, bool set)
++{
++	u8 val = set ? (uc->reg4 | UC120_REG4_UNK1) :
++		       (uc->reg4 & ~UC120_REG4_UNK1);
++	int ret;
++
++	ret = uc120_write8(uc, UC120_REG_4, val);
++	if (!ret)
++		uc->reg4 = val;
++	return ret;
++}
++
++/*
 + * As Microsoft's driver: read register 5 back first (the PHY may have
 + * changed it), then write it with the new bit.
-  */
--static int uc120_set_vconn(struct uc120 *uc, bool enable)
++ */
 +static int uc120_reg5_update(struct uc120 *uc, u8 mask, bool set)
- {
--	u8 val = enable ? (uc->reg5 | UC120_REG5_VCONN) :
--			  (uc->reg5 & ~UC120_REG5_VCONN);
++{
 +	u8 val;
- 	int ret;
- 
--	if (val == uc->reg5)
--		return 0;
--	ret = uc120_write8(uc, UC120_REG_5, val);
--	if (!ret)
--		uc->reg5 = val;
--	return ret;
++	int ret;
++
 +	ret = uc120_read8(uc, UC120_REG_5, &val);
 +	if (ret)
 +		return ret;
 +	uc->reg5 = set ? (val | mask) : (val & ~mask);
 +	return uc120_write8(uc, UC120_REG_5, uc->reg5);
- }
- 
--static int uc120_set_pwr_src(struct uc120 *uc, bool source)
++}
++
 +static int uc120_set_vconn(struct uc120 *uc, bool enable)
- {
--	u8 val = source ? (uc->reg5 | UC120_REG5_PWR_SRC) :
--			  (uc->reg5 & ~UC120_REG5_PWR_SRC);
--	int ret;
++{
 +	return uc120_reg5_update(uc, UC120_REG5_VCONN, enable);
 +}
- 
--	if (val == uc->reg5)
--		return 0;
--	ret = uc120_write8(uc, UC120_REG_5, val);
--	if (!ret)
--		uc->reg5 = val;
--	return ret;
++
 +static int uc120_set_pwr_src(struct uc120 *uc, bool source)
 +{
 +	return uc120_reg5_update(uc, UC120_REG5_PWR_SRC, source);
- }
- 
- static void uc120_unregister_partner(struct uc120 *uc)
-@@ -311,6 +391,466 @@ static void uc120_register_partner(struct uc120 *uc,
- 	}
- }
- 
++}
++
++/* Called with uc->lock held */
++static void uc120_set_data_role(struct uc120 *uc, bool host)
++{
++	uc120_reg5_update(uc, UC120_REG5_DFP, host);
++	typec_set_data_role(uc->port, host ? TYPEC_HOST : TYPEC_DEVICE);
++	if (uc->want_host == host)
++		return;
++	uc->want_host = host;
++	queue_work(uc->pd_wq, &uc->src_work);
++}
++
++/* Supply VBUS and VCONN or not. Called with uc->lock held. */
++static void uc120_set_supply(struct uc120 *uc, bool on)
++{
++	if (uc->want_vbus == on && uc->want_vconn == on)
++		return;
++	uc->want_vbus = on;
++	uc->want_vconn = on;
++	queue_work(uc->pd_wq, &uc->src_work);
++}
++
++static void uc120_unregister_partner(struct uc120 *uc)
++{
++	if (!uc->partner)
++		return;
++	typec_unregister_partner(uc->partner);
++	uc->partner = NULL;
++}
++
++static void uc120_register_partner(struct uc120 *uc,
++				   enum typec_accessory accessory)
++{
++	struct typec_partner_desc desc = { };
++
++	uc120_unregister_partner(uc);
++	desc.accessory = accessory;
++	uc->partner = typec_register_partner(uc->port, &desc);
++	if (IS_ERR(uc->partner)) {
++		dev_err(&uc->spi->dev, "partner register failed: %ld\n",
++			PTR_ERR(uc->partner));
++		uc->partner = NULL;
++	}
++}
++
 +/*
 + * USB PD, sink side.
 + *
@@ -422,6 +561,10 @@ index dbeac5d05..7db974020 100644
 + * interrupt, so it must not hold uc->lock meanwhile.
 + */
 +static void uc120_pd_hard_reset(struct uc120 *uc);
++static void uc120_swap_abort(struct uc120 *uc);
++static void uc120_pr_swap(struct uc120 *uc);
++static void uc120_pr_swap_ps_rdy(struct uc120 *uc);
++static void uc120_vconn_swap(struct uc120 *uc);
 +
 +static int uc120_pd_enable(struct uc120 *uc, bool enable)
 +{
@@ -441,6 +584,9 @@ index dbeac5d05..7db974020 100644
 +	uc->pd_start = false;
 +	uc->pd_state = UC120_PD_IDLE;
 +	uc->pd_contract = false;
++	uc->pd_source = false;
++	uc->pd_swap = false;
++	uc->pd_vconn_swap = false;
 +	uc->pd_rx_tail = uc->pd_rx_head;
 +	cancel_delayed_work(&uc->pd_timer);
 +	cancel_delayed_work(&uc->pd_contract_work);
@@ -528,8 +674,10 @@ index dbeac5d05..7db974020 100644
 +		ret = -ENOTCONN;
 +		goto unlock;
 +	}
-+	put_unaligned_le16(PD_HEADER(type, TYPEC_SINK, TYPEC_DEVICE, PD_REV20,
-+				     uc->pd_msg_id, cnt, 0), buf);
++	put_unaligned_le16(PD_HEADER(type,
++				     uc->pd_source ? TYPEC_SOURCE : TYPEC_SINK,
++				     uc->want_host ? TYPEC_HOST : TYPEC_DEVICE,
++				     PD_REV20, uc->pd_msg_id, cnt, 0), buf);
 +	uc->pd_msg_id = (uc->pd_msg_id + 1) & PD_HEADER_ID_MASK;
 +	for (i = 0; i < cnt; i++)
 +		put_unaligned_le32(obj[i], buf + 2 + 4 * i);
@@ -608,8 +756,107 @@ index dbeac5d05..7db974020 100644
 +	return ok;
 +}
 +
++/* The source restarts the connection: VBUS off, then on and a new offer */
++static void uc120_src_hard_reset(struct uc120 *uc, bool send)
++{
++	bool cycle, again;
++
++	mutex_lock(&uc->lock);
++	cancel_delayed_work(&uc->pd_timer);
++	if (!uc->pd_source ||
++	    (send && uc->pd_hard_resets >= UC120_PD_HARD_RESETS)) {
++		if (uc->pd_source)
++			uc->pd_state = UC120_PD_SRC_READY;
++		mutex_unlock(&uc->lock);
++		return;
++	}
++	if (send) {
++		uc->pd_hard_resets++;
++		uc120_write8(uc, UC120_REG_0, UC120_REG0_HARD_RESET);
++	}
++	dev_info(&uc->spi->dev, "PD hard reset as source\n");
++	uc->pd_state = UC120_PD_SRC_READY;
++	cycle = uc->src_vbus;
++	mutex_unlock(&uc->lock);
++
++	if (cycle) {
++		regulator_disable(uc->vbus_reg);
++		msleep(UC120_SRC_RESET_OFF_MS);
++	}
++
++	mutex_lock(&uc->lock);
++	again = uc->want_vbus && uc->pd_source;
++	if (cycle && !again)
++		uc->src_vbus = false;
++	mutex_unlock(&uc->lock);
++	if (!again)
++		return;
++	if (cycle && regulator_enable(uc->vbus_reg)) {
++		dev_err(&uc->spi->dev, "VBUS did not come back\n");
++		mutex_lock(&uc->lock);
++		uc->src_vbus = false;
++		mutex_unlock(&uc->lock);
++		return;
++	}
++	uc->src_caps_tries = 0;
++	uc120_pd_set_state(uc, UC120_PD_SRC_CAPS, 1);
++}
++
++/*
++ * Offer 5 V until the device acknowledges it. Most USB devices do not speak
++ * USB PD and never do; they simply use the VBUS that is already there.
++ */
++static void uc120_src_send_caps(struct uc120 *uc)
++{
++	static const u32 pdo = UC120_PD_SRC_PDO;
++
++	mutex_lock(&uc->lock);
++	uc->pd_msg_id = 0;
++	mutex_unlock(&uc->lock);
++	uc->src_caps_tries++;
++
++	if (!uc120_pd_send(uc, PD_DATA_SOURCE_CAP, &pdo, 1))
++		uc120_pd_set_state(uc, UC120_PD_SRC_WAIT_REQ,
++				   UC120_PD_RESPONSE_MS);
++	else if (uc->src_caps_tries < UC120_SRC_CAPS_TRIES)
++		uc120_pd_set_state(uc, UC120_PD_SRC_CAPS, UC120_SRC_CAPS_MS);
++	else
++		uc120_pd_set_state(uc, UC120_PD_SRC_READY, 0);
++}
++
++static void uc120_src_request(struct uc120 *uc, const struct uc120_pd_msg *msg)
++{
++	u32 rdo = get_unaligned_le32(msg->data + 2);
++
++	/* There is only one offer */
++	if (rdo_index(rdo) != 1) {
++		uc120_pd_send_or_reset(uc, PD_CTRL_REJECT, NULL, 0);
++		return;
++	}
++	if (!uc120_pd_send_or_reset(uc, PD_CTRL_ACCEPT, NULL, 0))
++		return;
++	msleep(UC120_SRC_PS_RDY_MS);
++	if (!uc120_pd_send_or_reset(uc, PD_CTRL_PS_RDY, NULL, 0))
++		return;
++
++	mutex_lock(&uc->lock);
++	if (uc->pd_source) {
++		uc->pd_state = UC120_PD_SRC_READY;
++		uc->pd_hard_resets = 0;
++		typec_set_pwr_opmode(uc->port, TYPEC_PWR_MODE_PD);
++		dev_info(&uc->spi->dev, "PD contract as source: 5 V, %u mA\n",
++			 rdo_op_current(rdo));
++	}
++	mutex_unlock(&uc->lock);
++}
++
 +static void uc120_pd_hard_reset(struct uc120 *uc)
 +{
++	uc120_swap_abort(uc);
++	if (uc->pd_source) {
++		uc120_src_hard_reset(uc, true);
++		return;
++	}
 +	mutex_lock(&uc->lock);
 +	cancel_delayed_work(&uc->pd_timer);
 +	cancel_delayed_work(&uc->pd_contract_work);
@@ -725,6 +972,20 @@ index dbeac5d05..7db974020 100644
 +					   UC120_PD_PS_RDY_MS);
 +		break;
 +	case PD_CTRL_PS_RDY:
++		if (uc->pd_swap) {
++			uc120_pr_swap_ps_rdy(uc);
++			break;
++		}
++		if (uc->pd_vconn_swap) {
++			/* The other side supplies VCONN now */
++			mutex_lock(&uc->lock);
++			uc->pd_vconn_swap = false;
++			uc120_set_vconn(uc, false);
++			uc->want_vconn = uc->want_vbus;
++			queue_work(uc->pd_wq, &uc->src_work);
++			mutex_unlock(&uc->lock);
++			break;
++		}
 +		if (uc->pd_state != UC120_PD_TRANSITION)
 +			break;
 +		if (uc120_pd_set_state(uc, UC120_PD_READY, 0))
@@ -741,7 +1002,11 @@ index dbeac5d05..7db974020 100644
 +		mutex_lock(&uc->lock);
 +		uc->pd_msg_id = 0;
 +		mutex_unlock(&uc->lock);
-+		uc120_pd_send_or_reset(uc, PD_CTRL_ACCEPT, NULL, 0);
++		if (uc120_pd_send_or_reset(uc, PD_CTRL_ACCEPT, NULL, 0) &&
++		    uc->pd_source) {
++			uc->src_caps_tries = 0;
++			uc120_pd_set_state(uc, UC120_PD_SRC_CAPS, 1);
++		}
 +		break;
 +	case PD_CTRL_GET_SOURCE_CAP:
 +		uc120_pd_send_or_reset(uc, PD_DATA_SOURCE_CAP, &src_pdo, 1);
@@ -750,10 +1015,21 @@ index dbeac5d05..7db974020 100644
 +		uc120_pd_send_or_reset(uc, PD_DATA_SINK_CAP, &snk_pdo, 1);
 +		break;
 +	case PD_CTRL_DR_SWAP:
++		if (!uc120_pd_send_or_reset(uc, PD_CTRL_ACCEPT, NULL, 0))
++			break;
++		mutex_lock(&uc->lock);
++		if (uc->pd_state != UC120_PD_IDLE) {
++			uc120_set_data_role(uc, !uc->want_host);
++			dev_info(&uc->spi->dev, "data role swap: %s\n",
++				 uc->want_host ? "host" : "device");
++		}
++		mutex_unlock(&uc->lock);
++		break;
 +	case PD_CTRL_PR_SWAP:
++		uc120_pr_swap(uc);
++		break;
 +	case PD_CTRL_VCONN_SWAP:
-+		/* Host mode and power output are not supported yet */
-+		uc120_pd_send_or_reset(uc, PD_CTRL_REJECT, NULL, 0);
++		uc120_vconn_swap(uc);
 +		break;
 +	default:
 +		break;
@@ -770,6 +1046,12 @@ index dbeac5d05..7db974020 100644
 +	cancel_delayed_work(&uc->pd_timer);
 +	mutex_unlock(&uc->lock);
 +
++	if (!msg->len)
++		uc120_swap_abort(uc);
++	if (!msg->len && uc->pd_source) {
++		uc120_src_hard_reset(uc, false);
++		return;
++	}
 +	if (!msg->len) {
 +		/* The source removes VBUS next and offers itself again */
 +		dev_info(&uc->spi->dev, "PD hard reset received\n");
@@ -798,7 +1080,12 @@ index dbeac5d05..7db974020 100644
 +	}
 +	switch (pd_header_type(header)) {
 +	case PD_DATA_SOURCE_CAP:
-+		uc120_pd_source_caps(uc, msg, cnt);
++		if (!uc->pd_source)
++			uc120_pd_source_caps(uc, msg, cnt);
++		break;
++	case PD_DATA_REQUEST:
++		if (uc->pd_source)
++			uc120_src_request(uc, msg);
 +		break;
 +	case PD_DATA_VENDOR_DEF:
 +		uc120_pd_vdm(uc, msg, cnt);
@@ -847,7 +1134,11 @@ index dbeac5d05..7db974020 100644
 +	mutex_lock(&uc->lock);
 +	pending = uc->pd_rx_tail != uc->pd_rx_head;
 +	mutex_unlock(&uc->lock);
-+	if (!pending)
++	if (pending)
++		return;
++	if (uc->pd_state == UC120_PD_SRC_CAPS)
++		uc120_src_send_caps(uc);
++	else
 +		uc120_pd_hard_reset(uc);
 +}
 +
@@ -863,27 +1154,569 @@ index dbeac5d05..7db974020 100644
 +			 uc->pd_pdo_ma);
 +		typec_set_pwr_opmode(uc->port, TYPEC_PWR_MODE_PD);
 +		uc120_set_charger_icl(uc, min(uc->pd_pdo_ma, 3000U) * 1000);
-+	} else if (uc->attached && !uc->pd_contract) {
++	} else if (uc->attached && !uc->pd_contract && !uc->vbus_own) {
 +		uc120_set_charger_icl(uc, uc120_current_ua(uc->last_cur));
 +	}
 +	mutex_unlock(&uc->lock);
 +}
 +
- static void uc120_apply_state(struct uc120 *uc, u8 state, u8 cur, bool reverse)
++static int uc120_charger_get(struct uc120 *uc, enum power_supply_property psp)
++{
++	union power_supply_propval val = { };
++
++	if (!uc->usb_psy ||
++	    power_supply_get_property(uc->usb_psy, psp, &val))
++		return 0;
++	return val.intval;
++}
++
++static int uc120_charger_online(struct uc120 *uc, bool online)
++{
++	union power_supply_propval val = { .intval = online };
++
++	if (!uc->usb_psy)
++		return -ENODEV;
++	return power_supply_set_property(uc->usb_psy, POWER_SUPPLY_PROP_ONLINE,
++					 &val);
++}
++
++static bool uc120_battery_above(int min_uv)
++{
++	struct power_supply *psy = power_supply_get_by_name("battery");
++	union power_supply_propval val = { };
++	int ret;
++
++	if (!psy)
++		return true;
++	ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_VOLTAGE_NOW,
++					&val);
++	power_supply_put(psy);
++	return ret || val.intval >= min_uv;
++}
++
++static bool uc120_can_supply(struct uc120 *uc)
++{
++	if (!uc->vbus_reg || !uc->vconn_reg)
++		return false;
++	if (uc120_battery_above(UC120_SRC_START_UV))
++		return true;
++	dev_warn(&uc->spi->dev, "battery too low to supply VBUS\n");
++	return false;
++}
++
++/* The 5 V boost of the PMI8994: VCONN, and the input of the VBUS switch */
++static int uc120_vconn_on(struct uc120 *uc)
++{
++	int ret;
++
++	if (uc->vconn_on)
++		return 0;
++	ret = regulator_enable(uc->vconn_reg);
++	if (!ret)
++		uc->vconn_on = true;
++	return ret;
++}
++
++static void uc120_vconn_off(struct uc120 *uc)
++{
++	if (!uc->vconn_on)
++		return;
++	regulator_disable(uc->vconn_reg);
++	uc->vconn_on = false;
++}
++
++/*
++ * As Microsoft: switch the 5 V boost of the PMI8994 on, wait 100 ms, switch it
++ * to the connector, wait another 100 ms. The delays belong to the regulators
++ * here. The charger must not take our own VBUS for a charger.
++ */
++static int uc120_vbus_on(struct uc120 *uc)
++{
+ 	int ret;
+ 
+-	tx = kmalloc(1 + len, GFP_KERNEL);
+-	if (!tx)
+-		return -ENOMEM;
++	mutex_lock(&uc->lock);
++	uc->vbus_own = true;
++	mutex_unlock(&uc->lock);
+ 
+-	tx[0] = (reg << 3) | 1;
+-	memcpy(tx + 1, val, len);
+-	ret = spi_write(uc->spi, tx, 1 + len);
+-	kfree(tx);
++	ret = uc120_charger_online(uc, false);
++	if (!ret)
++		ret = uc120_vconn_on(uc);
++	if (!ret)
++		ret = regulator_enable(uc->vbus_reg);
++
++	mutex_lock(&uc->lock);
++	uc->src_vbus = !ret;
++	uc->src_low = false;
++	mutex_unlock(&uc->lock);
++	if (ret)
++		dev_err(&uc->spi->dev, "cannot supply VBUS: %d\n", ret);
++	else
++		schedule_delayed_work(&uc->src_check_work,
++				      msecs_to_jiffies(UC120_SRC_CHECK_MS));
+ 	return ret;
+ }
+ 
+-static int uc120_read8(struct uc120 *uc, u8 reg, u8 *val)
++static void uc120_vbus_off(struct uc120 *uc)
  {
- 	enum typec_accessory acc = TYPEC_ACCESSORY_NONE;
-@@ -323,6 +863,10 @@ static void uc120_apply_state(struct uc120 *uc, u8 state, u8 cur, bool reverse)
+-	return uc120_spi_read(uc, reg, val, 1);
++	bool on;
++
++	cancel_delayed_work(&uc->src_check_work);
++	mutex_lock(&uc->lock);
++	on = uc->src_vbus;
++	uc->src_vbus = false;
++	mutex_unlock(&uc->lock);
++	if (on)
++		regulator_disable(uc->vbus_reg);
+ }
+ 
+-static int uc120_write8(struct uc120 *uc, u8 reg, u8 val)
++static void uc120_vbus_from_psy(struct uc120 *uc);
++
++/* VBUS is no longer ours, whatever comes now is a charger */
++static void uc120_vbus_release(struct uc120 *uc)
+ {
+-	return uc120_spi_write(uc, reg, &val, 1);
++	if (!uc->vbus_own)
++		return;
++	uc120_charger_online(uc, true);
++	mutex_lock(&uc->lock);
++	uc->vbus_own = false;
++	uc120_vbus_from_psy(uc);
++	mutex_unlock(&uc->lock);
+ }
+ 
+-static int uc120_current_ua(u8 code)
++/* Start to offer 5 V. Called with uc->lock held. */
++static void uc120_src_pd_start(struct uc120 *uc, unsigned int delay_ms)
+ {
+-	switch (code) {
+-	case UC120_CUR_1_5A:
+-		return 1500000;
+-	case UC120_CUR_3_0A:
+-		/* 3 A Rp sags VBUS on these bricks; stay at 1.5 A. */
+-		return 1500000;
+-	default:
+-		/* Default USB Rp: leave ICL to smbchg AICL. */
+-		return 0;
+-	}
++	uc->pd_source = true;
++	uc->pd_hard_resets = 0;
++	uc->src_caps_tries = 0;
++	uc->pd_state = UC120_PD_SRC_CAPS;
++	if (!(uc->reg4 & UC120_REG4_PD_EN))
++		uc120_pd_enable(uc, true);
++	mod_delayed_work(uc->pd_wq, &uc->pd_timer, msecs_to_jiffies(delay_ms));
+ }
+ 
+-static enum typec_pwr_opmode uc120_opmode(u8 code)
++static void uc120_src_start(struct uc120 *uc)
+ {
+-	switch (code) {
+-	case UC120_CUR_1_5A:
+-		return TYPEC_PWR_MODE_1_5A;
+-	case UC120_CUR_3_0A:
+-		return TYPEC_PWR_MODE_3_0A;
+-	default:
+-		return TYPEC_PWR_MODE_USB;
++	bool vbus = false;
++
++	if (!uc120_can_supply(uc)) {
++		dev_info(&uc->spi->dev, "no supply for the device\n");
++	} else if (uc120_charger_get(uc, POWER_SUPPLY_PROP_PRESENT)) {
++		/* Never feed into a source, for example a powered hub */
++		dev_info(&uc->spi->dev, "VBUS comes from the device\n");
++		uc120_vconn_on(uc);
++	} else if (uc120_vbus_on(uc)) {
++		uc120_vconn_off(uc);
++		uc120_vbus_release(uc);
++	} else {
++		vbus = true;
++		dev_info(&uc->spi->dev, "supplying VBUS\n");
+ 	}
++
++	mutex_lock(&uc->lock);
++	uc->src_on = true;
++	if (vbus && uc->want_vbus && uc->src_pd)
++		uc120_src_pd_start(uc, 1);
++	mutex_unlock(&uc->lock);
+ }
+ 
+-static void uc120_remember(struct uc120 *uc, u8 state, u8 cur, bool reverse)
++static void uc120_src_stop(struct uc120 *uc)
+ {
+-	uc->last_state = state;
+-	uc->last_cur = cur;
+-	uc->last_reverse = reverse;
++	int i;
++
++	mutex_lock(&uc->lock);
++	if (uc->pd_source)
++		uc120_pd_stop(uc);
++	uc->src_on = false;
++	mutex_unlock(&uc->lock);
++
++	uc120_vbus_off(uc);
++
++	/* Do not take what is left of our own VBUS for a charger */
++	for (i = 0; uc->vbus_own && i < UC120_SRC_DISCHARGE_MS / 20 &&
++	     uc120_charger_get(uc, POWER_SUPPLY_PROP_PRESENT); i++)
++		msleep(20);
++	uc120_vbus_release(uc);
+ }
+ 
+-static void uc120_set_charger_icl(struct uc120 *uc, int ua)
++static bool uc120_battery_known(void)
+ {
+-	union power_supply_propval val = { .intval = ua };
+-	struct power_supply *psy = uc->usb_psy;
++	struct power_supply *psy = power_supply_get_by_name("battery");
+ 
+-	if (!psy && uc->usb_psy_name) {
+-		psy = power_supply_get_by_name(uc->usb_psy_name);
+-		if (psy)
+-			uc->usb_psy = psy;
+-	}
+ 	if (!psy)
+-		return;
+-
+-	uc->typec_icl_ua = ua;
+-	power_supply_set_property(psy, POWER_SUPPLY_PROP_CURRENT_MAX, &val);
++		return false;
++	power_supply_put(psy);
++	return true;
+ }
+ 
+-/* Ice5Lp2k UC120PDMessagingEnable: Register4 bit 7 = GoodCRC. */
+-static int uc120_pd_enable(struct uc120 *uc, bool enable)
++static void uc120_src_work(struct work_struct *work)
+ {
+-	u8 val = enable ? (uc->reg4 | UC120_REG4_PD_EN) :
+-			  (uc->reg4 & ~UC120_REG4_PD_EN);
+-	int ret;
+-
+-	if (val == uc->reg4)
+-		return 0;
+-	ret = uc120_write8(uc, UC120_REG_4, val);
+-	if (!ret)
+-		uc->reg4 = val;
+-	return ret;
++	struct uc120 *uc = container_of(work, struct uc120, src_work);
++	bool host, vbus, vconn;
++
++	for (;;) {
++		mutex_lock(&uc->lock);
++		host = uc->want_host;
++		vbus = uc->want_vbus;
++		vconn = uc->want_vconn;
++		mutex_unlock(&uc->lock);
++
++		if (vbus != uc->src_on) {
++			if (!vbus) {
++				uc120_src_stop(uc);
++				continue;
++			}
++			/* Try again when both have appeared, see the notifier */
++			if (uc->usb_psy && uc120_battery_known()) {
++				uc120_src_start(uc);
++				continue;
++			}
++		}
++		if (!vconn)
++			uc120_vconn_off(uc);
++		if (host == uc->host_on)
++			break;
++		usb_role_switch_set_role(uc->role_sw,
++					 host ? USB_ROLE_HOST : USB_ROLE_DEVICE);
++		uc->host_on = host;
++		dev_info(&uc->spi->dev, "USB %s\n", host ? "host" : "device");
++	}
+ }
+ 
+-static void uc120_pd_en_work(struct work_struct *work)
++static void uc120_src_check_work(struct work_struct *work)
+ {
+-	struct uc120 *uc = container_of(work, struct uc120, pd_en_work.work);
++	struct uc120 *uc = container_of(work, struct uc120,
++					src_check_work.work);
++	bool low = !uc120_battery_above(UC120_SRC_STOP_UV);
+ 
+ 	mutex_lock(&uc->lock);
+-	if (uc->last_state == UC120_STATE_UFP ||
+-	    uc->last_state == UC120_STATE_PWR_ACC)
+-		uc120_pd_enable(uc, true);
++	if (uc->src_vbus) {
++		/* A single low value may just be a short load */
++		if (low && uc->src_low) {
++			dev_warn(&uc->spi->dev, "battery low, VBUS off\n");
++			uc120_set_vconn(uc, false);
++			uc120_set_supply(uc, false);
++		} else {
++			uc->src_low = low;
++			schedule_delayed_work(&uc->src_check_work,
++					      msecs_to_jiffies(UC120_SRC_CHECK_MS));
++		}
++	}
+ 	mutex_unlock(&uc->lock);
+ }
+ 
+-static void uc120_set_orientation(struct uc120 *uc, bool reverse)
+-{
+-	if (uc->orient_gpio)
+-		gpiod_set_value_cansleep(uc->orient_gpio, reverse);
+-	if (uc->port)
+-		typec_set_orientation(uc->port,
+-				      reverse ? TYPEC_ORIENTATION_REVERSE :
+-						TYPEC_ORIENTATION_NORMAL);
+-}
+-
+ /*
+- * WOA UC120ToggleReg4YetUnknown: attach clears register 4 bit 1,
+- * detach sets it. D0 sets bits 1 and 2 (0x06) before the first attach.
++ * Power role swap: a hub that gets its own charger asks for it to supply the
++ * phone, and the other way round when that charger is unplugged. The data
++ * role stays. All of it runs on pd_wq.
++ *
++ * The CC lines change meanwhile and VBUS goes away for a moment, so
++ * uc120_apply_state() and uc120_vbus_from_psy() ignore both until the end.
+  */
+-static int uc120_reg4_unk1(struct uc120 *uc, bool set)
+-{
+-	u8 val = set ? (uc->reg4 | UC120_REG4_UNK1) :
+-		       (uc->reg4 & ~UC120_REG4_UNK1);
+-	int ret;
++static void uc120_apply_state(struct uc120 *uc, u8 state, u8 cur, bool reverse);
+ 
+-	if (val == uc->reg4)
+-		return 0;
+-	ret = uc120_write8(uc, UC120_REG_4, val);
+-	if (!ret)
+-		uc->reg4 = val;
+-	return ret;
++static void uc120_swap_end(struct uc120 *uc, bool ok)
++{
++	mutex_lock(&uc->lock);
++	uc->pd_swap = false;
++	if (!ok && uc->pd_swap_detach)
++		uc120_apply_state(uc, UC120_STATE_DETACH_A, 0, false);
++	uc->pd_swap_detach = false;
++	mutex_unlock(&uc->lock);
+ }
+ 
+-/*
+- * Ice5Lp2k SetVConn / SetPowerRole read-modify-write register 5.
+- * A live read returns 0 on this silicon, so keep the software cache
+- * (same as Pmic1 / Pmic2).
+- */
+-static int uc120_set_vconn(struct uc120 *uc, bool enable)
++static void uc120_swap_abort(struct uc120 *uc)
+ {
+-	u8 val = enable ? (uc->reg5 | UC120_REG5_VCONN) :
+-			  (uc->reg5 & ~UC120_REG5_VCONN);
+-	int ret;
+-
+-	if (val == uc->reg5)
+-		return 0;
+-	ret = uc120_write8(uc, UC120_REG_5, val);
+-	if (!ret)
+-		uc->reg5 = val;
+-	return ret;
++	if (!uc->pd_swap)
++		return;
++	dev_warn(&uc->spi->dev, "power role swap failed\n");
++	uc120_swap_end(uc, false);
++	if (!uc->src_vbus)
++		uc120_vbus_release(uc);
+ }
+ 
+-static int uc120_set_pwr_src(struct uc120 *uc, bool source)
++static void uc120_pr_swap(struct uc120 *uc)
+ {
+-	u8 val = source ? (uc->reg5 | UC120_REG5_PWR_SRC) :
+-			  (uc->reg5 & ~UC120_REG5_PWR_SRC);
+-	int ret;
++	bool to_source = !uc->pd_source;
+ 
+-	if (val == uc->reg5)
+-		return 0;
+-	ret = uc120_write8(uc, UC120_REG_5, val);
+-	if (!ret)
+-		uc->reg5 = val;
+-	return ret;
++	if ((to_source && (uc->pd_state != UC120_PD_READY ||
++			   !uc120_can_supply(uc))) ||
++	    (!to_source && !uc->src_vbus)) {
++		uc120_pd_send_or_reset(uc, PD_CTRL_REJECT, NULL, 0);
++		return;
++	}
++
++	mutex_lock(&uc->lock);
++	if (uc->pd_state == UC120_PD_IDLE) {
++		mutex_unlock(&uc->lock);
++		return;
++	}
++	uc->pd_swap = true;
++	uc->pd_swap_detach = false;
++	uc->vbus_own = true;
++	cancel_delayed_work(&uc->pd_contract_work);
++	mutex_unlock(&uc->lock);
++
++	if (!uc120_pd_send_or_reset(uc, PD_CTRL_ACCEPT, NULL, 0))
++		return;
++
++	if (to_source) {
++		/* Stop drawing current, the source switches VBUS off now */
++		uc120_charger_online(uc, false);
++		uc120_pd_set_state(uc, UC120_PD_SWAP_TO_SRC, UC120_PD_SWAP_MS);
++		return;
++	}
++
++	msleep(UC120_SRC_SWAP_OFF_MS);
++	uc120_vbus_off(uc);
++	mutex_lock(&uc->lock);
++	uc120_set_pwr_src(uc, false);
++	uc->pd_source = false;
++	uc->want_vbus = false;
++	uc->src_on = false;
++	typec_set_pwr_role(uc->port, TYPEC_SINK);
++	mutex_unlock(&uc->lock);
++	if (uc120_pd_send_or_reset(uc, PD_CTRL_PS_RDY, NULL, 0))
++		uc120_pd_set_state(uc, UC120_PD_SWAP_TO_SNK, UC120_PD_SWAP_MS);
+ }
+ 
+-static void uc120_unregister_partner(struct uc120 *uc)
++/* The other side has finished its part of the swap */
++static void uc120_pr_swap_ps_rdy(struct uc120 *uc)
+ {
+-	if (!uc->partner)
++	if (uc->pd_state == UC120_PD_SWAP_TO_SNK) {
++		uc120_vbus_release(uc);
++		uc120_swap_end(uc, true);
++		mutex_lock(&uc->lock);
++		if (uc->pd_state != UC120_PD_IDLE) {
++			uc->pd_msg_id = 0;
++			uc->pd_hard_resets = 0;
++			uc120_set_charger_icl(uc, UC120_PD_RESET_UA);
++			uc->pd_state = UC120_PD_WAIT_CAP;
++			mod_delayed_work(uc->pd_wq, &uc->pd_timer,
++					 msecs_to_jiffies(UC120_PD_WAIT_CAP_MS));
++		}
++		mutex_unlock(&uc->lock);
++		dev_info(&uc->spi->dev, "power role swap: sink\n");
+ 		return;
+-	typec_unregister_partner(uc->partner);
+-	uc->partner = NULL;
++	}
++	if (uc->pd_state != UC120_PD_SWAP_TO_SRC)
++		return;
++
++	mutex_lock(&uc->lock);
++	uc->pd_contract = false;
++	uc->vbus = false;
++	uc120_set_charger_icl(uc, 0);
++	uc120_set_pwr_src(uc, true);
++	uc->pd_source = true;
++	uc->want_vbus = true;
++	uc->src_on = true;
++	typec_set_pwr_role(uc->port, TYPEC_SOURCE);
++	typec_set_pwr_opmode(uc->port, TYPEC_PWR_MODE_USB);
++	mutex_unlock(&uc->lock);
++
++	if (uc120_vbus_on(uc)) {
++		mutex_lock(&uc->lock);
++		uc120_set_pwr_src(uc, false);
++		uc->pd_source = false;
++		uc->want_vbus = false;
++		uc->src_on = false;
++		typec_set_pwr_role(uc->port, TYPEC_SINK);
++		mutex_unlock(&uc->lock);
++		uc120_pd_hard_reset(uc);
++		return;
++	}
++	if (!uc120_pd_send_or_reset(uc, PD_CTRL_PS_RDY, NULL, 0))
++		return;
++	uc120_swap_end(uc, true);
++	mutex_lock(&uc->lock);
++	if (uc->pd_source && uc->want_vbus)
++		uc120_src_pd_start(uc, UC120_SRC_SWAP_CAPS_MS);
++	mutex_unlock(&uc->lock);
++	dev_info(&uc->spi->dev, "power role swap: source\n");
+ }
+ 
+-static void uc120_register_partner(struct uc120 *uc,
+-				   enum typec_accessory accessory)
++/* The new source of VCONN reports PS_RDY when it supplies it */
++static void uc120_vconn_swap(struct uc120 *uc)
+ {
+-	struct typec_partner_desc desc = { };
+-
+-	uc120_unregister_partner(uc);
+-	desc.accessory = accessory;
+-	uc->partner = typec_register_partner(uc->port, &desc);
+-	if (IS_ERR(uc->partner)) {
+-		dev_err(&uc->spi->dev, "partner register failed: %ld\n",
+-			PTR_ERR(uc->partner));
+-		uc->partner = NULL;
++	if (uc->reg5 & UC120_REG5_VCONN) {
++		if (uc120_pd_send_or_reset(uc, PD_CTRL_ACCEPT, NULL, 0))
++			uc->pd_vconn_swap = true;
++		return;
++	}
++	if (!uc->vconn_on &&
++	    (!uc120_can_supply(uc) || uc120_vconn_on(uc))) {
++		uc120_pd_send_or_reset(uc, PD_CTRL_REJECT, NULL, 0);
++		return;
++	}
++	mutex_lock(&uc->lock);
++	uc->want_vconn = uc->attached;
++	mutex_unlock(&uc->lock);
++	if (uc120_pd_send_or_reset(uc, PD_CTRL_ACCEPT, NULL, 0)) {
++		mutex_lock(&uc->lock);
++		if (uc->pd_state != UC120_PD_IDLE)
++			uc120_set_vconn(uc, true);
++		mutex_unlock(&uc->lock);
++		uc120_pd_send_or_reset(uc, PD_CTRL_PS_RDY, NULL, 0);
+ 	}
++	queue_work(uc->pd_wq, &uc->src_work);
+ }
+ 
+ static void uc120_apply_state(struct uc120 *uc, u8 state, u8 cur, bool reverse)
+@@ -317,12 +1478,26 @@ static void uc120_apply_state(struct uc120 *uc, u8 state, u8 cur, bool reverse)
+ 	bool sink = false;
+ 	bool dfp = false;
+ 
++	if (uc->pd_swap) {
++		if (state == UC120_STATE_DETACH_A ||
++		    state == UC120_STATE_DETACH_B)
++			uc->pd_swap_detach = true;
++		return;
++	}
++
+ 	dev_dbg(&uc->spi->dev, "CC state %u current %u reverse %u\n",
+ 		state, cur, reverse);
+ 
  	switch (state) {
  	case UC120_STATE_DETACH_A:
  	case UC120_STATE_DETACH_B:
 +		if (!uc->attached)
 +			return;
++		dev_info(&uc->spi->dev, "detached\n");
 +		uc->attached = false;
 +		uc120_pd_stop(uc);
++		uc120_set_supply(uc, false);
++		uc120_set_data_role(uc, false);
  		uc120_unregister_partner(uc);
  		if (uc->port) {
  			typec_set_pwr_role(uc->port, TYPEC_SINK);
-@@ -330,8 +874,6 @@ static void uc120_apply_state(struct uc120 *uc, u8 state, u8 cur, bool reverse)
+@@ -330,8 +1505,6 @@ static void uc120_apply_state(struct uc120 *uc, u8 state, u8 cur, bool reverse)
  			typec_set_pwr_opmode(uc->port, TYPEC_PWR_MODE_USB);
  			typec_set_orientation(uc->port, TYPEC_ORIENTATION_NONE);
  		}
@@ -892,7 +1725,7 @@ index dbeac5d05..7db974020 100644
  		uc120_set_charger_icl(uc, 0);
  		uc120_reg4_unk1(uc, true);
  		uc120_set_vconn(uc, false);
-@@ -360,10 +902,14 @@ static void uc120_apply_state(struct uc120 *uc, u8 state, u8 cur, bool reverse)
+@@ -360,10 +1533,17 @@ static void uc120_apply_state(struct uc120 *uc, u8 state, u8 cur, bool reverse)
  		uc120_set_pwr_src(uc, true);
  	}
  
@@ -902,6 +1735,9 @@ index dbeac5d05..7db974020 100644
 +		return;
 +	uc->attached = true;
 +	cancel_delayed_work(&uc->vbus_only_work);
++	dev_info(&uc->spi->dev, "attached: %s, %s\n",
++		 sink ? "source" : acc != TYPEC_ACCESSORY_NONE ? "accessory" :
++		 "device", reverse ? "reverse" : "normal");
  
 -	if (uc->last_state != state)
 -		uc120_register_partner(uc, acc);
@@ -910,7 +1746,7 @@ index dbeac5d05..7db974020 100644
  
  	if (uc->port) {
  		typec_set_pwr_role(uc->port, sink ? TYPEC_SINK : TYPEC_SOURCE);
-@@ -377,10 +923,11 @@ static void uc120_apply_state(struct uc120 *uc, u8 state, u8 cur, bool reverse)
+@@ -377,13 +1557,21 @@ static void uc120_apply_state(struct uc120 *uc, u8 state, u8 cur, bool reverse)
  
  		if (ua)
  			uc120_set_charger_icl(uc, ua);
@@ -926,14 +1762,24 @@ index dbeac5d05..7db974020 100644
  		return;
  	}
  	uc120_set_charger_icl(uc, 0);
-@@ -399,12 +946,14 @@ static void uc120_apply_current_change(struct uc120 *uc, u8 state, u8 cur_chg)
++	/* Microsoft supplies debug accessories as well, but without USB PD */
++	if (dfp || state == UC120_STATE_DEBUG) {
++		uc->src_pd = dfp;
++		uc120_set_vconn(uc, true);
++		uc120_set_supply(uc, true);
++		uc120_set_data_role(uc, true);
++	}
+ }
+ 
+ /* Ignore leftover 0xfc (state 15). Vote only a real 1.5/3 A Rp on UFP. */
+@@ -399,12 +1587,14 @@ static void uc120_apply_current_change(struct uc120 *uc, u8 state, u8 cur_chg)
  	if (uc->last_state != UC120_STATE_UFP &&
  	    uc->last_state != UC120_STATE_PWR_ACC)
  		return;
 -	ua = uc120_current_ua(cur_chg);
 -	if (ua == uc->typec_icl_ua)
 +	/* Under a PD contract the contract sets the current, not Rp */
-+	if (uc->pd_contract)
++	if (uc->pd_contract || uc->pd_source || uc->pd_swap)
  		return;
 +	ua = uc120_current_ua(cur_chg);
  	if (uc->port)
@@ -944,7 +1790,7 @@ index dbeac5d05..7db974020 100644
  	uc120_remember(uc, uc->last_state, cur_chg, uc->last_reverse);
  }
  
-@@ -442,6 +991,21 @@ static int uc120_sync(struct uc120 *uc, bool ack)
+@@ -442,6 +1632,21 @@ static int uc120_sync(struct uc120 *uc, bool ack)
  		uc120_apply_current_change(uc, state, cur_chg);
  	}
  
@@ -966,7 +1812,7 @@ index dbeac5d05..7db974020 100644
  	/* Ice5Lp2k ISR always ACKs register 2 with 0xFF after the read. */
  	if (ack)
  		return uc120_write8(uc, UC120_REG_2, ackval);
-@@ -480,12 +1044,35 @@ static irqreturn_t uc120_irq_thread(int irq, void *data)
+@@ -480,12 +1685,40 @@ static irqreturn_t uc120_irq_thread(int irq, void *data)
  	return IRQ_HANDLED;
  }
  
@@ -993,19 +1839,28 @@ index dbeac5d05..7db974020 100644
 +
  static void uc120_pmic2_detach(struct uc120 *uc)
  {
+-	uc->reg5 &= ~UC120_REG5_VBUS;
 +	cancel_delayed_work(&uc->vbus_only_work);
++	if (uc->attached)
++		dev_info(&uc->spi->dev, "detached\n");
 +	uc->attached = false;
 +	uc->vbus = false;
 +	uc120_pd_stop(uc);
- 	uc->reg5 &= ~UC120_REG5_VBUS;
++	uc120_set_supply(uc, false);
++	uc120_set_data_role(uc, false);
++	uc->reg5 &= ~(UC120_REG5_VBUS | UC120_REG5_VCONN);
  	uc120_write8(uc, UC120_REG_5, uc->reg5);
 -	cancel_delayed_work(&uc->pd_en_work);
 -	uc120_pd_enable(uc, false);
++	uc120_reg4_unk1(uc, true);
  	uc120_remember(uc, UC120_STATE_DETACH_A, 0, false);
  	uc120_unregister_partner(uc);
  	if (uc->port) {
-@@ -498,29 +1085,14 @@ static void uc120_pmic2_detach(struct uc120 *uc)
- 	uc120_reg4_unk1(uc, true);
+@@ -495,32 +1728,16 @@ static void uc120_pmic2_detach(struct uc120 *uc)
+ 		typec_set_orientation(uc->port, TYPEC_ORIENTATION_NONE);
+ 	}
+ 	uc120_set_charger_icl(uc, 0);
+-	uc120_reg4_unk1(uc, true);
  }
  
 -/* Pmic1/2 follow charger PRESENT (src-det), not INPUT_STS. */
@@ -1038,11 +1893,18 @@ index dbeac5d05..7db974020 100644
  
  	if (!psy && uc->usb_psy_name) {
  		psy = power_supply_get_by_name(uc->usb_psy_name);
-@@ -532,24 +1104,20 @@ static void uc120_vbus_from_psy(struct uc120 *uc)
+@@ -532,24 +1749,40 @@ static void uc120_vbus_from_psy(struct uc120 *uc)
  	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_PRESENT, &val))
  		return;
  
 -	/* Register 5 reads as 0; write the cached value (Pmic1 bit 6). */
++	/* Our own VBUS says nothing about the connection */
++	if (uc->vbus_own) {
++		if (!!(uc->reg5 & UC120_REG5_VBUS) != !!val.intval)
++			uc120_reg5_update(uc, UC120_REG5_VBUS, val.intval);
++		return;
++	}
++
 +	/* Write the cached value (Pmic1 bit 6). */
  	if (val.intval) {
 -		cancel_delayed_work(&uc->vbus_off_work);
@@ -1058,19 +1920,41 @@ index dbeac5d05..7db974020 100644
  	}
  
 -	if (!(uc->reg5 & UC120_REG5_VBUS))
--		return;
++	if (uc->vbus && uc->want_vbus) {
++		/*
++		 * A device that supplied VBUS itself has stopped to do so, but
++		 * the CC lines did not report a detach: supply it from here.
++		 */
++		uc->vbus = false;
++		uc->src_on = false;
++		uc120_reg5_update(uc, UC120_REG5_VBUS, false);
++		queue_work(uc->pd_wq, &uc->src_work);
+ 		return;
 -	/* Brief PRESENT=0 (APSD) must not drop FPGA Rd. */
 -	delay = (uc->last_state == UC120_STATE_UFP ||
 -		 uc->last_state == UC120_STATE_PWR_ACC ||
 -		 uc->typec_icl_ua) ? 500 : UC120_CC_DEBOUNCE_MS;
 -	mod_delayed_work(system_dfl_wq, &uc->vbus_off_work,
 -			 msecs_to_jiffies(delay));
++	}
 +	if (uc->vbus)
 +		uc120_pmic2_detach(uc);
++	else if (uc->reg5 & UC120_REG5_VBUS)
++		uc120_reg5_update(uc, UC120_REG5_VBUS, false);
  }
  
  static int uc120_psy_notifier(struct notifier_block *nb, unsigned long event,
-@@ -617,6 +1185,7 @@ static int uc120_calibrate(struct uc120 *uc)
+@@ -561,6 +1794,9 @@ static int uc120_psy_notifier(struct notifier_block *nb, unsigned long event,
+ 	if (event != PSY_EVENT_PROP_CHANGED || !psy || !psy->desc ||
+ 	    !psy->desc->name || !uc->usb_psy_name)
+ 		return NOTIFY_DONE;
++	/* The charger or the fuel gauge has appeared after a device */
++	if (READ_ONCE(uc->want_vbus) && !READ_ONCE(uc->src_on))
++		queue_work(uc->pd_wq, &uc->src_work);
+ 	if (strcmp(psy->desc->name, uc->usb_psy_name))
+ 		return NOTIFY_DONE;
+ 
+@@ -617,6 +1853,7 @@ static int uc120_calibrate(struct uc120 *uc)
  
  static int uc120_hw_init(struct uc120 *uc)
  {
@@ -1078,7 +1962,7 @@ index dbeac5d05..7db974020 100644
  	int ret;
  
  	/* Ice5Lp2k D0: cached Register4 |= 6, Register5 = 0x88, Register13 = (x & 0xFC) | 2. */
-@@ -632,6 +1201,23 @@ static int uc120_hw_init(struct uc120 *uc)
+@@ -632,6 +1869,23 @@ static int uc120_hw_init(struct uc120 *uc)
  	if (ret)
  		return ret;
  
@@ -1102,7 +1986,27 @@ index dbeac5d05..7db974020 100644
  	ret = uc120_calibrate(uc);
  	if (ret)
  		return ret;
-@@ -683,8 +1269,27 @@ static int uc120_probe(struct spi_device *spi)
+@@ -667,6 +1921,19 @@ static int uc120_irq_enable(struct uc120 *uc)
+ 	return uc120_sync(uc, true);
+ }
+ 
++/* Switch VBUS off for good */
++static void uc120_src_shutdown(struct uc120 *uc)
++{
++	mutex_lock(&uc->lock);
++	uc->want_host = false;
++	uc->want_vbus = false;
++	uc->want_vconn = false;
++	mutex_unlock(&uc->lock);
++	queue_work(uc->pd_wq, &uc->src_work);
++	flush_work(&uc->src_work);
++	cancel_delayed_work_sync(&uc->src_check_work);
++}
++
+ static int uc120_probe(struct spi_device *spi)
+ {
+ 	struct device *dev = &spi->dev;
+@@ -683,10 +1950,46 @@ static int uc120_probe(struct spi_device *spi)
  
  	uc->spi = spi;
  	mutex_init(&uc->lock);
@@ -1129,32 +2033,81 @@ index dbeac5d05..7db974020 100644
 +	if (!uc->pd_wq)
 +		return -ENOMEM;
 +	INIT_DELAYED_WORK(&uc->vbus_only_work, uc120_vbus_only_work);
++	INIT_WORK(&uc->src_work, uc120_src_work);
++	INIT_DELAYED_WORK(&uc->src_check_work, uc120_src_check_work);
  	spi_set_drvdata(spi, uc);
  
++	uc->vbus_reg = devm_regulator_get_optional(dev, "vbus");
++	if (IS_ERR(uc->vbus_reg)) {
++		if (PTR_ERR(uc->vbus_reg) != -ENODEV)
++			return dev_err_probe(dev, PTR_ERR(uc->vbus_reg),
++					     "failed to get the VBUS supply\n");
++		uc->vbus_reg = NULL;
++	}
++	uc->vconn_reg = devm_regulator_get_optional(dev, "vconn");
++	if (IS_ERR(uc->vconn_reg)) {
++		if (PTR_ERR(uc->vconn_reg) != -ENODEV)
++			return dev_err_probe(dev, PTR_ERR(uc->vconn_reg),
++					     "failed to get the VCONN supply\n");
++		uc->vconn_reg = NULL;
++	}
++
  	device_property_read_string(dev, "usb-psy-name", &uc->usb_psy_name);
-@@ -752,8 +1357,8 @@ static int uc120_probe(struct spi_device *spi)
+ 	uc->orient_gpio = devm_gpiod_get_optional(dev, "orientation",
+ 						  GPIOD_OUT_LOW);
+@@ -697,6 +2000,14 @@ static int uc120_probe(struct spi_device *spi)
+ 	if (!connector)
+ 		return -ENODEV;
+ 
++	uc->role_sw = fwnode_usb_role_switch_get(connector);
++	if (IS_ERR(uc->role_sw)) {
++		ret = dev_err_probe(dev, PTR_ERR(uc->role_sw),
++				    "failed to get the USB role switch\n");
++		uc->role_sw = NULL;
++		goto err_put;
++	}
++
+ 	ret = typec_get_fw_cap(&uc->cap, connector);
+ 	if (ret)
+ 		goto err_put;
+@@ -752,10 +2063,12 @@ static int uc120_probe(struct spi_device *spi)
  	return 0;
  
  err_port:
 -	cancel_delayed_work_sync(&uc->pd_en_work);
 -	cancel_delayed_work_sync(&uc->vbus_off_work);
 +	cancel_delayed_work_sync(&uc->vbus_only_work);
++	uc120_src_shutdown(uc);
 +	uc120_pd_cancel_sync(uc);
  	typec_unregister_port(uc->port);
  err_put:
++	usb_role_switch_put(uc->role_sw);
  	fwnode_handle_put(connector);
-@@ -764,8 +1369,8 @@ static void uc120_remove(struct spi_device *spi)
+ 	return ret;
+ }
+@@ -764,15 +2077,19 @@ static void uc120_remove(struct spi_device *spi)
  {
  	struct uc120 *uc = spi_get_drvdata(spi);
  
 -	cancel_delayed_work_sync(&uc->pd_en_work);
 -	cancel_delayed_work_sync(&uc->vbus_off_work);
 +	cancel_delayed_work_sync(&uc->vbus_only_work);
-+	uc120_pd_cancel_sync(uc);
  	mutex_lock(&uc->lock);
  	uc->reg4 &= ~UC120_REG4_IRQ_EN;
  	uc120_write8(uc, UC120_REG_4, uc->reg4);
-@@ -783,9 +1388,17 @@ static const struct of_device_id uc120_of_match[] = {
++	mutex_unlock(&uc->lock);
++	uc120_src_shutdown(uc);
++	uc120_pd_cancel_sync(uc);
++	mutex_lock(&uc->lock);
+ 	uc120_set_charger_icl(uc, 0);
+ 	uc120_unregister_partner(uc);
+ 	mutex_unlock(&uc->lock);
+ 	typec_unregister_port(uc->port);
++	usb_role_switch_put(uc->role_sw);
+ 	if (uc->usb_psy)
+ 		power_supply_put(uc->usb_psy);
+ }
+@@ -783,9 +2100,17 @@ static const struct of_device_id uc120_of_match[] = {
  };
  MODULE_DEVICE_TABLE(of, uc120_of_match);
  

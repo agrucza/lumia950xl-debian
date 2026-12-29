@@ -33,18 +33,45 @@ RPM vote as its parent, assign 19.2 MHz and let the USB controller and
 the UC120 both use it, so that neither turns the output off while the
 other needs it.
 
+Host mode: the 5 V boost of the PMI8994 supplies VCONN and, through
+PMI8994 GPIO 5 (TYPEC_VBUS_EN), VBUS. Windows waits 100 ms after each of
+them. Let the UC120 select the role of the USB controller and give the
+USB2 PHY the tuning value Windows writes in host mode.
+
 Needs SPMI_PMIC_CLKDIV=y, because the USB controller probes before
 modules are available, and the clk-spmi-pmic-div change that allows
 naming the outputs.
 ---
- .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  | 90 ++++++++++++++++++-
- 1 file changed, 88 insertions(+), 2 deletions(-)
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  | 134 +++++++++++++++++-
+ 1 file changed, 132 insertions(+), 2 deletions(-)
 
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
-index a3e8d0066..78ce4ee99 100644
+index a3e8d0066..9c27ba8bf 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
 +++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
-@@ -681,6 +681,22 @@ vreg_lpddr_1p1: fan53526a@6c {
+@@ -99,6 +99,21 @@ wcn_pmu: power-sequencer {
+ 	 * 3.10 bt_vreg / wlan_vreg share PM8994 GPIO 9
+ 	 * (WLAN_LDO_3V_CTRL). QCA6174 chip enable is TLMM 113.
+ 	 */
++	/*
++	 * Switches the 5 V boost of the PMI8994 to the USB-C connector.
++	 * Windows waits 100 ms after each of the two.
++	 */
++	typec_vbus: typec-vbus {
++		compatible = "regulator-fixed";
++		regulator-name = "typec-vbus";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++		gpio = <&pmi8994_gpios 5 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		vin-supply = <&pmi8994_boost>;
++		startup-delay-us = <100000>;
++	};
++
+ 	wlan_vreg: wlan-vreg {
+ 		compatible = "regulator-fixed";
+ 		regulator-name = "wlan-vreg";
+@@ -681,6 +696,22 @@ vreg_lpddr_1p1: fan53526a@6c {
  &blsp2_spi4 {
  	status = "okay";
  
@@ -67,7 +94,7 @@ index a3e8d0066..78ce4ee99 100644
  	/*
  	 * Lattice UC120 (iCE5LP2K, ACPI MSHW1006). Do not bind
  	 * lattice,ice40-fpga-mgr (holds CRESET_B) or ice40-hcd.
-@@ -688,9 +704,15 @@ &blsp2_spi4 {
+@@ -688,13 +719,21 @@ &blsp2_spi4 {
  	uc120: typec@0 {
  		compatible = "lattice,uc120";
  		reg = <0>;
@@ -84,7 +111,26 @@ index a3e8d0066..78ce4ee99 100644
  		pinctrl-names = "default";
  		pinctrl-0 = <&uc120_int_default>;
  		usb-psy-name = "qcom-smbchg-usb";
-@@ -719,6 +741,28 @@ qca6174_bt: bluetooth {
+ 		orientation-gpios = <&pmi8994_gpios 8 GPIO_ACTIVE_HIGH>;
++		vbus-supply = <&typec_vbus>;
++		vconn-supply = <&pmi8994_boost>;
+ 
+ 		connector {
+ 			compatible = "usb-c-connector";
+@@ -703,6 +742,12 @@ connector {
+ 			try-power-role = "sink";
+ 			data-role = "dual";
+ 			typec-power-opmode = "default";
++
++			port {
++				typec_hs_out: endpoint {
++					remote-endpoint = <&usb3_role_switch_in>;
++				};
++			};
+ 		};
+ 	};
+ };
+@@ -719,6 +764,28 @@ qca6174_bt: bluetooth {
  	};
  };
  
@@ -113,7 +159,7 @@ index a3e8d0066..78ce4ee99 100644
  
  &pm8994_gpios {
  	gpio-line-names =
-@@ -933,7 +977,7 @@ &usb3 {
+@@ -933,7 +1000,7 @@ &usb3 {
  		 <&gcc GCC_USB30_SLEEP_CLK>,
  		 <&gcc GCC_USB30_MOCK_UTMI_CLK>,
  		 <&rpmcc RPM_SMD_LN_BB_CLK>,
@@ -122,7 +168,56 @@ index a3e8d0066..78ce4ee99 100644
  	clock-names = "core", "iface", "sleep", "mock_utmi", "xo", "div3";
  	pinctrl-names = "default";
  	pinctrl-0 = <&divclk3_usb_default>;
-@@ -1522,6 +1566,48 @@ hall_back_default: hall-back-default-state {
+@@ -943,6 +1010,12 @@ &usb3 {
+ 
+ 	/* Device-mode USB2 PHY tuning; also enables the PHY init in the glue */
+ 	qcom,hsphy-init = <0x00d1d9a4>;
++	/*
++	 * Host mode: the value Windows writes for it (QcXhciFilter8994.sys, not
++	 * overridden by the ACPI tables). With the device value above, hubs fail
++	 * with -EPROTO (found on the Lumia 950 by linux-talkman).
++	 */
++	qcom,hsphy-host-init = <0x00d191a7>;
+ 
+ 	/*
+ 	 * VBUS detection comes from the charger. Without it the glue keeps
+@@ -954,6 +1027,10 @@ &usb3 {
+ };
+ 
+ &usb3_dwc3 {
++	/* The Type-C controller selects the role; a phone without cable is a device */
++	dr_mode = "otg";
++	usb-role-switch;
++	role-switch-default-mode = "peripheral";
+ 	usb-psy-name = "qcom-smbchg-usb";
+ 
+ 	/*
+@@ -962,6 +1039,12 @@ &usb3_dwc3 {
+ 	 * e.g. on a TCP retransmit). Do not advertise LPM in gadget mode.
+ 	 */
+ 	snps,usb2-gadget-lpm-disable;
++
++	port {
++		usb3_role_switch_in: endpoint {
++			remote-endpoint = <&typec_hs_out>;
++		};
++	};
+ };
+ 
+ &pmi8994_gpios {
+@@ -1300,6 +1383,11 @@ vreg_s1b_1p0: s1 {
+ 
+ 		/* S2 & S3 - VDD_GFX */
+ 
++		/* 5 V for VBUS (through typec_vbus) and VCONN */
++		pmi8994_boost: boost {
++			regulator-enable-ramp-delay = <100000>;
++		};
++
+ 		vph_pwr_bbyp: boost-bypass {
+ 			regulator-min-microvolt = <3300000>;
+ 			regulator-max-microvolt = <3300000>;
+@@ -1522,6 +1610,48 @@ hall_back_default: hall-back-default-state {
  		bias-disable;
  	};
  

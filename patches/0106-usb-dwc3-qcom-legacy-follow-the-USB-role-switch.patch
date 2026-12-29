@@ -1,0 +1,273 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Tue, 29 Dec 2026 21:17:57 +0000
+Subject: [PATCH] usb: dwc3: qcom-legacy: follow the USB role switch
+
+The glue driver only knew the role from the charger's extcon cables. With
+a Type-C controller the role comes through the role switch of the dwc3
+core, and a hub that supplies the phone looks like a charger although the
+phone is the host.
+
+Pass the glue_ops of the core as platform data of the child device, and
+act on pre_set_role: in host mode use the host tuning of the Synopsys USB2
+PHY (new property qcom,hsphy-host-init) and no VBUS override, whatever the
+charger reports. Windows writes 0x00d191a7 there (QcXhciFilter8994.sys).
+With the device tuning, hubs failed with -EPROTO on the Lumia 950
+(linux-talkman).
+
+A host needs L2 before a system suspend, just like a connected gadget.
+
+As the Windows driver, reset the USB2 and USB3 PHYs while the core is held
+in reset on the way to host mode, and switch the clock gating of the core
+off there. A USB stick, which pulls D+ up late, worked without that; a
+keyboard with its own battery was not noticed.
+---
+ drivers/usb/dwc3/core.c             |   6 +-
+ drivers/usb/dwc3/core.h             |   2 +
+ drivers/usb/dwc3/dwc3-qcom-legacy.c | 130 +++++++++++++++++++++++++---
+ 3 files changed, 126 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
+index 5a5031679..94685906a 100644
+--- a/drivers/usb/dwc3/core.c
++++ b/drivers/usb/dwc3/core.c
+@@ -220,6 +220,9 @@ static void __dwc3_set_mode(struct work_struct *work)
+ 		reg |= DWC3_GCTL_CORESOFTRESET;
+ 		dwc3_writel(dwc, DWC3_GCTL, reg);
+ 
++		if (dwc->glue_ops && dwc->glue_ops->role_reset)
++			dwc->glue_ops->role_reset(dwc, desired_dr_role);
++
+ 		/*
+ 		 * Wait for internal clocks to synchronized. DWC_usb31 and
+ 		 * DWC_usb32 may need at least 50ms (less for DWC_usb3). To
+@@ -2465,7 +2468,8 @@ static int dwc3_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	dwc->dev = &pdev->dev;
+-	dwc->glue_ops = NULL;
++	/* A glue driver with its own device passes these as platform data */
++	dwc->glue_ops = dev_get_platdata(&pdev->dev);
+ 
+ 	probe_data.dwc = dwc;
+ 	probe_data.res = res;
+diff --git a/drivers/usb/dwc3/core.h b/drivers/usb/dwc3/core.h
+index 608daeb7e..906698f9c 100644
+--- a/drivers/usb/dwc3/core.h
++++ b/drivers/usb/dwc3/core.h
+@@ -995,10 +995,12 @@ struct dwc3_scratchpad_array {
+  *				need to be passed on to glue layer
+  * @pre_set_role: Notify glue of role switch notifications
+  * @pre_run_stop: Notify run stop enable/disable information to glue
++ * @role_reset: Set up the PHYs for a role while the core is held in reset
+  */
+ struct dwc3_glue_ops {
+ 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
+ 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
++	void	(*role_reset)(struct dwc3 *dwc, u32 prtcap);
+ };
+ 
+ /**
+diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+index 276d78e2a..b26406c52 100644
+--- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
++++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
+@@ -24,6 +24,7 @@
+ #include <linux/usb.h>
+ #include <linux/delay.h>
+ #include "core.h"
++#include "io.h"
+ 
+ /* USB QSCRATCH Hardware registers */
+ #define QSCRATCH_HS_PHY_CTRL			0x10
+@@ -126,6 +127,12 @@ struct dwc3_qcom {
+ 
+ 	enum usb_dr_mode	mode;
+ 	bool			snps_hsphy;
++	u32			hsphy_init;
++	u32			hsphy_host_init;
++	/* Role set through the USB role switch */
++	spinlock_t		role_lock;
++	bool			host_role;
++	bool			vbus;
+ 	bool			is_suspended;
+ 	bool			pm_suspended;
+ 	struct icc_path		*icc_path_ddr;
+@@ -211,6 +218,17 @@ static void dwc3_qcom_csr_wake(struct dwc3_qcom *qcom, void __iomem *csr)
+ 	dwc3_qcom_csr_dump(qcom, csr, "after");
+ }
+ 
++static void dwc3_qcom_hsphy_tune(struct dwc3_qcom *qcom, u32 init_seq)
++{
++	u32 val;
++
++	val = readl(qcom->qscratch_base + QSCRATCH_PARAMETER_OVERRIDE_X);
++	val &= ~HSPHY_PARAM_MASK;
++	val |= init_seq & HSPHY_PARAM_MASK;
++	writel(val, qcom->qscratch_base + QSCRATCH_PARAMETER_OVERRIDE_X);
++	readl(qcom->qscratch_base + QSCRATCH_PARAMETER_OVERRIDE_X);
++}
++
+ /* Downstream phy-msm-hsusb.c msm_hsphy_init() + resume, device mode */
+ static void dwc3_qcom_snps_hsphy_init(struct dwc3_qcom *qcom, u32 init_seq)
+ {
+@@ -234,25 +252,108 @@ static void dwc3_qcom_snps_hsphy_init(struct dwc3_qcom *qcom, u32 init_seq)
+ 	       HSPHY_COMMON_CLKCORE;
+ 	writel(val, base + QSCRATCH_HS_PHY_CTRL_COMMON);
+ 
+-	val = readl(base + QSCRATCH_PARAMETER_OVERRIDE_X);
+-	val &= ~HSPHY_PARAM_MASK;
+-	val |= init_seq & HSPHY_PARAM_MASK;
+-	writel(val, base + QSCRATCH_PARAMETER_OVERRIDE_X);
+-	readl(base + QSCRATCH_PARAMETER_OVERRIDE_X);
++	dwc3_qcom_hsphy_tune(qcom, init_seq);
+ 
+ 	dev_info(qcom->dev, "SNPS HS PHY init 0x%08x, HS_PHY_CTRL 0x%08x, COMMON 0x%08x\n",
+ 		 init_seq, readl(base + QSCRATCH_HS_PHY_CTRL),
+ 		 readl(base + QSCRATCH_HS_PHY_CTRL_COMMON));
+ }
+ 
++/*
++ * The role switch of the core changes the role. As the downstream driver does
++ * for host mode: use the host tuning of the PHY and no VBUS override. In
++ * device mode the override follows the cable.
++ */
++static void dwc3_qcom_pre_set_role(struct dwc3 *dwc, enum usb_role role)
++{
++	struct dwc3_qcom *qcom = dev_get_drvdata(dwc->dev->parent);
++	bool host = role == USB_ROLE_HOST;
++	unsigned long flags;
++
++	if (pm_runtime_resume_and_get(qcom->dev) < 0)
++		return;
++
++	spin_lock_irqsave(&qcom->role_lock, flags);
++	if (qcom->host_role != host) {
++		qcom->host_role = host;
++		if (qcom->snps_hsphy)
++			dwc3_qcom_hsphy_tune(qcom, host ?
++					     qcom->hsphy_host_init :
++					     qcom->hsphy_init);
++		dwc3_qcom_vbus_override_enable(qcom, !host && qcom->vbus);
++		qcom->mode = host ? USB_DR_MODE_HOST : USB_DR_MODE_PERIPHERAL;
++	}
++	spin_unlock_irqrestore(&qcom->role_lock, flags);
++
++	pm_runtime_put(qcom->dev);
++}
++
++/*
++ * As the Windows host driver (QcXhciFilter8994.sys) while GCTL holds the core
++ * in reset: reset both PHYs and, for host mode, switch the clock gating of the
++ * core off. Without the PHY reset, a device that pulls D+ up already before
++ * the controller is a host may stay unnoticed.
++ */
++static void dwc3_qcom_role_reset(struct dwc3 *dwc, u32 prtcap)
++{
++	struct dwc3_qcom *qcom = dev_get_drvdata(dwc->dev->parent);
++	bool host = prtcap == DWC3_GCTL_PRTCAP_HOST;
++	u32 reg;
++
++	if (!qcom->snps_hsphy)
++		return;
++
++	if (host) {
++		reg = dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0));
++		dwc3_writel(dwc, DWC3_GUSB2PHYCFG(0),
++			    reg | DWC3_GUSB2PHYCFG_PHYSOFTRST);
++		reg = dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0));
++		dwc3_writel(dwc, DWC3_GUSB3PIPECTL(0),
++			    reg | DWC3_GUSB3PIPECTL_PHYSOFTRST);
++		usleep_range(1000, 2000);
++
++		reg = dwc3_readl(dwc, DWC3_GUSB2PHYCFG(0));
++		dwc3_writel(dwc, DWC3_GUSB2PHYCFG(0),
++			    reg & ~DWC3_GUSB2PHYCFG_PHYSOFTRST);
++		reg = dwc3_readl(dwc, DWC3_GUSB3PIPECTL(0));
++		dwc3_writel(dwc, DWC3_GUSB3PIPECTL(0),
++			    reg & ~DWC3_GUSB3PIPECTL_PHYSOFTRST);
++		usleep_range(1000, 2000);
++	}
++
++	reg = dwc3_readl(dwc, DWC3_GCTL);
++	if (host)
++		reg |= DWC3_GCTL_DSBLCLKGTNG;
++	else
++		reg &= ~DWC3_GCTL_DSBLCLKGTNG;
++	dwc3_writel(dwc, DWC3_GCTL, reg);
++}
++
++static struct dwc3_glue_ops dwc3_qcom_legacy_glue_ops = {
++	.pre_set_role = dwc3_qcom_pre_set_role,
++	.role_reset = dwc3_qcom_role_reset,
++};
++
++static const struct of_dev_auxdata dwc3_qcom_auxdata[] = {
++	OF_DEV_AUXDATA("snps,dwc3", 0, NULL, &dwc3_qcom_legacy_glue_ops),
++	{ }
++};
++
+ static int dwc3_qcom_vbus_notifier(struct notifier_block *nb,
+ 				   unsigned long event, void *ptr)
+ {
+ 	struct dwc3_qcom *qcom = container_of(nb, struct dwc3_qcom, vbus_nb);
+-
+-	/* enable vbus override for device mode */
+-	dwc3_qcom_vbus_override_enable(qcom, event);
+-	qcom->mode = event ? USB_DR_MODE_PERIPHERAL : USB_DR_MODE_HOST;
++	unsigned long flags;
++
++	spin_lock_irqsave(&qcom->role_lock, flags);
++	qcom->vbus = event;
++	/* A device that supplies the phone does not change the host role */
++	if (!qcom->host_role) {
++		/* enable vbus override for device mode */
++		dwc3_qcom_vbus_override_enable(qcom, event);
++		qcom->mode = event ? USB_DR_MODE_PERIPHERAL : USB_DR_MODE_HOST;
++	}
++	spin_unlock_irqrestore(&qcom->role_lock, flags);
+ 
+ 	return NOTIFY_DONE;
+ }
+@@ -847,7 +948,7 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
+ 		return -ENODEV;
+ 	}
+ 
+-	ret = of_platform_populate(np, NULL, NULL, dev);
++	ret = of_platform_populate(np, NULL, dwc3_qcom_auxdata, dev);
+ 	if (ret) {
+ 		dev_err(dev, "failed to register dwc3 core - %d\n", ret);
+ 		return ret;
+@@ -878,6 +979,8 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, qcom);
+ 	qcom->dev = &pdev->dev;
++	spin_lock_init(&qcom->role_lock);
++	qcom->vbus = true;
+ 
+ 	qcom->resets = devm_reset_control_array_get_optional_exclusive(dev);
+ 	if (IS_ERR(qcom->resets)) {
+@@ -934,6 +1037,10 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
+ 			struct resource *res;
+ 
+ 			qcom->snps_hsphy = true;
++			qcom->hsphy_init = hsphy_init;
++			qcom->hsphy_host_init = hsphy_init;
++			device_property_read_u32(dev, "qcom,hsphy-host-init",
++						 &qcom->hsphy_host_init);
+ 
+ 			/*
+ 			 * Optional third reg: TCSR primary USB port select.
+@@ -1070,7 +1177,8 @@ static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
+ 	 * without VBUS (charger extcon) there is nothing to wait for.
+ 	 */
+ 	if (of_machine_is_compatible("qcom,msm8994") &&
+-	    (!qcom->edev || extcon_get_state(qcom->edev, EXTCON_USB) != 0)) {
++	    (!qcom->edev || qcom->host_role ||
++	     extcon_get_state(qcom->edev, EXTCON_USB) != 0)) {
+ 		for (i = 0; i < qcom->num_ports; i++) {
+ 			val = readl(qcom->qscratch_base +
+ 				    pwr_evnt_irq_stat_reg[i]);
+-- 
+2.43.0
+
