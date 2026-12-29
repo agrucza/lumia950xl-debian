@@ -1,7 +1,7 @@
-From 39a35c817d5da4bf4b4d14d8f18deb58768eac7b Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: agrucza <a.grucza@gmx.net>
 Date: Mon, 28 Dec 2026 19:14:28 +0000
-Subject: [PATCH 27/33] power: supply: qcom-pmi8994-fg: fresh telemetry and
+Subject: [PATCH] power: supply: qcom-pmi8994-fg: fresh telemetry and
  charge_now
 
 Combines these earlier patches of this series:
@@ -29,15 +29,81 @@ battery SOC in SRAM (BATTERY_SOC_REG, 0x56c offset 1, 0xffffff =
 100 %) as capacity * soc / 0xffffff. Report the same value in uAh as
 CHARGE_NOW. One step is about 0.2 uAh, and the gauge keeps tracking
 it while the phone sleeps.
----
- drivers/power/supply/qcom-pmi8994-fg.c | 55 +++++++++++++++++---------
- 1 file changed, 36 insertions(+), 19 deletions(-)
 
+* power: supply: qcom-pmi8994-fg: learn the real capacity
+
+CHARGE_FULL was missing, and CHARGE_NOW assumed a new battery. As the
+3.10 QPNP FG driver does, measure the charge that goes into the battery
+from at most 15 % up to full and keep the result in gauge SRAM. One
+charge changes the learned value by at most +0.5 % or -10 %; the measured
+value itself is logged. Like that driver on MSM8994, do not feed the
+result back into the gauge.
+
+Also use the resistance values for charging of the battery profile, with
+the values and the threshold from the profile file on the phone. The
+normal values are taken from the profile and not read back from SRAM.
+---
+ .../power/supply/qcom,pmi8994-fg.yaml         |  15 +
+ .../msm8994-msft-lumia-octagon-cityman.dts    |   5 +
+ drivers/power/supply/qcom-pmi8994-fg.c        | 433 ++++++++++++++++--
+ 3 files changed, 424 insertions(+), 29 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml b/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml
+index 48ff8ac99..62a05dad2 100644
+--- a/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml
++++ b/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml
+@@ -73,6 +73,21 @@ properties:
+   qcom,resume-soc:
+     $ref: /schemas/types.yaml#/definitions/uint32
+ 
++  qcom,chg-rs-to-rslow:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: Ratio Rs to Rslow while charging, in millionths
++  qcom,chg-rslow-comp-c1:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: First Rslow coefficient while charging, in millionths
++  qcom,chg-rslow-comp-c2:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: Second Rslow coefficient while charging, in millionths
++  qcom,chg-rslow-comp-thr:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    maximum: 255
++    description:
++      Battery level above which these values apply, 255 is 100 %
++
+   monitored-battery: true
+ 
+ required:
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+index 69883c97e..7bb3f8961 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+@@ -108,6 +108,11 @@ &pmi8994_smbchg {
+ &pmi8994_fg {
+ 	monitored-battery = <&battery>;
+ 	qcom,battery-type = "microsoft_bvt4d_3340mah";
++	/* BATTERY.PROVISION: rs_to_rslow 904, C1 3124, C2 4338, threshold 641 */
++	qcom,chg-rs-to-rslow = <904000>;
++	qcom,chg-rslow-comp-c1 = <3124000>;
++	qcom,chg-rslow-comp-c2 = <4338000>;
++	qcom,chg-rslow-comp-thr = <0xa3>;
+ 	qcom,fg-profile-data = [
+ 		F2 83 90 7D AC 81 23 7C
+ 		64 83 55 74 27 89 0D 94
 diff --git a/drivers/power/supply/qcom-pmi8994-fg.c b/drivers/power/supply/qcom-pmi8994-fg.c
-index f5a14b05d..379aa8c48 100644
+index f5a14b05d..a300e674e 100644
 --- a/drivers/power/supply/qcom-pmi8994-fg.c
 +++ b/drivers/power/supply/qcom-pmi8994-fg.c
-@@ -58,6 +58,13 @@
+@@ -10,6 +10,8 @@
+ #include <linux/cleanup.h>
+ #include <linux/delay.h>
+ #include <linux/kernel.h>
++#include <linux/ktime.h>
++#include <linux/math64.h>
+ #include <linux/module.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+@@ -58,6 +60,13 @@
  #define VOLTAGE_OFF			1
  #define CURRENT_OFF			3
  #define BATT_ID_ADDR			0x594
@@ -51,7 +117,66 @@ index f5a14b05d..379aa8c48 100644
  #define BATT_ID_OFF			1
  #define BATT_ID_INFO_OFF		3
  #define BATT_PROFILE_OFFSET		0x4c0
-@@ -441,6 +448,27 @@ static int fg_current_ua(struct pmi8994_fg *fg, int *ua)
+@@ -82,6 +91,34 @@
+ #define PATCH_NEG_CURRENT_BIT		BIT(3)
+ #define BATT_IDED			BIT(3)
+ #define FG_PROFILE_LEN			128
++
++/* Capacity learning, as in the 3.10 QPNP FG driver */
++#define CPRED_VOLTAGE_ADDR		0x540
++#define I_FILTERED_ADDR			0x584
++#define CBITS_INPUT_FILTER_ADDR		0x4b4
++#define IBATTF_TAU_MASK			GENMASK(5, 3)
++#define IBATTF_TAU_99_S			(6 << 3)
++#define LEARNED_CAP_ADDR		0x5e4
++#define CL_INTERVAL_MS			30000
++#define CL_CYCLE_MS			1470
++#define CL_CONVERSION_FACTOR		64198531LL
++#define CL_MAX_START_SOC		15
++#define CL_MIN_TEMP_DECIDEGC		150
++#define CL_MAX_TEMP_DECIDEGC		450
++#define CL_MAX_VOLT_DIFF_UV		40000
++#define CL_MAX_INCREMENT_DECIPCT	5
++#define CL_MAX_DECREMENT_DECIPCT	100
++
++/* Resistance correction near the end of a charge, same driver */
++#define RS_TO_RSLOW_ADDR		0x514
++#define RS_TO_RSLOW_OFF			2
++#define RSLOW_COMP_ADDR			0x528
++#define RSLOW_THRESH_ADDR		0x52c
++#define RSLOW_CFG_ADDR			0x538
++#define RSLOW_CFG_OFF			2
++#define RSLOW_CFG_MASK			GENMASK(5, 2)
++#define RSLOW_CFG_CHARGE		(BIT(2) | BIT(3))
++#define RSLOW_THRESH_FULL		0xff
+ #define PROFILE_COMPARE_LEN		32
+ 
+ #define LSB_16B_NUM			152587
+@@ -131,6 +168,23 @@ struct pmi8994_fg {
+ 	bool telem_valid;
+ 	bool memif_held;
+ 	struct work_struct sram_work;
++	struct delayed_work charge_work;
++
++	bool profile_kept;
++	u8 profile[FG_PROFILE_LEN];
++	bool has_profile;
++
++	int learned_cap_uah;
++	bool learning;
++	s64 learning_uah;
++	ktime_t learning_time;
++
++	bool has_rslow;
++	bool rslow_active;
++	u32 rslow_rs;
++	u32 rslow_c1;
++	u32 rslow_c2;
++	u32 rslow_thr;
+ };
+ 
+ static int fg_read(struct pmi8994_fg *fg, u16 addr, u8 *val, int len)
+@@ -441,6 +495,38 @@ static int fg_current_ua(struct pmi8994_fg *fg, int *ua)
  	return 0;
  }
  
@@ -59,27 +184,63 @@ index f5a14b05d..379aa8c48 100644
 + * Remaining charge as the 3.10 QPNP FG driver derives it from the battery
 + * SOC: capacity * battery_soc / 0xffffff. One step is about 0.2 uAh.
 + */
-+static int fg_charge_now_uah(struct pmi8994_fg *fg, int *uah)
++static int fg_battery_soc_raw(struct pmi8994_fg *fg, u32 *raw)
 +{
 +	u8 buf[3];
-+	u32 raw;
 +	int rc;
-+
-+	if (fg->nom_cap_uah <= 0)
-+		return -ENODATA;
 +
 +	rc = fg_mem_read(fg, BATT_SOC_ADDR, BATT_SOC_OFF, buf, 3);
 +	if (rc)
 +		return rc;
-+	raw = buf[0] | (buf[1] << 8) | (buf[2] << 16);
-+	*uah = div_u64((u64)raw * fg->nom_cap_uah, BATT_SOC_FULL);
++	*raw = buf[0] | (buf[1] << 8) | (buf[2] << 16);
++	return 0;
++}
++
++static int fg_charge_now_uah(struct pmi8994_fg *fg, int *uah)
++{
++	int full = READ_ONCE(fg->learned_cap_uah) ?: fg->nom_cap_uah;
++	u32 raw;
++	int rc;
++
++	if (full <= 0)
++		return -ENODATA;
++
++	rc = fg_battery_soc_raw(fg, &raw);
++	if (rc)
++		return rc;
++	*uah = div_u64((u64)raw * full, BATT_SOC_FULL);
 +	return 0;
 +}
 +
  static int fg_wait_batt_ided(struct pmi8994_fg *fg)
  {
  	unsigned long timeout = jiffies + msecs_to_jiffies(BATT_ID_TIMEOUT_MS);
-@@ -669,25 +697,11 @@ static int fg_refresh_telem(struct pmi8994_fg *fg)
+@@ -533,6 +619,7 @@ static int fg_load_profile(struct pmi8994_fg *fg, const u8 *profile, int len)
+ 	if ((integrity & PROFILE_INTEGRITY_BIT) &&
+ 	    !memcmp(present, profile, PROFILE_COMPARE_LEN)) {
+ 		dev_dbg(fg->dev, "FG profile already loaded\n");
++		fg->profile_kept = true;
+ 		return 0;
+ 	}
+ 
+@@ -650,16 +737,6 @@ static int fg_apply_board_settings(struct pmi8994_fg *fg)
+ 	return rc;
+ }
+ 
+-static void fg_sram_work(struct work_struct *work)
+-{
+-	struct pmi8994_fg *fg = container_of(work, struct pmi8994_fg, sram_work);
+-	int rc;
+-
+-	rc = fg_apply_board_settings(fg);
+-	if (rc)
+-		dev_err(fg->dev, "board settings failed (%d)\n", rc);
+-}
+-
+ static int fg_refresh_telem(struct pmi8994_fg *fg)
+ {
+ 	int rc, uv, ua, temp;
+@@ -669,25 +746,11 @@ static int fg_refresh_telem(struct pmi8994_fg *fg)
  			fg->telem_jiffies + msecs_to_jiffies(TELEM_CACHE_MS)))
  		return 0;
  
@@ -110,7 +271,307 @@ index f5a14b05d..379aa8c48 100644
  	rc = fg_batt_temp_decidegc(fg, &temp);
  	if (rc)
  		return rc;
-@@ -775,6 +789,8 @@ static int fg_get_property(struct power_supply *psy,
+@@ -723,11 +786,299 @@ static int fg_get_status(struct pmi8994_fg *fg)
+ 	return val.intval;
+ }
+ 
++/*
++ * The gauge integrates the battery current in I_FILTERED. How much of it is
++ * lost to the filter depends on the number of 1.47 s gauge cycles since the
++ * register was cleared.
++ */
++static const int cl_correction[] = {
++	1000000, 1007874, 1015789, 1023745, 1031742, 1039780, 1047859, 1055979,
++	1064140, 1072342, 1080584, 1088868, 1097193, 1105558, 1113964, 1122411,
++	1130899, 1139427, 1147996, 1156606, 1165256, 1173947, 1182678, 1191450,
++	1200263, 1209115, 1218008, 1226942, 1235915, 1244929, 1253983, 1263076,
++};
++
++static int fg_clear_i_filtered(struct pmi8994_fg *fg)
++{
++	static const u8 zero[3];
++
++	return fg_mem_write(fg, I_FILTERED_ADDR, 0, zero, sizeof(zero));
++}
++
++static void fg_learning_save(struct pmi8994_fg *fg)
++{
++	u16 mah = fg->learned_cap_uah / 1000;
++	u8 data[2] = { mah & 0xff, mah >> 8 };
++	int rc;
++
++	rc = fg_mem_write(fg, LEARNED_CAP_ADDR, 0, data, 2);
++	if (rc)
++		dev_err(fg->dev, "saving the learned capacity failed (%d)\n", rc);
++}
++
++/* The learned capacity is kept in gauge SRAM until the battery is removed */
++static void fg_learning_load(struct pmi8994_fg *fg)
++{
++	int uah = 0;
++	u16 mah;
++
++	if (fg->nom_cap_uah <= 0 || fg->unknown_battery)
++		return;
++
++	if (fg->profile_kept &&
++	    !fg_read_u16_sram(fg, LEARNED_CAP_ADDR, 0, &mah))
++		uah = mah * 1000;
++
++	if (uah >= fg->nom_cap_uah / 5 &&
++	    uah <= fg->nom_cap_uah / 100 * 120) {
++		WRITE_ONCE(fg->learned_cap_uah, uah);
++		return;
++	}
++
++	WRITE_ONCE(fg->learned_cap_uah, fg->nom_cap_uah);
++	fg_learning_save(fg);
++}
++
++static bool fg_learning_temp_ok(struct pmi8994_fg *fg)
++{
++	int temp;
++
++	return !fg_batt_temp_decidegc(fg, &temp) &&
++	       temp >= CL_MIN_TEMP_DECIDEGC && temp <= CL_MAX_TEMP_DECIDEGC;
++}
++
++static void fg_learning_start(struct pmi8994_fg *fg)
++{
++	u16 predicted;
++	u32 soc;
++	int uv;
++
++	if (fg->learned_cap_uah <= 0 || !fg_learning_temp_ok(fg))
++		return;
++	if (fg_battery_soc_raw(fg, &soc) ||
++	    div_u64((u64)soc * 100, BATT_SOC_FULL) > CL_MAX_START_SOC)
++		return;
++
++	/* The starting point is only good if the gauge's model fits */
++	if (fg_voltage_uv(fg, &uv) ||
++	    fg_read_u16_sram(fg, CPRED_VOLTAGE_ADDR, 0, &predicted))
++		return;
++	if (abs(uv - (int)div_u64((u64)predicted * LSB_16B_NUM, LSB_16B_DEN)) >=
++	    CL_MAX_VOLT_DIFF_UV)
++		return;
++
++	if (fg_mem_masked_write(fg, CBITS_INPUT_FILTER_ADDR, 0,
++				IBATTF_TAU_MASK, IBATTF_TAU_99_S) ||
++	    fg_clear_i_filtered(fg))
++		return;
++
++	fg->learning_time = ktime_get_boottime();
++	fg->learning_uah = div_u64((u64)soc * fg->learned_cap_uah, BATT_SOC_FULL);
++	fg->learning = true;
++	dev_info(fg->dev, "capacity learning started at %lld mAh\n",
++		 div_s64(fg->learning_uah, 1000));
++}
++
++static void fg_learning_abort(struct pmi8994_fg *fg, const char *why)
++{
++	fg->learning = false;
++	dev_info(fg->dev, "capacity learning stopped: %s\n", why);
++}
++
++static void fg_learning_step(struct pmi8994_fg *fg)
++{
++	ktime_t now;
++	s64 val, ms;
++	u8 buf[3];
++
++	ms = ktime_ms_delta(ktime_get_boottime(), fg->learning_time);
++	if (ms < CL_INTERVAL_MS - CL_CYCLE_MS)
++		return;
++	if (ms >= (s64)CL_CYCLE_MS * ARRAY_SIZE(cl_correction)) {
++		/* e.g. system suspend: the integral is no longer usable */
++		fg_learning_abort(fg, "gap in the measurement");
++		return;
++	}
++	if (!fg_learning_temp_ok(fg)) {
++		fg_learning_abort(fg, "temperature");
++		return;
++	}
++	if (fg_mem_read(fg, I_FILTERED_ADDR, 0, buf, 3)) {
++		fg_learning_abort(fg, "read error");
++		return;
++	}
++	now = ktime_get_boottime();
++	if (fg_clear_i_filtered(fg)) {
++		fg_learning_abort(fg, "write error");
++		return;
++	}
++
++	ms = ktime_ms_delta(now, fg->learning_time);
++	fg->learning_time = now;
++	val = sign_extend32(buf[0] | (buf[1] << 8) | (buf[2] << 16), 23);
++	val *= cl_correction[min_t(int, div_s64(ms, CL_CYCLE_MS),
++				   ARRAY_SIZE(cl_correction) - 1)];
++	/* charging is negative */
++	fg->learning_uah -= div64_s64(val + CL_CONVERSION_FACTOR / 2,
++				      CL_CONVERSION_FACTOR);
++}
++
++static void fg_learning_finish(struct pmi8994_fg *fg)
++{
++	int old = fg->learned_cap_uah;
++	int max = old + old / 1000 * CL_MAX_INCREMENT_DECIPCT;
++	int min = old - old / 1000 * CL_MAX_DECREMENT_DECIPCT;
++	int new = clamp_t(s64, fg->learning_uah, min, max);
++
++	fg->learning = false;
++	WRITE_ONCE(fg->learned_cap_uah, new);
++	fg_learning_save(fg);
++	dev_info(fg->dev, "capacity measured %lld mAh, learned %d -> %d mAh\n",
++		 div_s64(fg->learning_uah, 1000), old / 1000, new / 1000);
++}
++
++/* Half float of the gauge: 5 bit exponent, sign, 10 bit mantissa */
++static void fg_micro_to_half(u32 micro, u8 data[2])
++{
++	u64 m = (u64)micro * 1024;
++	int exp = 15;
++	u16 raw;
++
++	while (m && m < 1024ULL * 1000000) {
++		m <<= 1;
++		exp--;
++	}
++	while (m >= 2048ULL * 1000000) {
++		m >>= 1;
++		exp++;
++	}
++	raw = (exp << 11) | (div_u64(m, 1000000) & 0x3ff);
++	data[0] = raw & 0xff;
++	data[1] = raw >> 8;
++}
++
++/*
++ * While charging above a certain level the battery profile needs other
++ * resistance values. The normal ones come from the profile itself, not from
++ * SRAM, which can still hold the charging values after a warm reset.
++ */
++static int fg_rslow_set(struct pmi8994_fg *fg, bool charge)
++{
++	u8 cfg = RSLOW_CFG_CHARGE, thr = RSLOW_THRESH_FULL, rs[2], comp[4];
++	int rc;
++
++	if (charge) {
++		fg_micro_to_half(fg->rslow_rs, rs);
++		fg_micro_to_half(fg->rslow_c1, comp);
++		fg_micro_to_half(fg->rslow_c2, comp + 2);
++	} else {
++		cfg = fg->profile[RSLOW_CFG_ADDR + RSLOW_CFG_OFF -
++				  BATT_PROFILE_OFFSET];
++		thr = fg->profile[RSLOW_THRESH_ADDR - BATT_PROFILE_OFFSET];
++		memcpy(rs, &fg->profile[RS_TO_RSLOW_ADDR + RS_TO_RSLOW_OFF -
++					BATT_PROFILE_OFFSET], sizeof(rs));
++		memcpy(comp, &fg->profile[RSLOW_COMP_ADDR - BATT_PROFILE_OFFSET],
++		       sizeof(comp));
++	}
++
++	rc = fg_hold_access(fg);
++	if (rc)
++		return rc;
++	rc = fg_mem_masked_write(fg, RSLOW_CFG_ADDR, RSLOW_CFG_OFF,
++				 RSLOW_CFG_MASK, cfg);
++	if (!rc)
++		rc = fg_mem_write(fg, RSLOW_THRESH_ADDR, 0, &thr, 1);
++	if (!rc)
++		rc = fg_mem_write(fg, RS_TO_RSLOW_ADDR, RS_TO_RSLOW_OFF, rs, 2);
++	if (!rc)
++		rc = fg_mem_write(fg, RSLOW_COMP_ADDR, 0, comp, 4);
++	fg_unhold_access(fg);
++	if (!rc)
++		fg->rslow_active = charge;
++	return rc;
++}
++
++static void fg_rslow_update(struct pmi8994_fg *fg, bool charging)
++{
++	bool charge = false;
++	u32 soc;
++	int rc;
++
++	if (!fg->has_rslow)
++		return;
++	if (charging) {
++		if (fg_battery_soc_raw(fg, &soc))
++			return;
++		charge = (soc >> 16) > fg->rslow_thr;
++	}
++	if (charge == fg->rslow_active)
++		return;
++	rc = fg_rslow_set(fg, charge);
++	if (rc)
++		dev_err(fg->dev, "resistance correction failed (%d)\n", rc);
++}
++
++static void fg_charge_work(struct work_struct *work)
++{
++	struct pmi8994_fg *fg = container_of(to_delayed_work(work),
++					     struct pmi8994_fg, charge_work);
++	int status = fg_get_status(fg);
++	bool charging = status == POWER_SUPPLY_STATUS_CHARGING;
++	s64 delay = CL_INTERVAL_MS;
++
++	if (fg->learning) {
++		if (charging)
++			fg_learning_step(fg);
++		else if (status == POWER_SUPPLY_STATUS_FULL)
++			fg_learning_finish(fg);
++		else
++			fg_learning_abort(fg, "charging ended early");
++	} else if (charging) {
++		fg_learning_start(fg);
++	}
++
++	fg_rslow_update(fg, charging);
++
++	if (!charging)
++		return;
++
++	/* Charger events also run this work, keep the measurement interval */
++	if (fg->learning)
++		delay = clamp_t(s64, CL_INTERVAL_MS -
++				ktime_ms_delta(ktime_get_boottime(),
++					       fg->learning_time),
++				100, CL_INTERVAL_MS);
++	queue_delayed_work(system_freezable_wq, &fg->charge_work,
++			   msecs_to_jiffies(delay));
++}
++
+ static void fg_external_power_changed(struct power_supply *psy)
+ {
++	struct pmi8994_fg *fg = power_supply_get_drvdata(psy);
++
++	mod_delayed_work(system_freezable_wq, &fg->charge_work, 0);
+ 	power_supply_changed(psy);
+ }
+ 
++static void fg_sram_work(struct work_struct *work)
++{
++	struct pmi8994_fg *fg = container_of(work, struct pmi8994_fg, sram_work);
++	int rc;
++
++	rc = fg_apply_board_settings(fg);
++	if (rc)
++		dev_err(fg->dev, "board settings failed (%d)\n", rc);
++
++	fg_learning_load(fg);
++	if (fg->has_rslow) {
++		rc = fg_rslow_set(fg, false);
++		if (rc)
++			dev_err(fg->dev, "resistance correction failed (%d)\n",
++				rc);
++	}
++	mod_delayed_work(system_freezable_wq, &fg->charge_work, 0);
++}
++
+ static int fg_get_property(struct power_supply *psy,
+ 			   enum power_supply_property psp,
+ 			   union power_supply_propval *val)
+@@ -775,11 +1126,18 @@ static int fg_get_property(struct power_supply *psy,
  			return -ENODATA;
  		val->intval = fg->max_voltage_uv;
  		return 0;
@@ -119,14 +580,76 @@ index f5a14b05d..379aa8c48 100644
  	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
  		if (fg->nom_cap_uah <= 0)
  			return -ENODATA;
-@@ -799,6 +815,7 @@ static enum power_supply_property fg_props[] = {
+ 		val->intval = fg->nom_cap_uah;
+ 		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		if (fg->learned_cap_uah <= 0)
++			return -ENODATA;
++		val->intval = fg->learned_cap_uah;
++		return 0;
+ 	case POWER_SUPPLY_PROP_TECHNOLOGY:
+ 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
+ 		return 0;
+@@ -799,7 +1157,9 @@ static enum power_supply_property fg_props[] = {
  	POWER_SUPPLY_PROP_CURRENT_NOW,
  	POWER_SUPPLY_PROP_TEMP,
  	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
 +	POWER_SUPPLY_PROP_CHARGE_NOW,
  	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
  	POWER_SUPPLY_PROP_TECHNOLOGY,
  	POWER_SUPPLY_PROP_MODEL_NAME,
+ };
+@@ -828,6 +1188,11 @@ static int fg_parse_dt(struct pmi8994_fg *fg)
+ 	device_property_read_u32(dev, "qcom,fg-iterm-ma", &fg->iterm_ma);
+ 	device_property_read_u32(dev, "qcom,fg-chg-iterm-ma", &fg->chg_iterm_ma);
+ 	device_property_read_u32(dev, "qcom,resume-soc", &fg->resume_soc);
++	fg->has_rslow =
++		!device_property_read_u32(dev, "qcom,chg-rs-to-rslow", &fg->rslow_rs) &&
++		!device_property_read_u32(dev, "qcom,chg-rslow-comp-c1", &fg->rslow_c1) &&
++		!device_property_read_u32(dev, "qcom,chg-rslow-comp-c2", &fg->rslow_c2) &&
++		!device_property_read_u32(dev, "qcom,chg-rslow-comp-thr", &fg->rslow_thr);
+ 
+ 	len = device_property_count_u8(dev, "qcom,thermal-coefficients");
+ 	if (len == THERMAL_COEFF_N_BYTES) {
+@@ -905,6 +1270,10 @@ static int fg_setup_profile(struct pmi8994_fg *fg)
+ 	}
+ 
+ 	rc = fg_load_profile(fg, profile, len);
++	if (!rc) {
++		memcpy(fg->profile, profile, FG_PROFILE_LEN);
++		fg->has_profile = true;
++	}
+ 	kfree(profile);
+ 	if (rc)
+ 		dev_err(dev, "profile load failed (%d)\n", rc);
+@@ -927,6 +1296,7 @@ static int fg_probe(struct platform_device *pdev)
+ 	fg->dev = &pdev->dev;
+ 	mutex_init(&fg->lock);
+ 	INIT_WORK(&fg->sram_work, fg_sram_work);
++	INIT_DELAYED_WORK(&fg->charge_work, fg_charge_work);
+ 
+ 	fg->regmap = dev_get_regmap(pdev->dev.parent, NULL);
+ 	if (!fg->regmap)
+@@ -970,6 +1340,8 @@ static int fg_probe(struct platform_device *pdev)
+ 	if (rc)
+ 		return dev_err_probe(&pdev->dev, rc, "profile setup failed\n");
+ 
++	fg->has_rslow &= fg->has_profile;
++
+ 	psy_cfg.drv_data = fg;
+ 	psy_cfg.fwnode = dev_fwnode(&pdev->dev);
+ 	fg->psy = devm_power_supply_register(&pdev->dev, &fg_desc, &psy_cfg);
+@@ -995,6 +1367,9 @@ static void fg_remove(struct platform_device *pdev)
+ 	struct pmi8994_fg *fg = platform_get_drvdata(pdev);
+ 
+ 	cancel_work_sync(&fg->sram_work);
++	disable_delayed_work_sync(&fg->charge_work);
++	if (fg->rslow_active)
++		fg_rslow_set(fg, false);
+ 	fg_unhold_access(fg);
+ }
+ 
 -- 
 2.43.0
 

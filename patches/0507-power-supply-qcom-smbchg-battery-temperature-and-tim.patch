@@ -26,7 +26,7 @@ driver (qcom,fg-cc-cv-threshold-mv) and set it to 4340 mV. Report empty at
  7 files changed, 155 insertions(+), 5 deletions(-)
 
 diff --git a/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml b/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml
-index 48ff8ac99..6a126e380 100644
+index 62a05dad2..2bfbe0b66 100644
 --- a/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml
 +++ b/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml
 @@ -70,6 +70,11 @@ properties:
@@ -70,7 +70,7 @@ index 5ca0e9dac..2d025ed02 100644
    - compatible
    - reg
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
-index 2c427f879..127415fdb 100644
+index bf66573d0..241150d3a 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
 +++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
 @@ -106,6 +106,15 @@ codec {
@@ -117,10 +117,10 @@ index 7ecda2f38..780c3429b 100644
  
  &pmi8994_smbchg {
 diff --git a/drivers/power/supply/qcom-pmi8994-fg.c b/drivers/power/supply/qcom-pmi8994-fg.c
-index 379aa8c48..c2eefd742 100644
+index a300e674e..0062bb54e 100644
 --- a/drivers/power/supply/qcom-pmi8994-fg.c
 +++ b/drivers/power/supply/qcom-pmi8994-fg.c
-@@ -77,6 +77,7 @@
+@@ -79,6 +79,7 @@
  #define CUTOFF_VOLTAGE_ADDR		0x40c
  #define TERM_CURRENT_ADDR		0x40c
  #define TERM_CURRENT_OFF		2
@@ -128,7 +128,7 @@ index 379aa8c48..c2eefd742 100644
  #define CHG_TERM_ADDR			0x4f8
  #define CHG_TERM_OFF			2
  #define RESUME_SOC_ADDR			0x45c
-@@ -130,6 +131,7 @@ struct pmi8994_fg {
+@@ -160,6 +161,7 @@ struct pmi8994_fg {
  	u32 cutoff_mv;
  	u32 iterm_ma;
  	u32 chg_iterm_ma;
@@ -136,7 +136,7 @@ index 379aa8c48..c2eefd742 100644
  	u32 resume_soc;
  	unsigned long telem_jiffies;
  	int voltage_uv;
-@@ -659,6 +661,18 @@ static int fg_apply_board_settings(struct pmi8994_fg *fg)
+@@ -718,6 +720,18 @@ static int fg_apply_board_settings(struct pmi8994_fg *fg)
  			goto out;
  	}
  
@@ -155,14 +155,14 @@ index 379aa8c48..c2eefd742 100644
  	if (fg->resume_soc && fg->resume_soc < 100) {
  		data[0] = DIV_ROUND_CLOSEST(fg->resume_soc * FULL_SOC_RAW, 100);
  		rc = fg_mem_write(fg, RESUME_SOC_ADDR, RESUME_SOC_OFF, data, 1);
-@@ -844,6 +858,7 @@ static int fg_parse_dt(struct pmi8994_fg *fg)
+@@ -1187,6 +1201,7 @@ static int fg_parse_dt(struct pmi8994_fg *fg)
  	device_property_read_u32(dev, "qcom,fg-cutoff-voltage-mv", &fg->cutoff_mv);
  	device_property_read_u32(dev, "qcom,fg-iterm-ma", &fg->iterm_ma);
  	device_property_read_u32(dev, "qcom,fg-chg-iterm-ma", &fg->chg_iterm_ma);
 +	device_property_read_u32(dev, "qcom,fg-cc-cv-threshold-mv", &fg->cc_cv_mv);
  	device_property_read_u32(dev, "qcom,resume-soc", &fg->resume_soc);
- 
- 	len = device_property_count_u8(dev, "qcom,thermal-coefficients");
+ 	fg->has_rslow =
+ 		!device_property_read_u32(dev, "qcom,chg-rs-to-rslow", &fg->rslow_rs) &&
 diff --git a/drivers/power/supply/qcom-smbchg.c b/drivers/power/supply/qcom-smbchg.c
 index 900fd9a57..67d78eb31 100644
 --- a/drivers/power/supply/qcom-smbchg.c
