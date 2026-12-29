@@ -1,8 +1,8 @@
-From 331a7b1df52383a47ccf8ce6e016c87b0d2a12f0 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: agrucza <a.grucza@gmx.net>
 Date: Mon, 28 Dec 2026 19:14:28 +0000
-Subject: [PATCH 28/33] arm64: dts: qcom: msm8994 lumia: regulators the kernel
- must keep on, and no more
+Subject: [PATCH] arm64: dts: qcom: msm8994 lumia: regulators the kernel must
+ keep on, and no more
 
 Combines these earlier patches of this series:
 
@@ -40,11 +40,29 @@ Still always-on, because their loads have no supply in the device
 tree yet: s3 (QCA6174 core), s4 (1.8 V I/O), l6/l24/l28 (USB PHY),
 l12 (multimedia PLLs), l20 (eMMC), l30 (Wi-Fi/Bluetooth crystal), and
 l19, l27, l31, which Windows only votes for an unnamed PEP device.
+
+Drop the fan53526 regulator on the 950 XL: nothing answers at its address
+and the ACPI tables of the phone have no such chip.
 ---
+ .../dts/qcom/msm8994-msft-lumia-octagon-cityman.dts  |  3 +++
  .../boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi    | 12 ------------
  arch/arm64/boot/dts/qcom/pm8994.dtsi                 |  4 ++++
- 2 files changed, 4 insertions(+), 12 deletions(-)
+ 3 files changed, 7 insertions(+), 12 deletions(-)
 
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+index 69883c97e..2c427f879 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+@@ -101,6 +101,9 @@ codec {
+ 	};
+ };
+ 
++/* No regulator at this address on the 950 XL, and none in its ACPI tables */
++/delete-node/ &vreg_lpddr_1p1;
++
+ &pmi8994_smbchg {
+ 	monitored-battery = <&battery>;
+ };
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
 index 807f91f00..7ecda2f38 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi

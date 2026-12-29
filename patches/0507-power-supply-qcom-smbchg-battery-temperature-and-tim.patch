@@ -1,17 +1,46 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: agrucza <a.grucza@gmx.net>
 Date: Tue, 29 Dec 2026 09:00:00 +0000
-Subject: [PATCH] power: supply: qcom-smbchg: battery temperature and time
- limits as Windows
+Subject: [PATCH] power: supply: qcom-smbchg, qcom-pmi8994-fg: battery limits
+ as Windows
 
+Charging was allowed down to -10 degrees C, with full current when cool,
+full voltage when warm and no time limit. Take the limits from the Windows
+ACPI tables (PMBT.BJTA) and the charger configuration in Microsoft's UEFI:
+no charging below 0 degrees C, less current below 10, less voltage above
+45, and a charge timeout.
+
+Fuel gauge: the battery profile recognises the end of charge only above
+4378 mV, but the charger stops at 4350 mV. Add the setpoint of the 3.10
+driver (qcom,fg-cc-cv-threshold-mv) and set it to 4340 mV. Report empty at
+3.3 V, where Microsoft shuts the phone down, instead of 2.8 V. Recharge at
+95 % as the 3.10 device tree, not at 99 %.
 ---
+ .../power/supply/qcom,pmi8994-fg.yaml         |  5 ++
  .../bindings/power/supply/qcom,smbchg.yaml    | 17 ++++
  .../msm8994-msft-lumia-octagon-cityman.dts    |  9 ++
- .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  |  5 +-
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  | 15 ++--
+ drivers/power/supply/qcom-pmi8994-fg.c        | 15 ++++
  drivers/power/supply/qcom-smbchg.c            | 82 +++++++++++++++++++
  drivers/power/supply/qcom-smbchg.h            | 17 ++++
- 5 files changed, 128 insertions(+), 2 deletions(-)
+ 7 files changed, 155 insertions(+), 5 deletions(-)
 
+diff --git a/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml b/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml
+index 48ff8ac99..6a126e380 100644
+--- a/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml
++++ b/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml
+@@ -70,6 +70,11 @@ properties:
+     $ref: /schemas/types.yaml#/definitions/uint32
+   qcom,fg-chg-iterm-ma:
+     $ref: /schemas/types.yaml#/definitions/uint32
++  qcom,fg-cc-cv-threshold-mv:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description:
++      Battery voltage above which the end of charge is recognised, 10 mV
++      below the float voltage of the charger.
+   qcom,resume-soc:
+     $ref: /schemas/types.yaml#/definitions/uint32
+ 
 diff --git a/Documentation/devicetree/bindings/power/supply/qcom,smbchg.yaml b/Documentation/devicetree/bindings/power/supply/qcom,smbchg.yaml
 index 5ca0e9dac..2d025ed02 100644
 --- a/Documentation/devicetree/bindings/power/supply/qcom,smbchg.yaml
@@ -41,10 +70,10 @@ index 5ca0e9dac..2d025ed02 100644
    - compatible
    - reg
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
-index 69883c97e..254572ca4 100644
+index 2c427f879..127415fdb 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
 +++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
-@@ -103,6 +103,15 @@ codec {
+@@ -106,6 +106,15 @@ codec {
  
  &pmi8994_smbchg {
  	monitored-battery = <&battery>;
@@ -61,21 +90,79 @@ index 69883c97e..254572ca4 100644
  
  &pmi8994_fg {
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
-index 7ecda2f38..7720b302d 100644
+index 7ecda2f38..780c3429b 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
 +++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
-@@ -873,8 +873,9 @@ &pmi8994_fg {
+@@ -873,12 +873,17 @@ &pmi8994_fg {
  	qcom,thermal-coefficients = [EC 85 76 4A FC 35];
  	qcom,warm-bat-decidegc = <450>;
  	qcom,hot-bat-decidegc = <550>;
 -	qcom,cool-bat-decidegc = <(-50)>;
 -	qcom,cold-bat-decidegc = <(-100)>;
+-	qcom,resume-soc = <99>;
+-	qcom,fg-iterm-ma = <200>;
 +	/* Windows (ACPI PMBT.BJTA): no charging below 0, less below 10 degrees C */
 +	qcom,cool-bat-decidegc = <100>;
 +	qcom,cold-bat-decidegc = <0>;
- 	qcom,resume-soc = <99>;
- 	qcom,fg-iterm-ma = <200>;
++	qcom,resume-soc = <95>;
++	/* Microsoft's UEFI: 100 mA termination, 50 mA more for "full" */
++	qcom,fg-iterm-ma = <150>;
  	qcom,fg-chg-iterm-ma = <100>;
+-	qcom,fg-cutoff-voltage-mv = <2800>;
++	/* Float voltage 4350 mV - 10 mV; the battery profile has 4378 mV */
++	qcom,fg-cc-cv-threshold-mv = <4340>;
++	/* EmergencyShutdownVbatt in Microsoft's UEFI: empty at 3.3 V */
++	qcom,fg-cutoff-voltage-mv = <3300>;
+ };
+ 
+ &pmi8994_smbchg {
+diff --git a/drivers/power/supply/qcom-pmi8994-fg.c b/drivers/power/supply/qcom-pmi8994-fg.c
+index 379aa8c48..c2eefd742 100644
+--- a/drivers/power/supply/qcom-pmi8994-fg.c
++++ b/drivers/power/supply/qcom-pmi8994-fg.c
+@@ -77,6 +77,7 @@
+ #define CUTOFF_VOLTAGE_ADDR		0x40c
+ #define TERM_CURRENT_ADDR		0x40c
+ #define TERM_CURRENT_OFF		2
++#define CC_CV_SETPOINT_ADDR		0x4f8
+ #define CHG_TERM_ADDR			0x4f8
+ #define CHG_TERM_OFF			2
+ #define RESUME_SOC_ADDR			0x45c
+@@ -130,6 +131,7 @@ struct pmi8994_fg {
+ 	u32 cutoff_mv;
+ 	u32 iterm_ma;
+ 	u32 chg_iterm_ma;
++	u32 cc_cv_mv;
+ 	u32 resume_soc;
+ 	unsigned long telem_jiffies;
+ 	int voltage_uv;
+@@ -659,6 +661,18 @@ static int fg_apply_board_settings(struct pmi8994_fg *fg)
+ 			goto out;
+ 	}
+ 
++	/*
++	 * End of charge is only recognised above this voltage. The battery
++	 * profile assumes its own float voltage, which can be higher than
++	 * the one the charger uses.
++	 */
++	if (fg->cc_cv_mv) {
++		fg_uv_to_adc((s64)fg->cc_cv_mv * 1000, data);
++		rc = fg_mem_write(fg, CC_CV_SETPOINT_ADDR, 0, data, 2);
++		if (rc)
++			goto out;
++	}
++
+ 	if (fg->resume_soc && fg->resume_soc < 100) {
+ 		data[0] = DIV_ROUND_CLOSEST(fg->resume_soc * FULL_SOC_RAW, 100);
+ 		rc = fg_mem_write(fg, RESUME_SOC_ADDR, RESUME_SOC_OFF, data, 1);
+@@ -844,6 +858,7 @@ static int fg_parse_dt(struct pmi8994_fg *fg)
+ 	device_property_read_u32(dev, "qcom,fg-cutoff-voltage-mv", &fg->cutoff_mv);
+ 	device_property_read_u32(dev, "qcom,fg-iterm-ma", &fg->iterm_ma);
+ 	device_property_read_u32(dev, "qcom,fg-chg-iterm-ma", &fg->chg_iterm_ma);
++	device_property_read_u32(dev, "qcom,fg-cc-cv-threshold-mv", &fg->cc_cv_mv);
+ 	device_property_read_u32(dev, "qcom,resume-soc", &fg->resume_soc);
+ 
+ 	len = device_property_count_u8(dev, "qcom,thermal-coefficients");
 diff --git a/drivers/power/supply/qcom-smbchg.c b/drivers/power/supply/qcom-smbchg.c
 index 900fd9a57..67d78eb31 100644
 --- a/drivers/power/supply/qcom-smbchg.c
