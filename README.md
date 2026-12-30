@@ -465,6 +465,7 @@ The patches are numbered by area: the first two digits are the area (01 USB, 02 
 | **08xx** | | **Audio**, see [12.13](#1213-audio) |
 | 0801 | this repo | ADSP start (`qcom_q6v5_pas`): VDD_CX at turbo and the crypto engine clock on while TrustZone checks the firmware, as the 3.10 vendor kernel does. **Changes the device tree** |
 | 0802 | this repo | Loudspeaker amplifier TAS2553: right start-up value for the reserved register 0x0d, battery limiter, boost bypass and largest gain (15 dB) as in the Windows ACPI tables. The headset part is left out of the sound card until the WCD9330 starts by itself; before, the card never appeared without manual steps. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
+| 0803 | this repo | Compressor for the loudspeaker in the ADSP, with the values from the phone's own `Speaker_cal_8994.acdb` ([12.13](#1213-audio)). Without that file the amplifier is limited to 6 dB. **Changes the device tree** |
 
 0101-0103 are the driver parts of linux-talkman patches 0009, 0011 and 0012 ([linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port)). 0104 adapts the device tree parts of their patches 0008, 0009, 0011 and 0012 to the 950 XL. 0201 and 0202 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -1341,21 +1342,23 @@ Expected: `supplying VBUS` and `USB host`; `new high-speed USB device`; `[source
 
 ### 12.13 Audio
 
-*(needs patches 0801 and 0802 and `QCOM_Q6V5_PAS=m`, see [8.4](#84-configure).)*
+*(needs patches 0801-0803 and `QCOM_Q6V5_PAS=m`, see [8.4](#84-configure).)*
 
 The audio DSP (ADSP) feeds the loudspeaker amplifier (TAS2553) over I2S and the codec (WCD9330: headphones) over SLIMbus. So far only the loudspeaker. There is one; the amplifier plays the average of left and right.
 
-**Firmware.** `qcadsp8994.mbn` is Microsoft's/Qualcomm's and not in this repository. Take it from your own phone's MainOS partition; `ntfscat` only reads it. On the phone:
+**Firmware.** `qcadsp8994.mbn` (the program of the ADSP) and `Speaker_cal_8994.acdb` (settings for the loudspeaker) are Microsoft's/Qualcomm's and not in this repository. Take them from your own phone's MainOS partition; `ntfscat` only reads it. On the phone:
 
 ```
 sudo apt install ntfs-3g alsa-utils
 sudo ntfscat /dev/disk/by-partlabel/MainOS Windows/System32/qcadsp8994.mbn > /tmp/qcadsp8994.mbn
 sudo install -D -m 644 /tmp/qcadsp8994.mbn /lib/firmware/qcom/msft/cityman/qcadsp8994.mbn
+sudo ntfscat /dev/disk/by-partlabel/MainOS Windows/System32/Speaker_cal_8994.acdb > /tmp/Speaker_cal_8994.acdb
+sudo install -m 644 /tmp/Speaker_cal_8994.acdb /lib/firmware/qcom/msft/cityman/
 ```
 
-After a reboot, `cat /sys/class/remoteproc/remoteproc*/{name,state}` shows `adsp` as `running`, and `aplay -l` the card `cityman-speaker` (the user must be in the group `audio`).
+After a reboot, `cat /sys/class/remoteproc/remoteproc*/{name,state}` shows `adsp` as `running`, and `aplay -l` the card `cityman-speaker` (the user must be in the group `audio`). `sudo dmesg | grep "speaker compressor"` shows `topology 0x10317, 10 parameters, 3 bands on`.
 
-**Loudspeaker.** Connect the playback device to the amplifier and set the gain. 13 is 6 dB; the range is 0 (-7 dB) to 22 (15 dB, what Windows uses):
+**Loudspeaker.** Connect the playback device to the amplifier and set the gain. 13 is 6 dB; the range is 0 (-7 dB) to 22 (15 dB, what Windows uses, only with the compressor):
 
 ```
 amixer -c 0 cset name='QUAT_MI2S_RX Audio Mixer MultiMedia1' on
@@ -1365,9 +1368,9 @@ aplay -D plughw:0,0 /usr/share/sounds/alsa/Front_Center.wav
 
 Both settings survive a reboot (`alsa-utils` stores them).
 
-⚠️ Do not go above 13 for now: Windows also filters the sound for this small speaker in the ADSP, Linux does not do that yet, and loud bass can damage it. The 6 dB are our own careful limit, not a value from a data sheet.
+**Compressor.** Windows gives the amplifier 15 dB. To allow that without overloading the small speaker, the kernel uses a compressor of the ADSP firmware (patch 0803): what is louder than -15 dBFS is compressed 20:1, separately for low, middle and high tones. The values come from Microsoft's calibration file, but the compressor is switched off in it; using it is our addition. If the file is missing or the ADSP refuses the compressor, the kernel limits the gain to 13 (6 dB; our own careful limit, not a value from a data sheet) and logs `speaker compressor off, volume limited`. Quiet passages stay as they are. Measured on the phone with a loud 900 Hz tone: 3.7 dB less; the same module of the firmware, run in an emulator on the PC, gives 3.6 dB (900 Hz lies between two bands), and about 7 dB at 150 Hz.
 
-Tested: sine tones, speech and music, clean at -7, 0, 3 and 6 dB; the ADSP starts at boot, the accelerometer still works (Windows leaves it to the ADSP), and `s2idle` works with the ADSP running.
+Tested: sine tones, speech and music, clean at every step up to 15 dB; the ADSP starts at boot, the accelerometer still works (Windows leaves it to the ADSP), and `s2idle` works with the ADSP running.
 
 ## 13. Debugging without a keyboard
 
@@ -1454,7 +1457,7 @@ Both are back to normal after a reboot.
 | GPU (Adreno 430) | ✅ Works without changes ([12.9](#129-gpu-adreno-430)): freedreno `FD430` with OpenGL 3.1 / OpenGL ES 3.1, `kmscube` renders on the display without kernel errors. 30-50 fps in `kmscube` (not examined; CPU frequency scaling is off). Not yet tested: a graphical session, long runs, suspend. |
 | Touchscreen (Synaptics S3708, RMI4) | ✅ Works without changes ([12.8](#128-touchscreen)): reported range matches the panel (0-1439 x 0-2559), origin at the top left, multi-touch (separate slots per finger). Not yet tested in a graphical session. |
 | Sensors | ✅ IMU (accelerometer, gyroscope, temperature) with patches 0601-0602, magnetometer (with mount matrix, 0602) and barometer, see [12.11](#1211-sensors). Axes checked on the phone. Not yet: buffered/interrupt-driven IMU readings, a test with `iio-sensor-proxy` (screen rotation), compass calibration. Proximity and ambient light sensor not looked at yet. |
-| Audio | ✅ Loudspeaker with patches 0801 and 0802 ([12.13](#1213-audio)): music and speech, clean up to 6 dB gain. ⚠️ The speaker filter of Windows is missing, so not louder for now. ❌ Headphones (the kernel this guide builds on starts the codec only by hand and stays silent), earpiece, microphones, headset microphone. |
+| Audio | ✅ Loudspeaker with patches 0801-0803 ([12.13](#1213-audio)): music and speech, clean up to the 15 dB gain of Windows, with a compressor to protect the speaker. ❌ Headphones (the kernel this guide builds on starts the codec only by hand and stays silent), earpiece, microphones, headset microphone. |
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
 | Temperature sensors | ✅ `/sys/class/thermal`: one sensor per CPU core (`cpu0-thermal` … `cpu7-thermal`), GPU, eMMC, PMIC, battery and others. `pa-therm1` and `quiet-therm` read -40 °C (not connected). |
 | Battery (fuel gauge) | ✅ `/sys/class/power_supply/battery`: capacity, `charge_now`, voltage, current, temperature, with the BV-T4D 3340 mAh profile (`microsoft_bvt4d_3340mah`). **Empty battery:** as in Windows, the phone shuts down by itself at 1 % when no charger is connected, and also at 3.2 V in case the percentage is wrong (patch 0507). Tested: at 1 % (3.31 V under load) it shut down cleanly. Microsoft's UEFI starts an operating system only from 7 %, so charge it first. Current is negative while discharging (about -0.6 A at idle with display and Wi-Fi on). The profile is byte for byte the one Microsoft stores on the phone (`PLAT` partition, `PROVISION/BATTERY.PROVISION`). Patch 0504 measures the real capacity while charging from at most 15 % up to full without interruption; the result is `charge_full`, and `sudo dmesg \| grep "capacity"` shows the measured value. One charge moves `charge_full` by at most +0.5 % or -10 %, so an aged battery needs several. Tested with one complete charge: the measurement starts, ends with status `Full` and the new value is stored. The measured value was not checked against an external meter; it depends on the individual battery and its age. `charge_now` uses the learned value; the percentage comes from the gauge and is not corrected by it. |
@@ -1473,7 +1476,7 @@ Both are back to normal after a reboot.
 3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4) ✅, GPU (Adreno 430, freedreno) ✅
 4. Wi-Fi ✅, Bluetooth ✅
 5. Suspend ✅ (s2idle, basic), charge limit (built in, not during suspend), battery capacity learning ✅, USB-C (UC120): charging ✅, host mode ✅ (USB stick)
-6. Audio: loudspeaker ✅ (TAS2553; speaker filter missing), WCD9330 (headphones, earpiece, microphones)
+6. Audio: loudspeaker ✅ (TAS2553), WCD9330 (headphones, earpiece, microphones)
 7. Modem (MSS remoteproc, rmtfs, QMI, ModemManager)
 8. Camera (CAMSS, IMX230)
 9. GPS, NFC, vibrator, sensors (IMU ✅, magnetometer ✅, barometer ✅, proximity/ambient light)

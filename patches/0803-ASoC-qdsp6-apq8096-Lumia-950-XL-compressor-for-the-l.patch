@@ -1,0 +1,795 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Wed, 30 Dec 2026 16:24:06 +0000
+Subject: [PATCH] ASoC: qdsp6, apq8096: Lumia 950 XL: compressor for the
+ loudspeaker
+
+Windows gives the loudspeaker amplifier 15 dB. The kernel always opened an
+empty chain of modules (COPP topology) for its outputs, so nothing holds
+back loud passages. The ADSP firmware has a compressor.
+
+Let the machine driver describe a chain and its parameters for a backend
+port, and send them before a stream starts (ADM_CMD_SET_PP_PARAMS_V5).
+Read both from the audio calibration database (ACDB) of the phone, which
+is loaded like a firmware file. It has values for a compressor in three
+bands, 20:1 above -15 dBFS, but each band is switched off there, which
+leaves only a limiter at full scale. Switch the bands on. That is our
+addition, to protect the speaker.
+
+Without that file, or when the ADSP refuses the compressor, limit the
+gain of the amplifier to 6 dB.
+---
+ .../bindings/sound/qcom,sm8250.yaml           |  12 ++
+ .../msm8994-msft-lumia-octagon-cityman.dts    |   7 +
+ sound/soc/qcom/Kconfig                        |   4 +
+ sound/soc/qcom/apq8096.c                      | 159 ++++++++++++++
+ sound/soc/qcom/qdsp6/Makefile                 |   1 +
+ sound/soc/qcom/qdsp6/q6acdb.c                 | 201 ++++++++++++++++++
+ sound/soc/qcom/qdsp6/q6acdb.h                 |  13 ++
+ sound/soc/qcom/qdsp6/q6adm.c                  |  60 ++++++
+ sound/soc/qcom/qdsp6/q6adm.h                  |  10 +
+ sound/soc/qcom/qdsp6/q6routing.c              |  61 +++++-
+ sound/soc/qcom/qdsp6/q6routing.h              |  23 ++
+ 11 files changed, 550 insertions(+), 1 deletion(-)
+ create mode 100644 sound/soc/qcom/qdsp6/q6acdb.c
+ create mode 100644 sound/soc/qcom/qdsp6/q6acdb.h
+
+diff --git a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
+index 1536fcd96..8f048a951 100644
+--- a/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
++++ b/Documentation/devicetree/bindings/sound/qcom,sm8250.yaml
+@@ -69,6 +69,18 @@ properties:
+       List of phandles pointing to auxiliary devices, such
+       as amplifiers, to be added to the sound card.
+ 
++  firmware-name:
++    maxItems: 1
++    description:
++      Audio calibration database (ACDB) with the settings of the compressor
++      for the loudspeaker.
++
++  qcom,speaker-safe-volume:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description:
++      Largest value of the volume control of the speaker amplifier while the
++      compressor is not running.
++
+   model:
+     $ref: /schemas/types.yaml#/definitions/string
+     description: User visible long sound card name
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+index ee79fd857..7e3148896 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+@@ -42,6 +42,13 @@ sound {
+ 		compatible = "qcom,apq8096-sndcard";
+ 		model = "cityman-speaker";
+ 
++		/*
++		 * The compressor allows the 15 dB of Windows. 13 is 6 dB, the
++		 * limit without it.
++		 */
++		firmware-name = "qcom/msft/cityman/Speaker_cal_8994.acdb";
++		qcom,speaker-safe-volume = <13>;
++
+ 		/* lpaif_quat_mode_muxsel: machine selects I2S vs PCM. */
+ 		reg = <0x0 0xfe037000 0x0 0x4>;
+ 		reg-names = "lpaif_quat_mode_muxsel";
+diff --git a/sound/soc/qcom/Kconfig b/sound/soc/qcom/Kconfig
+index e6e24f3b9..1313a669f 100644
+--- a/sound/soc/qcom/Kconfig
++++ b/sound/soc/qcom/Kconfig
+@@ -92,6 +92,9 @@ config SND_SOC_QDSP6_ADM
+ config SND_SOC_QDSP6_ROUTING
+ 	tristate
+ 
++config SND_SOC_QDSP6_ACDB
++	tristate
++
+ config SND_SOC_QDSP6_ASM
+ 	tristate
+ 
+@@ -161,6 +164,7 @@ config SND_SOC_MSM8996
+ 	depends on QCOM_APR
+ 	depends on COMMON_CLK
+ 	select SND_SOC_QDSP6
++	select SND_SOC_QDSP6_ACDB
+ 	select SND_SOC_QCOM_COMMON
+ 	help
+ 	  Support for Qualcomm Technologies LPASS audio block in
+diff --git a/sound/soc/qcom/apq8096.c b/sound/soc/qcom/apq8096.c
+index ab584bf34..2c7c1fa1d 100644
+--- a/sound/soc/qcom/apq8096.c
++++ b/sound/soc/qcom/apq8096.c
+@@ -3,15 +3,18 @@
+ 
+ #include <dt-bindings/sound/qcom,q6afe.h>
+ #include <dt-bindings/sound/tas2552.h>
++#include <linux/firmware.h>
+ #include <linux/io.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
++#include <linux/unaligned.h>
+ #include <sound/soc.h>
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+ #include <sound/jack.h>
+ #include "common.h"
++#include "qdsp6/q6acdb.h"
+ #include "qdsp6/q6afe.h"
+ #include "../codecs/wcd9330.h"
+ 
+@@ -22,10 +25,29 @@
+ #define I2S_PCM_SEL_I2S		0
+ #define I2S_PCM_SEL_OFFSET	1
+ 
++#define SPEAKER_VOLUME		"Speaker Driver Playback Volume"
++/* Output "speaker, stereo" in the ACDB file */
++#define ACDB_ID_SPEAKER		15
++/* Multi-band compressor and limiter */
++#define AUDPROC_MODULE_ID_MBDRC	0x00010c06
++#define AUDPROC_PARAM_ID_MBDRC_CONFIG	0x00010c08
++/* The configuration: number of bands, five values, then each band */
++#define MBDRC_HEADER_SIZE	12
++#define MBDRC_BAND_SIZE		64
++#define MBDRC_BAND_MODE		2
++#define MBDRC_MAX_BANDS		5
++
+ struct apq8096_data {
+ 	void __iomem *quat_mux;
+ 	struct snd_soc_jack jack;
+ 	bool jack_setup;
++
++	/* Compressor for the loudspeaker, with the values of the firmware */
++	struct snd_soc_card *card;
++	const struct firmware *acdb;
++	struct q6routing_port_cal speaker_cal;
++	struct work_struct limit_work;
++	u32 safe_volume;
+ };
+ 
+ static struct snd_soc_jack_pin apq8096_jack_pins[] = {
+@@ -208,6 +230,133 @@ static int apq8096_init(struct snd_soc_pcm_runtime *rtd)
+ 	return 0;
+ }
+ 
++/* Without the compressor the speaker must not get the full volume */
++static void apq8096_limit_speaker(struct work_struct *work)
++{
++	struct apq8096_data *priv = container_of(work, struct apq8096_data,
++						 limit_work);
++
++	if (!priv->safe_volume)
++		return;
++	dev_warn(priv->card->dev, "speaker compressor off, volume limited\n");
++	if (snd_soc_limit_volume(priv->card, SPEAKER_VOLUME, priv->safe_volume))
++		dev_err(priv->card->dev, "Failed to limit the volume\n");
++}
++
++/* Called while a stream is prepared: setting a control there can deadlock */
++static void apq8096_speaker_cal_failed(void *data)
++{
++	struct apq8096_data *priv = data;
++
++	schedule_work(&priv->limit_work);
++}
++
++/*
++ * The file has values for the compressor, more than -15 dBFS is compressed
++ * 20:1, but leaves it off in every band. Only a limiter at full scale is left
++ * then. Switch the bands on, to protect the speaker.
++ */
++static int apq8096_enable_compressor(struct apq8096_data *priv)
++{
++	struct q6routing_port_cal *cal = &priv->speaker_cal;
++
++	for (int i = 0; i < cal->num_params; i++) {
++		struct q6adm_param *p = &cal->params[i];
++		u16 bands;
++		u8 *cfg;
++
++		if (p->module_id != AUDPROC_MODULE_ID_MBDRC ||
++		    p->param_id != AUDPROC_PARAM_ID_MBDRC_CONFIG)
++			continue;
++		if (p->size < MBDRC_HEADER_SIZE)
++			return -EINVAL;
++		bands = get_unaligned_le16(p->data);
++		if (!bands || bands > MBDRC_MAX_BANDS ||
++		    p->size < MBDRC_HEADER_SIZE + bands * MBDRC_BAND_SIZE)
++			return -EINVAL;
++
++		cfg = devm_kmemdup(priv->card->dev, p->data, p->size,
++				   GFP_KERNEL);
++		if (!cfg)
++			return -ENOMEM;
++		for (int b = 0; b < bands; b++)
++			put_unaligned_le16(1, cfg + MBDRC_HEADER_SIZE +
++					   b * MBDRC_BAND_SIZE +
++					   MBDRC_BAND_MODE);
++		p->data = cfg;
++		return bands;
++	}
++
++	return -ENOENT;
++}
++
++static int apq8096_load_speaker_cal(struct apq8096_data *priv)
++{
++	struct device *dev = priv->card->dev;
++	const char *name;
++	int ret;
++
++	if (priv->acdb)
++		return 0;
++
++	ret = of_property_read_string(dev->of_node, "firmware-name", &name);
++	if (ret)
++		return ret;
++	ret = firmware_request_nowarn(&priv->acdb, name, dev);
++	if (ret) {
++		priv->acdb = NULL;
++		dev_warn(dev, "no speaker calibration %s: %d\n", name, ret);
++		return ret;
++	}
++
++	ret = q6acdb_parse_playback(dev, priv->acdb->data, priv->acdb->size,
++				    ACDB_ID_SPEAKER, 48000,
++				    &priv->speaker_cal);
++	if (!ret)
++		ret = apq8096_enable_compressor(priv);
++	if (ret < 0) {
++		dev_err(dev, "Invalid speaker calibration %s: %d\n", name,
++			ret);
++		release_firmware(priv->acdb);
++		priv->acdb = NULL;
++		return ret;
++	}
++
++	priv->speaker_cal.required_module = AUDPROC_MODULE_ID_MBDRC;
++	priv->speaker_cal.failed = apq8096_speaker_cal_failed;
++	priv->speaker_cal.priv = priv;
++	dev_info(dev, "speaker compressor: topology %#x, %d parameters, %d bands on\n",
++		 priv->speaker_cal.topology, priv->speaker_cal.num_params, ret);
++	return 0;
++}
++
++static int apq8096_late_probe(struct snd_soc_card *card)
++{
++	struct apq8096_data *priv = snd_soc_card_get_drvdata(card);
++
++	if (apq8096_load_speaker_cal(priv) ||
++	    q6routing_set_port_cal(QUATERNARY_MI2S_RX, &priv->speaker_cal))
++		apq8096_limit_speaker(&priv->limit_work);
++
++	return 0;
++}
++
++static int apq8096_card_remove(struct snd_soc_card *card)
++{
++	struct apq8096_data *priv = snd_soc_card_get_drvdata(card);
++
++	q6routing_set_port_cal(QUATERNARY_MI2S_RX, NULL);
++	cancel_work_sync(&priv->limit_work);
++	return 0;
++}
++
++static void apq8096_release_acdb(void *data)
++{
++	struct apq8096_data *priv = data;
++
++	release_firmware(priv->acdb);
++}
++
+ static void apq8096_add_be_ops(struct snd_soc_card *card)
+ {
+ 	struct snd_soc_dai_link *link;
+@@ -250,6 +399,16 @@ static int apq8096_platform_probe(struct platform_device *pdev)
+ 			return PTR_ERR(priv->quat_mux);
+ 	}
+ 
++	priv->card = card;
++	INIT_WORK(&priv->limit_work, apq8096_limit_speaker);
++	of_property_read_u32(dev->of_node, "qcom,speaker-safe-volume",
++			     &priv->safe_volume);
++	ret = devm_add_action(dev, apq8096_release_acdb, priv);
++	if (ret)
++		return ret;
++
++	card->late_probe = apq8096_late_probe;
++	card->remove = apq8096_card_remove;
+ 	card->driver_name = "apq8096";
+ 	card->dev = dev;
+ 	card->owner = THIS_MODULE;
+diff --git a/sound/soc/qcom/qdsp6/Makefile b/sound/soc/qcom/qdsp6/Makefile
+index 67267304e..c7f743bac 100644
+--- a/sound/soc/qcom/qdsp6/Makefile
++++ b/sound/soc/qcom/qdsp6/Makefile
+@@ -9,6 +9,7 @@ obj-$(CONFIG_SND_SOC_QDSP6_AFE_DAI) += q6afe-dai.o
+ obj-$(CONFIG_SND_SOC_QDSP6_AFE_CLOCKS) += q6afe-clocks.o
+ obj-$(CONFIG_SND_SOC_QDSP6_ADM) += q6adm.o
+ obj-$(CONFIG_SND_SOC_QDSP6_ROUTING) += q6routing.o
++obj-$(CONFIG_SND_SOC_QDSP6_ACDB) += q6acdb.o
+ obj-$(CONFIG_SND_SOC_QDSP6_ASM) += q6asm.o
+ obj-$(CONFIG_SND_SOC_QDSP6_ASM_DAI) += q6asm-dai.o
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6acdb.c b/sound/soc/qcom/qdsp6/q6acdb.c
+new file mode 100644
+index 000000000..fbeb0d283
+--- /dev/null
++++ b/sound/soc/qcom/qdsp6/q6acdb.c
+@@ -0,0 +1,201 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Reads the post processing of an output from an ACDB file, the audio
++ * calibration database that comes with the firmware of the phone.
++ *
++ * The file is a list of chunks: an 8 byte name, the length and the data, all
++ * little endian. A lookup table (LUT0) has rows of keys, each followed by an
++ * offset into a table of module and parameter IDs (CDFT) and one into a table
++ * of offsets (CDOT) of their values in the data pool. Every value there
++ * starts with its length.
++ */
++#include <linux/device.h>
++#include <linux/module.h>
++#include <linux/sizes.h>
++#include <linux/unaligned.h>
++#include "q6acdb.h"
++
++#define ACDB_MAGIC		"QCMSNDDB"
++#define ACDB_NAME_LEN		8
++#define ACDB_FIRST_CHUNK	32
++
++/* Property of an output: the chain of modules for each kind of playback */
++#define ACDB_PROP_TOPOLOGIES	0x000113ad
++/* Music and other media */
++#define ACDB_APP_PLAYBACK	0x00011134
++
++struct acdb_chunk {
++	const u8 *data;
++	u32 size;
++};
++
++static int acdb_find(const u8 *data, size_t size, const char *name,
++		     struct acdb_chunk *chunk)
++{
++	size_t pos = ACDB_FIRST_CHUNK;
++
++	while (pos + ACDB_NAME_LEN + 4 <= size) {
++		u32 len = get_unaligned_le32(data + pos + ACDB_NAME_LEN);
++		const u8 *id = data + pos;
++
++		pos += ACDB_NAME_LEN + 4;
++		if (len > size - pos)
++			break;
++		if (!memcmp(id, name, ACDB_NAME_LEN)) {
++			chunk->data = data + pos;
++			chunk->size = len;
++			return 0;
++		}
++		pos += len;
++	}
++
++	return -ENOENT;
++}
++
++static int acdb_u32(const struct acdb_chunk *c, size_t pos, u32 *val)
++{
++	if (c->size < 4 || pos > c->size - 4)
++		return -EINVAL;
++	*val = get_unaligned_le32(c->data + pos);
++	return 0;
++}
++
++/* Find the row that starts with the keys, return the columns after them */
++static int acdb_lookup(const struct acdb_chunk *lut, const u32 *keys,
++		       int num_keys, u32 *vals, int num_vals)
++{
++	int cols = num_keys + num_vals;
++	u32 rows, val;
++	int i;
++
++	if (acdb_u32(lut, 0, &rows) || rows > (lut->size - 4) / (cols * 4))
++		return -EINVAL;
++
++	for (u32 row = 0; row < rows; row++) {
++		size_t pos = 4 + (size_t)row * cols * 4;
++
++		for (i = 0; i < num_keys; i++)
++			if (acdb_u32(lut, pos + i * 4, &val) || val != keys[i])
++				break;
++		if (i < num_keys)
++			continue;
++		for (i = 0; i < num_vals; i++)
++			if (acdb_u32(lut, pos + (num_keys + i) * 4, &vals[i]))
++				return -EINVAL;
++		return 0;
++	}
++
++	return -ENOENT;
++}
++
++static int acdb_value(const struct acdb_chunk *pool, u32 pos,
++		      struct acdb_chunk *val)
++{
++	if (acdb_u32(pool, pos, &val->size) ||
++	    val->size > pool->size - pos - 4)
++		return -EINVAL;
++	val->data = pool->data + pos + 4;
++	return 0;
++}
++
++static int acdb_add_params(struct device *dev, const u8 *data, size_t size,
++			   const char *const names[3], const u32 keys[3],
++			   const struct acdb_chunk *pool,
++			   struct q6routing_port_cal *cal)
++{
++	struct acdb_chunk lut, cdft, cdot, val;
++	struct q6adm_param *params;
++	u32 offs[2], num, num_offs;
++	int ret;
++
++	ret = acdb_find(data, size, names[0], &lut) ?:
++	      acdb_find(data, size, names[1], &cdft) ?:
++	      acdb_find(data, size, names[2], &cdot) ?:
++	      acdb_lookup(&lut, keys, 3, offs, 2) ?:
++	      acdb_u32(&cdft, offs[0], &num) ?:
++	      acdb_u32(&cdot, offs[1], &num_offs);
++	if (ret)
++		return ret;
++	if (num != num_offs || num > cdft.size / 8)
++		return -EINVAL;
++
++	params = devm_krealloc_array(dev, cal->params, cal->num_params + num,
++				     sizeof(*params), GFP_KERNEL);
++	if (!params)
++		return -ENOMEM;
++	cal->params = params;
++
++	for (u32 i = 0; i < num; i++) {
++		struct q6adm_param *p = &params[cal->num_params];
++		u32 pos;
++
++		ret = acdb_u32(&cdft, offs[0] + 4 + i * 8, &p->module_id) ?:
++		      acdb_u32(&cdft, offs[0] + 8 + i * 8, &p->param_id) ?:
++		      acdb_u32(&cdot, offs[1] + 4 + i * 4, &pos) ?:
++		      acdb_value(pool, pos, &val);
++		if (ret)
++			return ret;
++		if (val.size > SZ_2K)
++			return -EINVAL;
++		p->size = val.size;
++		p->data = val.data;
++		cal->num_params++;
++	}
++
++	return 0;
++}
++
++/**
++ * q6acdb_parse_playback() - read the chain of modules and its parameters
++ *
++ * @dev: Device for allocations
++ * @data: ACDB file, must stay valid as long as @cal
++ * @size: Size of the file
++ * @acdb_id: ID of the output in the file
++ * @rate: Sample rate
++ * @cal: Result
++ *
++ * Return: Will be an negative on error or a zero on success.
++ */
++int q6acdb_parse_playback(struct device *dev, const void *data, size_t size,
++			  u32 acdb_id, u32 rate,
++			  struct q6routing_port_cal *cal)
++{
++	static const char *const fixed[] = { "ACGILUT0", "ACGICDFT", "ACGICDOT" };
++	static const char *const volume[] = { "ACGDLUT0", "ACGDCDFT", "ACGDCDOT" };
++	const u32 prop_keys[] = { acdb_id, ACDB_PROP_TOPOLOGIES };
++	const u32 fixed_keys[] = { acdb_id, rate, ACDB_APP_PLAYBACK };
++	/* The same for all volume steps, take the first */
++	const u32 volume_keys[] = { acdb_id, ACDB_APP_PLAYBACK, 0 };
++	struct acdb_chunk props, pool, topologies;
++	u32 pos, app;
++	int ret;
++
++	if (size < ACDB_FIRST_CHUNK || memcmp(data, ACDB_MAGIC, ACDB_NAME_LEN))
++		return -EINVAL;
++
++	ret = acdb_find(data, size, "DPROPLUT", &props) ?:
++	      acdb_find(data, size, "DATAPOOL", &pool) ?:
++	      acdb_lookup(&props, prop_keys, 2, &pos, 1) ?:
++	      acdb_value(&pool, pos, &topologies);
++	if (ret)
++		return ret;
++
++	cal->topology = 0;
++	for (pos = 0; !acdb_u32(&topologies, pos, &app); pos += 8) {
++		if (app != ACDB_APP_PLAYBACK)
++			continue;
++		ret = acdb_u32(&topologies, pos + 4, &cal->topology);
++		break;
++	}
++	if (ret || !cal->topology)
++		return -EINVAL;
++
++	cal->num_params = 0;
++	return acdb_add_params(dev, data, size, fixed, fixed_keys, &pool, cal) ?:
++	       acdb_add_params(dev, data, size, volume, volume_keys, &pool, cal);
++}
++EXPORT_SYMBOL_GPL(q6acdb_parse_playback);
++
++MODULE_DESCRIPTION("Q6 audio calibration database");
++MODULE_LICENSE("GPL");
+diff --git a/sound/soc/qcom/qdsp6/q6acdb.h b/sound/soc/qcom/qdsp6/q6acdb.h
+new file mode 100644
+index 000000000..39d4637bb
+--- /dev/null
++++ b/sound/soc/qcom/qdsp6/q6acdb.h
+@@ -0,0 +1,13 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef __Q6_ACDB_H__
++#define __Q6_ACDB_H__
++
++#include "q6routing.h"
++
++struct device;
++
++int q6acdb_parse_playback(struct device *dev, const void *data, size_t size,
++			  u32 acdb_id, u32 rate,
++			  struct q6routing_port_cal *cal);
++
++#endif /* __Q6_ACDB_H__ */
+diff --git a/sound/soc/qcom/qdsp6/q6adm.c b/sound/soc/qcom/qdsp6/q6adm.c
+index db0ae71f2..175b338f5 100644
+--- a/sound/soc/qcom/qdsp6/q6adm.c
++++ b/sound/soc/qcom/qdsp6/q6adm.c
+@@ -24,6 +24,7 @@
+ #define ADM_CMD_DEVICE_OPEN_V5		0x00010326
+ #define ADM_CMDRSP_DEVICE_OPEN_V5	0x00010329
+ #define ADM_CMD_DEVICE_CLOSE_V5		0x00010327
++#define ADM_CMD_SET_PP_PARAMS_V5	0x00010328
+ #define ADM_CMD_MATRIX_MAP_ROUTINGS_V5	0x00010325
+ 
+ #define TIMEOUT_MS 1000
+@@ -77,6 +78,19 @@ struct q6adm_cmd_device_open_v5 {
+ 	u8 dev_channel_mapping[8];
+ } __packed;
+ 
++/* The parameter follows in the same packet when the address is 0 */
++struct q6adm_cmd_set_pp_params_v5 {
++	u32 payload_addr_lsw;
++	u32 payload_addr_msw;
++	u32 mem_map_handle;
++	u32 payload_size;
++	u32 module_id;
++	u32 param_id;
++	u16 param_size;
++	u16 reserved;
++	u8 data[];
++} __packed;
++
+ struct q6adm_cmd_matrix_map_routings_v5 {
+ 	u32 matrix_id;
+ 	u32 num_sessions;
+@@ -219,6 +233,7 @@ static int q6adm_callback(struct apr_device *adev, const struct apr_resp_pkt *da
+ 		switch (result->opcode) {
+ 		case ADM_CMD_DEVICE_OPEN_V5:
+ 		case ADM_CMD_DEVICE_CLOSE_V5:
++		case ADM_CMD_SET_PP_PARAMS_V5:
+ 			list_for_each_entry(copp, &adm->copps_list, node) {
+ 				if ((port_idx == copp->afe_port) && (copp_idx == copp->copp_idx)) {
+ 					copp->result = *result;
+@@ -444,6 +459,51 @@ int q6adm_get_copp_id(struct q6copp *copp)
+ }
+ EXPORT_SYMBOL_GPL(q6adm_get_copp_id);
+ 
++/**
++ * q6adm_set_param() - set a parameter of a post processing module
++ *
++ * @dev: Pointer to adm child device.
++ * @copp: Pointer to valid copp
++ * @param: Module, parameter and its data
++ *
++ * Return: Will be an negative on error or a zero on success.
++ */
++int q6adm_set_param(struct device *dev, struct q6copp *copp,
++		    const struct q6adm_param *param)
++{
++	struct q6adm *adm = dev_get_drvdata(dev->parent);
++	struct q6adm_cmd_set_pp_params_v5 *cmd;
++	size_t size = ALIGN(param->size, 4);
++	struct apr_pkt *pkt;
++	int ret, pkt_size = APR_HDR_SIZE + sizeof(*cmd) + size;
++
++	void *p __free(kfree) = kzalloc(pkt_size, GFP_KERNEL);
++	if (!p)
++		return -ENOMEM;
++
++	pkt = p;
++	cmd = p + APR_HDR_SIZE;
++	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
++					   APR_HDR_LEN(APR_HDR_SIZE),
++					   APR_PKT_VER);
++	pkt->hdr.pkt_size = pkt_size;
++	pkt->hdr.src_port = q6afe_get_port_id(copp->afe_port);
++	pkt->hdr.dest_port = copp->id;
++	pkt->hdr.token = copp->afe_port << 16 | copp->copp_idx;
++	pkt->hdr.opcode = ADM_CMD_SET_PP_PARAMS_V5;
++	cmd->payload_size = sizeof(*cmd) -
++			    offsetof(struct q6adm_cmd_set_pp_params_v5,
++				     module_id) + size;
++	cmd->module_id = param->module_id;
++	cmd->param_id = param->param_id;
++	cmd->param_size = size;
++	memcpy(cmd->data, param->data, param->size);
++
++	ret = q6adm_apr_send_copp_pkt(adm, copp, pkt, 0);
++	return ret < 0 ? ret : 0;
++}
++EXPORT_SYMBOL_GPL(q6adm_set_param);
++
+ /**
+  * q6adm_matrix_map() - Map asm streams and afe ports using payload
+  *
+diff --git a/sound/soc/qcom/qdsp6/q6adm.h b/sound/soc/qcom/qdsp6/q6adm.h
+index 4f56999b7..97b77a2a2 100644
+--- a/sound/soc/qcom/qdsp6/q6adm.h
++++ b/sound/soc/qcom/qdsp6/q6adm.h
+@@ -15,12 +15,22 @@ struct route_payload {
+ 	int port_id[MAX_COPPS_PER_PORT];
+ };
+ 
++/* Parameter of a post processing module */
++struct q6adm_param {
++	u32 module_id;
++	u32 param_id;
++	u32 size;
++	const void *data;
++};
++
+ struct q6copp;
+ struct q6copp *q6adm_open(struct device *dev, int port_id, int path, int rate,
+ 			   int channel_mode, int topology, int perf_mode,
+ 			   uint16_t bit_width, int app_type, int acdb_id);
+ int q6adm_close(struct device *dev, struct q6copp *copp);
+ int q6adm_get_copp_id(struct q6copp *copp);
++int q6adm_set_param(struct device *dev, struct q6copp *copp,
++		    const struct q6adm_param *param);
+ int q6adm_matrix_map(struct device *dev, int path,
+ 		     struct route_payload payload_map, int perf_mode);
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6routing.c b/sound/soc/qcom/qdsp6/q6routing.c
+index d076c99f1..4eee58763 100644
+--- a/sound/soc/qcom/qdsp6/q6routing.c
++++ b/sound/soc/qcom/qdsp6/q6routing.c
+@@ -370,12 +370,56 @@ struct session_data {
+ struct msm_routing_data {
+ 	struct session_data sessions[MAX_SESSIONS];
+ 	struct session_data port_data[AFE_MAX_PORTS];
++	const struct q6routing_port_cal *port_cal[AFE_MAX_PORTS];
+ 	struct device *dev;
+ 	struct mutex lock;
+ };
+ 
+ static struct msm_routing_data *routing_data;
+ 
++/**
++ * q6routing_set_port_cal() - set the post processing of a backend port
++ *
++ * @port_id: Backend port
++ * @cal: Description, must stay valid until it is replaced; NULL for none
++ *
++ * Return: Will be an negative on error or a zero on success.
++ */
++int q6routing_set_port_cal(int port_id, const struct q6routing_port_cal *cal)
++{
++	if (!routing_data)
++		return -ENODEV;
++	if (port_id < 0 || port_id >= AFE_MAX_PORTS)
++		return -EINVAL;
++
++	mutex_lock(&routing_data->lock);
++	routing_data->port_cal[port_id] = cal;
++	mutex_unlock(&routing_data->lock);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(q6routing_set_port_cal);
++
++static int q6routing_send_cal(struct q6copp *copp,
++			      const struct q6routing_port_cal *cal)
++{
++	int i, ret;
++
++	for (i = 0; i < cal->num_params; i++) {
++		ret = q6adm_set_param(routing_data->dev, copp, &cal->params[i]);
++		if (!ret)
++			continue;
++		dev_warn(routing_data->dev,
++			 "post processing module %#x parameter %#x: %d\n",
++			 cal->params[i].module_id, cal->params[i].param_id,
++			 ret);
++		if (cal->params[i].module_id == cal->required_module)
++			return ret;
++	}
++
++	return 0;
++}
++
+ /**
+  * q6routing_stream_open() - Register a new stream for route setup
+  *
+@@ -393,6 +437,7 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
+ 	struct route_payload payload;
+ 	struct q6copp *copp;
+ 	int copp_idx;
++	const struct q6routing_port_cal *cal;
+ 	struct session_data *session, *pdata;
+ 
+ 	if (!routing_data) {
+@@ -418,13 +463,27 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
+ 	session->bits_per_sample = pdata->bits_per_sample;
+ 
+ 	payload.num_copps = 0; /* only RX needs to use payload */
+-	topology = NULL_COPP_TOPOLOGY;
++	cal = routing_data->port_cal[session->port_id];
++	topology = cal ? cal->topology : NULL_COPP_TOPOLOGY;
+ 	copp = q6adm_open(routing_data->dev, session->port_id,
+ 			      session->path_type, session->sample_rate,
+ 			      session->channels, topology, perf_mode,
+ 			      session->bits_per_sample, 0, 0);
+ 
++	if (cal && !IS_ERR_OR_NULL(copp) && q6routing_send_cal(copp, cal)) {
++		q6adm_close(routing_data->dev, copp);
++		copp = NULL;
++	}
++
+ 	if (IS_ERR_OR_NULL(copp)) {
++		if (cal) {
++			/* Not with this stream, the volume may be too high */
++			dev_err(routing_data->dev,
++				"no post processing on port %d from now on\n",
++				session->port_id);
++			routing_data->port_cal[session->port_id] = NULL;
++			cal->failed(cal->priv);
++		}
+ 		mutex_unlock(&routing_data->lock);
+ 		return -EINVAL;
+ 	}
+diff --git a/sound/soc/qcom/qdsp6/q6routing.h b/sound/soc/qcom/qdsp6/q6routing.h
+index 35514e651..0245f50c1 100644
+--- a/sound/soc/qcom/qdsp6/q6routing.h
++++ b/sound/soc/qcom/qdsp6/q6routing.h
+@@ -2,6 +2,29 @@
+ #ifndef _Q6_PCM_ROUTING_H
+ #define _Q6_PCM_ROUTING_H
+ 
++#include "q6adm.h"
++
++/**
++ * struct q6routing_port_cal - post processing for a backend port
++ *
++ * @topology: chain of modules to load
++ * @required_module: playback without it is not safe; others may fail
++ * @num_params: number of @params
++ * @params: parameters, sent before a stream starts
++ * @failed: called when the chain or the required module can not be set up;
++ *	    must not take locks of the sound card
++ * @priv: argument for @failed
++ */
++struct q6routing_port_cal {
++	u32 topology;
++	u32 required_module;
++	int num_params;
++	struct q6adm_param *params;
++	void (*failed)(void *priv);
++	void *priv;
++};
++
++int q6routing_set_port_cal(int port_id, const struct q6routing_port_cal *cal);
+ int q6routing_stream_open(int fedai_id, int perf_mode,
+ 			   int stream_id, int stream_type);
+ void q6routing_stream_close(int fedai_id, int stream_type);
+-- 
+2.43.0
+
