@@ -7,14 +7,38 @@ Subject: [PATCH] power: supply: qcom-smbchg, qcom-pmi8994-fg: battery limits
 Charging was allowed down to -10 degrees C, with full current when cool,
 full voltage when warm and no time limit. Take the limits from the Windows
 ACPI tables (PMBT.BJTA) and the charger configuration in Microsoft's UEFI:
-no charging below 0 degrees C, less current below 10, less voltage above
-45, and a charge timeout.
+no charging below 0 degrees C, less current below 10, less current and
+voltage above 45, and a charge timeout.
+
+The charger has one step for the current, a value and not a reduction:
+900 mA, the next below the 950 mA of the UEFI. It has no hysteresis, lowers
+the voltage at the same 45 degrees C, and the fuel gauge stops measuring the
+capacity there. So lower the current alone to 950 mA from 43 degrees C until
+the battery is back at 40. This stage is not from Microsoft.
+
+Add a charge limit, also not from Microsoft: charge_control_end_threshold
+and charge_control_start_threshold of the battery, 100 % by default. The
+charger stops charging at the end and goes on at the start threshold, 5 %
+below the end if not set, and keeps supplying the phone. The capacity is
+only measured without a limit, it needs a complete charge.
 
 Fuel gauge: the battery profile recognises the end of charge only above
 4378 mV, but the charger stops at 4350 mV. Add the setpoint of the 3.10
 driver (qcom,fg-cc-cv-threshold-mv) and set it to 4340 mV. Report empty at
-3.3 V, where Microsoft shuts the phone down, instead of 2.8 V. Recharge at
-95 % as the 3.10 device tree, not at 99 %.
+3.2 V, as Microsoft's battery manager sets the gauge up (VCutOff in its
+registry key, which overrides the 3.4 V in ACPI), instead of 2.8 V. Recharge at 95 % as the 3.10 device tree, not at 99 %.
+
+Shut down when the battery is empty. Windows does that at the critical
+battery level, 1 % in the active power scheme of the phone, while no charger
+is connected; a plain Linux system has nothing for it. Do the same, and also
+at the 3.2 V cutoff in case the estimate of the gauge is wrong, each after
+three samples in a row. Set the voltage of the gauge's empty flag and its low
+battery alarm as Windows, use the empty interrupt, also to wake the phone up,
+and report 0 % when the flag is still set after 1.5 s, as the 3.10 driver.
+
+Stop the watchdog of the charger. Microsoft's UEFI starts and serves it while
+it charges an empty battery and leaves it running, so the charger gave up
+soon after the system was booted. The 3.10 driver does not use it either.
 
 Input current as Microsoft's battery manager sets it: the Type-C current,
 from Rp or from a USB PD contract, up to 3 A with AICL (was 1.5 A), 2 A
@@ -35,20 +59,51 @@ the input suspended, do not report it as a cable, and keep APSD away from
 D+/D-, which belong to the USB host then. APSD comes back when VBUS is
 gone. ONLINE is no longer writable from user space.
 ---
- .../power/supply/qcom,pmi8994-fg.yaml         |   5 +
- .../bindings/power/supply/qcom,smbchg.yaml    |  17 +
- .../msm8994-msft-lumia-octagon-cityman.dts    |   9 +
- .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  |  15 +-
- drivers/power/supply/qcom-pmi8994-fg.c        |  15 +
- drivers/power/supply/qcom-smbchg.c            | 343 +++++++++++++++---
- drivers/power/supply/qcom-smbchg.h            |  23 ++
- 7 files changed, 372 insertions(+), 55 deletions(-)
+ .../power/supply/qcom,pmi8994-fg.yaml         |  24 +
+ .../bindings/power/supply/qcom,smbchg.yaml    |  33 ++
+ .../msm8994-msft-lumia-octagon-cityman.dts    |  14 +
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  |  22 +-
+ arch/arm64/boot/dts/qcom/pmi8994.dtsi         |   2 +
+ drivers/power/supply/qcom-pmi8994-fg.c        | 233 +++++++-
+ drivers/power/supply/qcom-smbchg.c            | 545 ++++++++++++++++--
+ drivers/power/supply/qcom-smbchg.h            |  41 ++
+ 8 files changed, 838 insertions(+), 76 deletions(-)
 
 diff --git a/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml b/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml
-index 62a05dad2..2bfbe0b66 100644
+index 62a05dad2..e519a2a92 100644
 --- a/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml
 +++ b/Documentation/devicetree/bindings/power/supply/qcom,pmi8994-fg.yaml
-@@ -70,6 +70,11 @@ properties:
+@@ -30,6 +30,12 @@ properties:
+     maxItems: 1
+     description: FG_SOC peripheral base (0x4000 on PMI8994)
+ 
++  interrupts:
++    maxItems: 1
++
++  interrupt-names:
++    const: empty-soc
++
+   qcom,batt-id-kohm:
+     $ref: /schemas/types.yaml#/definitions/uint32
+     description: Expected battery ID resistor in kΩ
+@@ -66,10 +72,28 @@ properties:
+ 
+   qcom,fg-cutoff-voltage-mv:
+     $ref: /schemas/types.yaml#/definitions/uint32
++  qcom,irq-volt-empty-mv:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: Battery voltage below which the gauge reports empty
++  qcom,fg-vbatt-low-threshold:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description: Battery voltage below which the gauge reports a low battery
++  qcom,shutdown-soc:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    minimum: 1
++    maximum: 100
++    description:
++      Capacity in percent at which the system is shut down while no charger
++      is connected. It is also shut down at the cutoff voltage.
+   qcom,fg-iterm-ma:
      $ref: /schemas/types.yaml#/definitions/uint32
    qcom,fg-chg-iterm-ma:
      $ref: /schemas/types.yaml#/definitions/uint32
@@ -61,16 +116,17 @@ index 62a05dad2..2bfbe0b66 100644
      $ref: /schemas/types.yaml#/definitions/uint32
  
 diff --git a/Documentation/devicetree/bindings/power/supply/qcom,smbchg.yaml b/Documentation/devicetree/bindings/power/supply/qcom,smbchg.yaml
-index 5ca0e9dac..2d025ed02 100644
+index 5ca0e9dac..8ae1c8f67 100644
 --- a/Documentation/devicetree/bindings/power/supply/qcom,smbchg.yaml
 +++ b/Documentation/devicetree/bindings/power/supply/qcom,smbchg.yaml
-@@ -107,6 +107,23 @@ properties:
+@@ -107,6 +107,39 @@ properties:
      description:
        OTG regulator subnode.
  
 +  qcom,fastchg-current-comp:
 +    $ref: /schemas/types.yaml#/definitions/uint32
-+    description: Charge current reduction in mA while the battery is cool.
++    description:
++      Charge current in mA while the battery is cool or warm.
 +    enum: [250, 700, 900, 1200]
 +
 +  qcom,float-voltage-comp:
@@ -79,6 +135,21 @@ index 5ca0e9dac..2d025ed02 100644
 +      Float voltage reduction, in float voltage steps, while the battery is
 +      warm.
 +    maximum: 63
++
++  qcom,throttle-decidegc:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description:
++      Battery temperature in 0.1 degrees C from which the charge current is
++      lowered to qcom,throttle-current-microamp.
++
++  qcom,throttle-clear-decidegc:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    description:
++      Battery temperature in 0.1 degrees C at which the full charge current
++      is allowed again.
++
++  qcom,throttle-current-microamp:
++    description: Charge current while throttled.
 +
 +  qcom,charging-timeout-mins:
 +    $ref: /schemas/types.yaml#/definitions/uint32
@@ -89,30 +160,35 @@ index 5ca0e9dac..2d025ed02 100644
    - compatible
    - reg
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
-index bf66573d0..241150d3a 100644
+index bf66573d0..7107a0035 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
 +++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
-@@ -106,6 +106,15 @@ codec {
+@@ -106,6 +106,20 @@ codec {
  
  &pmi8994_smbchg {
  	monitored-battery = <&battery>;
 +	/*
-+	 * Windows (ACPI PMBT.BJTA): 1.05 A below 10 degrees C, 4.196 V above 50.
-+	 * The charger has one step each: 2.0 - 1.2 A when cool, nine 20 mV
-+	 * steps (4.18 V) when warm.
++	 * Microsoft: 1.05 A below 10 degrees C (ACPI PMBT.BJTA), 950 mA and
++	 * 4.247 V above 45 (UEFI), 4.196 V above 50 (ACPI). The charger has
++	 * one step for the current, 900 mA when cool or warm, and one for the
++	 * voltage, nine times 20 mV less (4.18 V) when warm.
 +	 */
-+	qcom,fastchg-current-comp = <1200>;
++	qcom,fastchg-current-comp = <900>;
 +	qcom,float-voltage-comp = <9>;
++	/* Not from Microsoft: stay below the 45 degrees C if possible */
++	qcom,throttle-decidegc = <430>;
++	qcom,throttle-clear-decidegc = <400>;
++	qcom,throttle-current-microamp = <950000>;
 +	/* Windows gives up after 468 minutes; next larger hardware step */
 +	qcom,charging-timeout-mins = <768>;
  };
  
  &pmi8994_fg {
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
-index c28fd7e11..2bba69a73 100644
+index c28fd7e11..0ea9a4049 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
 +++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
-@@ -876,12 +876,17 @@ &pmi8994_fg {
+@@ -876,12 +876,24 @@ &pmi8994_fg {
  	qcom,thermal-coefficients = [EC 85 76 4A FC 35];
  	qcom,warm-bat-decidegc = <450>;
  	qcom,hot-bat-decidegc = <550>;
@@ -130,32 +206,160 @@ index c28fd7e11..2bba69a73 100644
 -	qcom,fg-cutoff-voltage-mv = <2800>;
 +	/* Float voltage 4350 mV - 10 mV; the battery profile has 4378 mV */
 +	qcom,fg-cc-cv-threshold-mv = <4340>;
-+	/* EmergencyShutdownVbatt in Microsoft's UEFI: empty at 3.3 V */
-+	qcom,fg-cutoff-voltage-mv = <3300>;
++	/*
++	 * Windows: 0 % and the empty flag at 3.2 V, alarm 50 mV below. The
++	 * registry (QcBattMngr\Platform, VCutOff) overrides the 3.4 V in ACPI.
++	 */
++	qcom,fg-cutoff-voltage-mv = <3200>;
++	qcom,irq-volt-empty-mv = <3200>;
++	qcom,fg-vbatt-low-threshold = <3150>;
++	/* Critical battery level of the active Windows power scheme */
++	qcom,shutdown-soc = <1>;
  };
  
  &pmi8994_smbchg {
+diff --git a/arch/arm64/boot/dts/qcom/pmi8994.dtsi b/arch/arm64/boot/dts/qcom/pmi8994.dtsi
+index 5d5d905e6..92a9581f8 100644
+--- a/arch/arm64/boot/dts/qcom/pmi8994.dtsi
++++ b/arch/arm64/boot/dts/qcom/pmi8994.dtsi
+@@ -105,6 +105,8 @@ pmi8994_mpps: mpps@a000 {
+ 		pmi8994_fg: fuel-gauge@4000 {
+ 			compatible = "qcom,pmi8994-fg";
+ 			reg = <0x4000>;
++			interrupts = <0x2 0x40 0x3 IRQ_TYPE_EDGE_BOTH>;
++			interrupt-names = "empty-soc";
+ 			status = "disabled";
+ 		};
+ 	};
 diff --git a/drivers/power/supply/qcom-pmi8994-fg.c b/drivers/power/supply/qcom-pmi8994-fg.c
-index 65aba6911..19c587eab 100644
+index 65aba6911..da17a4ed3 100644
 --- a/drivers/power/supply/qcom-pmi8994-fg.c
 +++ b/drivers/power/supply/qcom-pmi8994-fg.c
-@@ -80,6 +80,7 @@
+@@ -9,6 +9,7 @@
+ #include <linux/bitops.h>
+ #include <linux/cleanup.h>
+ #include <linux/delay.h>
++#include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/ktime.h>
+ #include <linux/math64.h>
+@@ -17,8 +18,10 @@
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm.h>
++#include <linux/pm_wakeirq.h>
+ #include <linux/power_supply.h>
+ #include <linux/property.h>
++#include <linux/reboot.h>
+ #include <linux/regmap.h>
+ #include <linux/slab.h>
+ #include <linux/types.h>
+@@ -43,6 +46,7 @@
+ #define REDO_FIRST_ESTIMATE		BIT(3)
+ #define RESTART_GO			BIT(0)
+ #define FIRST_EST_DONE_BIT		BIT(5)
++#define SOC_EMPTY_BIT			BIT(3)
+ 
+ #define MEM_INTF_CFG			0x40
+ #define MEM_INTF_CTL			0x41
+@@ -80,8 +84,11 @@
  #define CUTOFF_VOLTAGE_ADDR		0x40c
  #define TERM_CURRENT_ADDR		0x40c
  #define TERM_CURRENT_OFF		2
 +#define CC_CV_SETPOINT_ADDR		0x4f8
  #define CHG_TERM_ADDR			0x4f8
  #define CHG_TERM_OFF			2
++#define VBATT_LOW_ADDR			0x458
++#define VOLT_EMPTY_OFF			3
  #define RESUME_SOC_ADDR			0x45c
-@@ -162,6 +163,7 @@ struct pmi8994_fg {
+ #define RESUME_SOC_OFF			1
+ #define EXTERNAL_SENSE_SELECT		0x4ac
+@@ -132,8 +139,11 @@
+ #define MEMIF_TIMEOUT_MS		5000
+ #define FIRST_EST_TIMEOUT_MS		2000
+ #define BATT_ID_TIMEOUT_MS		250
++#define LIMIT_HYST_PCT			5
+ #define TELEM_PERIOD_MS			10000
+ #define TELEM_MAX_AGE_MS		60000
++#define EMPTY_DEBOUNCE_MS		1500
++#define CRITICAL_SAMPLES		3
+ #define MAX_SOC_TRIES			5
+ 
+ static const u8 bias_ua[] = {
+@@ -160,8 +170,12 @@ struct pmi8994_fg {
+ 	s32 jeita_decidegc[4];
+ 	bool has_jeita;
  	u32 cutoff_mv;
++	u32 volt_empty_mv;
++	u32 vbatt_low_mv;
++	u32 shutdown_soc;
  	u32 iterm_ma;
  	u32 chg_iterm_ma;
 +	u32 cc_cv_mv;
  	u32 resume_soc;
  	struct mutex telem_lock;
  	unsigned long telem_jiffies;
-@@ -707,6 +709,18 @@ static int fg_apply_board_settings(struct pmi8994_fg *fg)
+@@ -170,6 +184,11 @@ struct pmi8994_fg {
+ 	int temp_decidegc;
+ 	u32 soc_raw;
+ 	bool telem_valid;
++	bool limits_set;	/* the empty flag can be trusted */
++	bool soc_empty;
++	int empty_flags;
++	int critical_samples;
++	bool powering_off;
+ 	int memif_users;
+ 	struct work_struct sram_work;
+ 	struct delayed_work telem_work;
+@@ -179,6 +198,10 @@ struct pmi8994_fg {
+ 	u8 profile[FG_PROFILE_LEN];
+ 	bool has_profile;
+ 
++	/* Percent; start 0: LIMIT_HYST_PCT below end */
++	int limit_start;
++	int limit_end;
++
+ 	int learned_cap_uah;
+ 	bool learning;
+ 	s64 learning_uah;
+@@ -444,8 +467,12 @@ static int fg_get_monotonic_soc(struct pmi8994_fg *fg)
+ 
+ static int fg_capacity_pct(struct pmi8994_fg *fg)
+ {
+-	int msoc = fg_get_monotonic_soc(fg);
++	int msoc;
++
++	if (READ_ONCE(fg->soc_empty))
++		return 0;
+ 
++	msoc = fg_get_monotonic_soc(fg);
+ 	if (msoc < 0)
+ 		return msoc;
+ 	if (msoc == 0)
+@@ -692,6 +719,22 @@ static int fg_apply_board_settings(struct pmi8994_fg *fg)
+ 			goto out;
+ 	}
+ 
++	/* 8-bit thresholds, 9.766 mV per step from 2.5 V */
++	if (fg->vbatt_low_mv > 2500) {
++		data[0] = (fg->vbatt_low_mv - 2500) * 1000 / 9766;
++		rc = fg_mem_write(fg, VBATT_LOW_ADDR, 0, data, 1);
++		if (rc)
++			goto out;
++	}
++
++	if (fg->volt_empty_mv > 2500) {
++		data[0] = (fg->volt_empty_mv - 2500) * 1000 / 9766;
++		rc = fg_mem_write(fg, VBATT_LOW_ADDR, VOLT_EMPTY_OFF, data, 1);
++		if (rc)
++			goto out;
++		fg->limits_set = true;
++	}
++
+ 	if (fg->iterm_ma) {
+ 		fg_uv_to_adc((s64)(-(s32)fg->iterm_ma) * 1000, data);
+ 		rc = fg_mem_write(fg, TERM_CURRENT_ADDR, TERM_CURRENT_OFF,
+@@ -707,6 +750,18 @@ static int fg_apply_board_settings(struct pmi8994_fg *fg)
  			goto out;
  	}
  
@@ -174,16 +378,271 @@ index 65aba6911..19c587eab 100644
  	if (fg->resume_soc && fg->resume_soc < 100) {
  		data[0] = DIV_ROUND_CLOSEST(fg->resume_soc * FULL_SOC_RAW, 100);
  		rc = fg_mem_write(fg, RESUME_SOC_ADDR, RESUME_SOC_OFF, data, 1);
-@@ -1216,6 +1230,7 @@ static int fg_parse_dt(struct pmi8994_fg *fg)
+@@ -761,20 +816,6 @@ static int fg_update_telem(struct pmi8994_fg *fg)
+ 	return 0;
+ }
+ 
+-static void fg_telem_work(struct work_struct *work)
+-{
+-	struct pmi8994_fg *fg = container_of(to_delayed_work(work),
+-					     struct pmi8994_fg, telem_work);
+-	int rc;
+-
+-	rc = fg_update_telem(fg);
+-	if (rc)
+-		dev_err_ratelimited(fg->dev, "reading the gauge failed (%d)\n",
+-				    rc);
+-	queue_delayed_work(system_freezable_wq, &fg->telem_work,
+-			   msecs_to_jiffies(TELEM_PERIOD_MS));
+-}
+-
+ /* No values at all rather than old ones when the gauge stops answering */
+ static int fg_get_telem(struct pmi8994_fg *fg, enum power_supply_property psp,
+ 			int *val)
+@@ -826,6 +867,90 @@ static int fg_get_status(struct pmi8994_fg *fg)
+ 	return val.intval;
+ }
+ 
++/*
++ * The gauge sets the empty flag below qcom,irq-volt-empty-mv. As the 3.10
++ * driver, report 0 % when it is still set 1.5 s later. A short load peak on
++ * a weak battery must not count.
++ */
++static void fg_check_empty(struct pmi8994_fg *fg)
++{
++	unsigned int sts;
++	bool empty;
++
++	if (!fg->limits_set ||
++	    regmap_read(fg->regmap, fg->soc_base + REG_INT_RT_STS, &sts))
++		return;
++
++	fg->empty_flags = sts & SOC_EMPTY_BIT ? min(fg->empty_flags + 1, 2) : 0;
++	empty = fg->empty_flags > 1;
++	if (empty == fg->soc_empty)
++		return;
++	WRITE_ONCE(fg->soc_empty, empty);
++	dev_info(fg->dev, "battery %s\n", empty ? "empty" : "no longer empty");
++	power_supply_changed(fg->psy);
++}
++
++/*
++ * Windows shuts the phone down when the battery reaches the critical level
++ * and no charger is connected. Nothing in a plain Linux system does, so do it
++ * here. The level comes from the gauge's estimate, which can be wrong, so do
++ * the same when the voltage reaches the cutoff, then also with a charger: the
++ * load is higher than what it delivers.
++ */
++static void fg_check_shutdown(struct pmi8994_fg *fg)
++{
++	int mv = fg->voltage_uv / 1000;
++	int pct = fg_capacity_pct(fg);
++	bool critical;
++
++	if (!fg->shutdown_soc || fg->powering_off)
++		return;
++
++	critical = mv <= fg->cutoff_mv ||
++		   (fg->has_profile && pct >= 0 && pct <= fg->shutdown_soc &&
++		    power_supply_am_i_supplied(fg->psy) <= 0);
++	fg->critical_samples = critical ? fg->critical_samples + 1 : 0;
++	if (fg->critical_samples < CRITICAL_SAMPLES)
++		return;
++
++	fg->powering_off = true;
++	dev_crit(fg->dev, "battery empty (%d %%, %d mV), shutting down\n",
++		 pct, mv);
++	orderly_poweroff(true);
++}
++
++static void fg_telem_work(struct work_struct *work)
++{
++	struct pmi8994_fg *fg = container_of(to_delayed_work(work),
++					     struct pmi8994_fg, telem_work);
++	unsigned int delay = TELEM_PERIOD_MS;
++	int rc;
++
++	rc = fg_update_telem(fg);
++	if (rc)
++		dev_err_ratelimited(fg->dev, "reading the gauge failed (%d)\n",
++				    rc);
++	fg_check_empty(fg);
++	if (!rc)
++		fg_check_shutdown(fg);
++
++	/* Look again soon while it is not decided yet */
++	if (!fg->powering_off &&
++	    (fg->empty_flags == 1 || fg->critical_samples))
++		delay = EMPTY_DEBOUNCE_MS;
++	queue_delayed_work(system_freezable_wq, &fg->telem_work,
++			   msecs_to_jiffies(delay));
++}
++
++static irqreturn_t fg_empty_irq(int irq, void *data)
++{
++	struct pmi8994_fg *fg = data;
++
++	pm_wakeup_event(fg->dev, 5000);
++	mod_delayed_work(system_freezable_wq, &fg->telem_work, 0);
++	return IRQ_HANDLED;
++}
++
+ /*
+  * The gauge integrates the battery current in I_FILTERED. How much of it is
+  * lost to the filter depends on the number of 1.47 s gauge cycles since the
+@@ -893,6 +1018,9 @@ static void fg_learning_start(struct pmi8994_fg *fg)
+ 	u32 soc;
+ 	int uv;
+ 
++	/* It needs a complete charge */
++	if (READ_ONCE(fg->limit_end) < 100)
++		return;
+ 	if (fg->learned_cap_uah <= 0 || !fg_learning_temp_ok(fg))
+ 		return;
+ 	if (fg_battery_soc_raw(fg, &soc) ||
+@@ -1127,6 +1255,17 @@ static void fg_sram_work(struct work_struct *work)
+ 	mod_delayed_work(system_freezable_wq, &fg->telem_work, 0);
+ }
+ 
++/* With an end of 100 % the hardware recharges by itself, qcom,resume-soc */
++static int fg_limit_start(struct pmi8994_fg *fg)
++{
++	int start = READ_ONCE(fg->limit_start);
++	int end = READ_ONCE(fg->limit_end);
++
++	if (!start || start >= end || end == 100)
++		start = max(end - LIMIT_HYST_PCT, 0);
++	return start;
++}
++
+ static int fg_get_property(struct power_supply *psy,
+ 			   enum power_supply_property psp,
+ 			   union power_supply_propval *val)
+@@ -1167,6 +1306,12 @@ static int fg_get_property(struct power_supply *psy,
+ 			return -ENODATA;
+ 		val->intval = fg->learned_cap_uah;
+ 		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		val->intval = fg_limit_start(fg);
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		val->intval = READ_ONCE(fg->limit_end);
++		return 0;
+ 	case POWER_SUPPLY_PROP_TECHNOLOGY:
+ 		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
+ 		return 0;
+@@ -1178,7 +1323,39 @@ static int fg_get_property(struct power_supply *psy,
+ 	}
+ }
+ 
++/* The charger driver reads the thresholds every 10 s while it is connected */
++static int fg_set_property(struct power_supply *psy,
++			   enum power_supply_property psp,
++			   const union power_supply_propval *val)
++{
++	struct pmi8994_fg *fg = power_supply_get_drvdata(psy);
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
++		if (val->intval < 0 || val->intval >= READ_ONCE(fg->limit_end))
++			return -EINVAL;
++		WRITE_ONCE(fg->limit_start, val->intval);
++		return 0;
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		if (val->intval < 1 || val->intval > 100)
++			return -EINVAL;
++		WRITE_ONCE(fg->limit_end, val->intval);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int fg_property_is_writeable(struct power_supply *psy,
++				    enum power_supply_property psp)
++{
++	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
++	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD;
++}
++
+ static enum power_supply_property fg_props[] = {
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+ 	POWER_SUPPLY_PROP_STATUS,
+ 	POWER_SUPPLY_PROP_PRESENT,
+ 	POWER_SUPPLY_PROP_CAPACITY,
+@@ -1199,6 +1376,8 @@ static const struct power_supply_desc fg_desc = {
+ 	.properties = fg_props,
+ 	.num_properties = ARRAY_SIZE(fg_props),
+ 	.get_property = fg_get_property,
++	.set_property = fg_set_property,
++	.property_is_writeable = fg_property_is_writeable,
+ 	.external_power_changed = fg_external_power_changed,
+ };
+ 
+@@ -1214,8 +1393,12 @@ static int fg_parse_dt(struct pmi8994_fg *fg)
+ 	fg->mem_base = FG_MEMIF_BASE;
+ 
  	device_property_read_u32(dev, "qcom,fg-cutoff-voltage-mv", &fg->cutoff_mv);
++	device_property_read_u32(dev, "qcom,irq-volt-empty-mv", &fg->volt_empty_mv);
++	device_property_read_u32(dev, "qcom,fg-vbatt-low-threshold", &fg->vbatt_low_mv);
++	device_property_read_u32(dev, "qcom,shutdown-soc", &fg->shutdown_soc);
  	device_property_read_u32(dev, "qcom,fg-iterm-ma", &fg->iterm_ma);
  	device_property_read_u32(dev, "qcom,fg-chg-iterm-ma", &fg->chg_iterm_ma);
 +	device_property_read_u32(dev, "qcom,fg-cc-cv-threshold-mv", &fg->cc_cv_mv);
  	device_property_read_u32(dev, "qcom,resume-soc", &fg->resume_soc);
  	fg->has_rslow =
  		!device_property_read_u32(dev, "qcom,chg-rs-to-rslow", &fg->rslow_rs) &&
+@@ -1316,7 +1499,7 @@ static int fg_probe(struct platform_device *pdev)
+ 	struct power_supply_battery_info *info;
+ 	struct pmi8994_fg *fg;
+ 	unsigned int type, subtype;
+-	int rc;
++	int rc, irq;
+ 
+ 	fg = devm_kzalloc(&pdev->dev, sizeof(*fg), GFP_KERNEL);
+ 	if (!fg)
+@@ -1373,6 +1556,8 @@ static int fg_probe(struct platform_device *pdev)
+ 
+ 	fg->has_rslow &= fg->has_profile;
+ 
++	fg->limit_end = 100;
++
+ 	/* Have values ready when the battery is registered */
+ 	rc = fg_update_telem(fg);
+ 	if (rc)
+@@ -1394,6 +1579,21 @@ static int fg_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	platform_set_drvdata(pdev, fg);
++
++	/* Without the interrupt, the voltage is still checked every 10 s */
++	irq = platform_get_irq_byname_optional(pdev, "empty-soc");
++	if (irq > 0) {
++		rc = devm_request_threaded_irq(&pdev->dev, irq, NULL,
++					       fg_empty_irq, IRQF_ONESHOT,
++					       "fg-empty-soc", fg);
++		if (rc) {
++			dev_warn(&pdev->dev, "no empty interrupt (%d)\n", rc);
++		} else {
++			device_init_wakeup(&pdev->dev, true);
++			dev_pm_set_wake_irq(&pdev->dev, irq);
++		}
++	}
++
+ 	schedule_work(&fg->sram_work);
+ 	return 0;
+ }
+@@ -1402,6 +1602,7 @@ static void fg_remove(struct platform_device *pdev)
+ {
+ 	struct pmi8994_fg *fg = platform_get_drvdata(pdev);
+ 
++	dev_pm_clear_wake_irq(&pdev->dev);
+ 	cancel_work_sync(&fg->sram_work);
+ 	disable_delayed_work_sync(&fg->charge_work);
+ 	disable_delayed_work_sync(&fg->telem_work);
 diff --git a/drivers/power/supply/qcom-smbchg.c b/drivers/power/supply/qcom-smbchg.c
-index 900fd9a57..8b979bd58 100644
+index 900fd9a57..2e31bef9e 100644
 --- a/drivers/power/supply/qcom-smbchg.c
 +++ b/drivers/power/supply/qcom-smbchg.c
 @@ -6,6 +6,7 @@
@@ -256,7 +715,25 @@ index 900fd9a57..8b979bd58 100644
  			ERR_PTR(ret));
  		return ret;
  	}
-@@ -871,7 +884,8 @@ static void smbchg_extcon_snapshot(struct extcon_dev *edev,
+@@ -472,7 +485,8 @@ static int smbchg_usb_aicl_enable(struct smbchg_chip *chip, int ceiling_ua)
+ }
+ 
+ /**
+- * @brief smbchg_charging_enable() - Enable battery charging
++ * @brief smbchg_charging_enable() - Enable battery charging, unless the
++ * charge limit is reached
+  *
+  * @param chip   Pointer to smbchg_chip
+  * @param enable true to enable, false to disable
+@@ -482,6 +496,7 @@ static int smbchg_charging_enable(struct smbchg_chip *chip, bool enable)
+ {
+ 	int ret;
+ 
++	enable = enable && !chip->limit_reached;
+ 	ret = regmap_update_bits(chip->regmap,
+ 				 chip->base + SMBCHG_BAT_IF_CMD_CHG, CHG_EN_BIT,
+ 				 enable ? 0 : CHG_EN_BIT);
+@@ -871,7 +886,8 @@ static void smbchg_extcon_snapshot(struct extcon_dev *edev,
  static void smbchg_extcon_update(struct smbchg_chip *chip)
  {
  	enum power_supply_usb_type usb_type = smbchg_usb_get_type(chip);
@@ -266,7 +743,7 @@ index 900fd9a57..8b979bd58 100644
  	bool otg_present = smbchg_otg_is_present(chip);
  	int otg_vbus_present = smbchg_otg_is_enabled(chip->otg_reg);
  	struct smbchg_extcon_snapshot before, after;
-@@ -995,7 +1009,11 @@ static irqreturn_t smbchg_handle_batt_presence(int irq, void *data)
+@@ -995,8 +1011,13 @@ static irqreturn_t smbchg_handle_batt_presence(int irq, void *data)
  #define APSD_SETTLE_MS		300
  #define SRC_DET_DEBOUNCE_MS	150
  #define SDP_HOST_ICL_UA		500000
@@ -277,9 +754,11 @@ index 900fd9a57..8b979bd58 100644
 +#define COLLAPSE_ICL_UA		1000000
 +#define COLLAPSE_WINDOW_MS	3000
  #define DEFAULT_CDP_UA		1500000
++#define BATT_PERIOD_MS		10000
  
  static void smbchg_notify(struct smbchg_chip *chip)
-@@ -1022,17 +1040,89 @@ static int smbchg_apsd_rerun(struct smbchg_chip *chip)
+ {
+@@ -1022,17 +1043,89 @@ static int smbchg_apsd_rerun(struct smbchg_chip *chip)
  }
  
  /*
@@ -374,7 +853,7 @@ index 900fd9a57..8b979bd58 100644
  		chip->sdp_icl_from_host = false;
  		return smbchg_usb_enable(chip, false);
  	}
-@@ -1041,40 +1131,34 @@ static int smbchg_apply_input_policy(struct smbchg_chip *chip)
+@@ -1041,40 +1134,142 @@ static int smbchg_apply_input_policy(struct smbchg_chip *chip)
  	if (ret)
  		return ret;
  
@@ -410,34 +889,140 @@ index 900fd9a57..8b979bd58 100644
 +		return smbchg_usb_aicl_limit(chip, typec_ua, sdp);
  	}
  
--	chip->sdp_icl_from_host = false;
 +	if (sdp)
 +		return smbchg_usb_fixed_limit(chip, SDP_HOST_ICL_UA);
- 
--	if (usb_type == POWER_SUPPLY_USB_TYPE_CDP) {
--		ret = smbchg_usb_set_ilim(chip, DEFAULT_CDP_UA);
--		return ret < 0 ? ret : 0;
--	}
-+	chip->sdp_icl_from_host = false;
++
+ 	chip->sdp_icl_from_host = false;
 +	if (usb_type == POWER_SUPPLY_USB_TYPE_CDP)
 +		return smbchg_usb_fixed_limit(chip, DEFAULT_CDP_UA);
 +	return smbchg_usb_aicl_limit(chip, DEFAULT_WALL_UA, false);
 +}
- 
--	ret = smbchg_usb_aicl_enable(chip, DEFAULT_WALL_UA);
--	if (ret)
--		return ret;
--	return smbchg_usb_enable(chip, true);
++
 +static int smbchg_apsd_enable(struct smbchg_chip *chip, bool enable)
 +{
 +	return smbchg_sec_masked_write(chip,
 +				       chip->base + SMBCHG_USB_CHGPTH_APSD_CFG,
 +				       USB_CHGPTH_APSD_EN,
 +				       enable ? USB_CHGPTH_APSD_EN : 0);
++}
++
++static int smbchg_apply_fcc(struct smbchg_chip *chip, int fcc_ua, bool throttle)
++{
++	if (throttle)
++		fcc_ua = min_t(int, fcc_ua, chip->throttle_ua);
++
++	return smbchg_charging_set_ilim(chip, fcc_ua);
++}
++
++/*
++ * The charger lowers the current only at the warm limit, together with the
++ * float voltage, and without a hysteresis. The fuel gauge gives up measuring
++ * the capacity there. Lower the current alone a little earlier, so that the
++ * battery normally stays below that limit.
++ */
++static void smbchg_check_temp(struct smbchg_chip *chip,
++			      struct power_supply *psy, bool active)
++{
++	union power_supply_propval temp;
++	bool throttle = chip->throttled;
++
++	if (!chip->throttle_ua)
++		return;
++
++	if (!active)
++		throttle = false;
++	else if (!psy || power_supply_get_property(psy, POWER_SUPPLY_PROP_TEMP,
++						   &temp))
++		return;
++	else if (temp.intval >= (int)chip->throttle_decidegc)
++		throttle = true;
++	else if (temp.intval <= (int)chip->throttle_clear_decidegc)
++		throttle = false;
++
++	if (throttle == chip->throttled ||
++	    smbchg_apply_fcc(chip, chip->fcc_ua, throttle) < 0)
++		return;
++
++	chip->throttled = throttle;
++	if (active)
++		dev_info(chip->dev, "charge current %s at %d.%d degrees C\n",
++			 throttle ? "lowered" : "restored",
++			 temp.intval / 10, temp.intval % 10);
++}
+ 
+-	if (usb_type == POWER_SUPPLY_USB_TYPE_CDP) {
+-		ret = smbchg_usb_set_ilim(chip, DEFAULT_CDP_UA);
+-		return ret < 0 ? ret : 0;
++/*
++ * Stop charging at the end threshold of the battery and go on at the start
++ * threshold. The input stays on, so the charger still supplies the phone.
++ * Returns true when that changed.
++ */
++static bool smbchg_check_limit(struct smbchg_chip *chip,
++			       struct power_supply *psy, bool active)
++{
++	union power_supply_propval soc, start, end;
++	bool stop = chip->limit_reached;
++
++	if (!active)
++		stop = false;
++	else if (!psy ||
++		 power_supply_get_property(psy, POWER_SUPPLY_PROP_CAPACITY,
++					   &soc) ||
++		 power_supply_get_property(psy,
++				POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
++				&start) ||
++		 power_supply_get_property(psy,
++				POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
++				&end))
++		return false;
++	else if (end.intval >= 100 || soc.intval <= start.intval)
++		stop = false;
++	else if (soc.intval >= end.intval)
++		stop = true;
++
++	if (stop == chip->limit_reached)
++		return false;
++
++	chip->limit_reached = stop;
++	if (smbchg_charging_enable(chip, true)) {
++		chip->limit_reached = !stop;
++		return false;
+ 	}
++	if (active)
++		dev_info(chip->dev, "charging %s at %d %%\n",
++			 stop ? "stopped" : "resumed", soc.intval);
++	return true;
++}
+ 
+-	ret = smbchg_usb_aicl_enable(chip, DEFAULT_WALL_UA);
+-	if (ret)
+-		return ret;
+-	return smbchg_usb_enable(chip, true);
++static void smbchg_batt_work(struct work_struct *work)
++{
++	struct smbchg_chip *chip = container_of(work, struct smbchg_chip,
++						batt_work.work);
++	struct power_supply *psy = power_supply_get_by_name("battery");
++	bool active, changed;
++
++	mutex_lock(&chip->lock);
++	active = chip->usb_present && !chip->sourcing;
++	smbchg_check_temp(chip, psy, active);
++	changed = smbchg_check_limit(chip, psy, active);
++	mutex_unlock(&chip->lock);
++
++	if (psy)
++		power_supply_put(psy);
++	if (changed)
++		power_supply_changed(chip->usb_psy);
++	if (active)
++		queue_delayed_work(system_freezable_wq, &chip->batt_work,
++				   msecs_to_jiffies(BATT_PERIOD_MS));
  }
  
  static void smbchg_src_det_work(struct work_struct *work)
-@@ -1085,6 +1169,12 @@ static void smbchg_src_det_work(struct work_struct *work)
+@@ -1085,6 +1280,12 @@ static void smbchg_src_det_work(struct work_struct *work)
  	int ret;
  
  	mutex_lock(&chip->lock);
@@ -450,7 +1035,7 @@ index 900fd9a57..8b979bd58 100644
  	present = smbchg_usb_src_detected(chip);
  	changed = present != chip->usb_present;
  	insert = present && !chip->usb_present;
-@@ -1093,6 +1183,10 @@ static void smbchg_src_det_work(struct work_struct *work)
+@@ -1093,6 +1294,10 @@ static void smbchg_src_det_work(struct work_struct *work)
  	if (changed)
  		dev_info(chip->dev, "USB %s\n", present ? "present" : "gone");
  	chip->usb_present = present;
@@ -461,10 +1046,14 @@ index 900fd9a57..8b979bd58 100644
  
  	if (insert && present) {
  		int i;
-@@ -1119,12 +1213,72 @@ static void smbchg_src_det_work(struct work_struct *work)
- 	smbchg_notify(chip);
- }
+@@ -1117,6 +1322,27 @@ static void smbchg_src_det_work(struct work_struct *work)
+ 			ERR_PTR(ret));
  
+ 	smbchg_notify(chip);
++	if (present)
++		mod_delayed_work(system_freezable_wq, &chip->batt_work, 0);
++}
++
 +/*
 + * The Type-C driver sets its current while it holds up USB PD messages,
 + * which have to be answered within 30 ms. Do not make it wait for the
@@ -482,11 +1071,10 @@ index 900fd9a57..8b979bd58 100644
 +	if (ret)
 +		dev_err(chip->dev, "Failed to apply input policy: %pe\n",
 +			ERR_PTR(ret));
-+}
-+
+ }
+ 
  static void smbchg_queue_src_det(struct smbchg_chip *chip)
- {
- 	mod_delayed_work(system_dfl_wq, &chip->src_det_work,
+@@ -1125,6 +1351,47 @@ static void smbchg_queue_src_det(struct smbchg_chip *chip)
  			 msecs_to_jiffies(SRC_DET_DEBOUNCE_MS));
  }
  
@@ -534,7 +1122,71 @@ index 900fd9a57..8b979bd58 100644
  static irqreturn_t smbchg_handle_usb_source_detect(int irq, void *data)
  {
  	struct smbchg_chip *chip = data;
-@@ -1430,7 +1584,7 @@ static int smbchg_get_property(struct power_supply *psy,
+@@ -1248,6 +1515,54 @@ static irqreturn_t smbchg_handle_aicl_done(int irq, void *data)
+ 	return IRQ_HANDLED;
+ }
+ 
++/*
++ * The charger stops charging when its watchdog is not served in time.
++ * Microsoft's UEFI starts and serves it while it charges an empty battery and
++ * leaves it running, so charging stopped soon after the system was booted.
++ * As the 3.10 driver, do without it: the safety timer and the temperature
++ * limits work in hardware. After a timeout, charging has to be switched off
++ * and on again.
++ */
++static int smbchg_stop_wdog(struct smbchg_chip *chip)
++{
++	int ret;
++
++	ret = smbchg_sec_masked_write(chip,
++				      chip->base + SMBCHG_MISC_WDOG_CFG,
++				      WDOG_EN_MASK, 0);
++	if (!ret)
++		ret = regmap_write(chip->regmap,
++				   chip->base + SMBCHG_MISC_CMD_WDOG,
++				   WDOG_PET_BIT);
++	if (ret) {
++		dev_err(chip->dev, "Failed to stop charger watchdog: %pe\n",
++			ERR_PTR(ret));
++		return ret;
++	}
++
++	ret = smbchg_charging_enable(chip, false);
++	if (ret)
++		return ret;
++	usleep_range(1000, 2000);
++	return smbchg_charging_enable(chip, true);
++}
++
++static irqreturn_t smbchg_handle_wdog(int irq, void *data)
++{
++	struct smbchg_chip *chip = data;
++	unsigned int sts;
++
++	if (regmap_read(chip->regmap, chip->base + SMBCHG_MISC_RT_STS, &sts) ||
++	    !(sts & WDOG_TIMEOUT_BIT))
++		return IRQ_HANDLED;
++
++	dev_warn(chip->dev, "charger watchdog expired\n");
++	smbchg_stop_wdog(chip);
++	power_supply_changed(chip->usb_psy);
++
++	return IRQ_HANDLED;
++}
++
+ static irqreturn_t smbchg_handle_temp_shutdown(int irq, void *data)
+ {
+ 	struct smbchg_chip *chip = data;
+@@ -1290,7 +1605,7 @@ const struct smbchg_irq smbchg_irqs[] = {
+ 	{ "dcin-ov", NULL },
+ 	{ "power-ok", NULL },
+ 	{ "temp-shutdown", smbchg_handle_temp_shutdown },
+-	{ "wdog-timeout", NULL },
++	{ "wdog-timeout", smbchg_handle_wdog },
+ 	{ "flash-fail", NULL },
+ 	{ "otst2", NULL },
+ 	{ "otst3", NULL },
+@@ -1430,7 +1745,7 @@ static int smbchg_get_property(struct power_supply *psy,
  		val->intval = smbchg_usb_src_detected(chip);
  		break;
  	case POWER_SUPPLY_PROP_ONLINE:
@@ -543,7 +1195,7 @@ index 900fd9a57..8b979bd58 100644
  		break;
  	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
  		ret = smbchg_charging_get_ilim(chip);
-@@ -1477,7 +1631,7 @@ static int smbchg_set_property(struct power_supply *psy,
+@@ -1477,7 +1792,7 @@ static int smbchg_set_property(struct power_supply *psy,
  
  	switch (psp) {
  	case POWER_SUPPLY_PROP_ONLINE:
@@ -552,14 +1204,22 @@ index 900fd9a57..8b979bd58 100644
  		break;
  	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
  		/*
-@@ -1491,14 +1645,21 @@ static int smbchg_set_property(struct power_supply *psy,
- 		ret = smbchg_charging_set_ilim(chip, val->intval);
- 		break;
- 	case POWER_SUPPLY_PROP_CURRENT_MAX:
--		mutex_lock(&chip->lock);
+@@ -1488,17 +1803,28 @@ static int smbchg_set_property(struct power_supply *psy,
+ 		    chip->batt_info->constant_charge_current_max_ua)
+ 			return -EINVAL;
+ 
+-		ret = smbchg_charging_set_ilim(chip, val->intval);
+-		break;
+-	case POWER_SUPPLY_PROP_CURRENT_MAX:
+ 		mutex_lock(&chip->lock);
 -		chip->typec_icl_ua = val->intval > 0 ? val->intval : 0;
 -		ret = smbchg_apply_input_policy(chip);
--		mutex_unlock(&chip->lock);
++		ret = smbchg_apply_fcc(chip, val->intval, chip->throttled);
++		if (ret >= 0)
++			chip->fcc_ua = val->intval;
+ 		mutex_unlock(&chip->lock);
+ 		break;
++	case POWER_SUPPLY_PROP_CURRENT_MAX:
 +		WRITE_ONCE(chip->typec_icl_ua, max(val->intval, 0));
 +		/*
 +		 * A lower current is announced before the source removes
@@ -571,7 +1231,7 @@ index 900fd9a57..8b979bd58 100644
 +			WRITE_ONCE(chip->applied_icl_ua, val->intval);
 +		queue_work(system_dfl_wq, &chip->policy_work);
 +		ret = 0;
- 		break;
++		break;
  	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
  		mutex_lock(&chip->lock);
 -		if (chip->typec_icl_ua) {
@@ -579,7 +1239,7 @@ index 900fd9a57..8b979bd58 100644
  			mutex_unlock(&chip->lock);
  			return 0;
  		}
-@@ -1533,7 +1694,6 @@ static int smbchg_property_is_writeable(struct power_supply *psy,
+@@ -1533,7 +1859,6 @@ static int smbchg_property_is_writeable(struct power_supply *psy,
  					enum power_supply_property psp)
  {
  	switch (psp) {
@@ -587,7 +1247,7 @@ index 900fd9a57..8b979bd58 100644
  	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
  	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
  	case POWER_SUPPLY_PROP_CURRENT_MAX:
-@@ -1575,6 +1735,80 @@ static const struct power_supply_desc smbchg_usb_psy_desc = {
+@@ -1575,6 +1900,88 @@ static const struct power_supply_desc smbchg_usb_psy_desc = {
  
  static char *smbchg_supplied_to[] = { "battery" };
  
@@ -599,8 +1259,8 @@ index 900fd9a57..8b979bd58 100644
 + *
 + * @details The fuel gauge compares the battery temperature with its cold,
 + * cool, warm and hot limits. Stop charging outside cold/hot, lower the
-+ * current while cool and the float voltage while warm, and stop a charge
-+ * cycle that never ends.
++ * current while cool or warm and the float voltage while warm, and stop a
++ * charge cycle that never ends.
 + */
 +static int smbchg_init_battery_protection(struct smbchg_chip *chip)
 +{
@@ -622,7 +1282,7 @@ index 900fd9a57..8b979bd58 100644
 +					      FCC_COMP_MASK, i);
 +		if (ret)
 +			return ret;
-+		comp |= COLD_SL_CHG_I_COMP_BIT;
++		comp |= COLD_SL_CHG_I_COMP_BIT | HOT_SL_CHG_I_COMP_BIT;
 +	}
 +
 +	if (!of_property_read_u32(np, "qcom,float-voltage-comp", &val)) {
@@ -648,6 +1308,14 @@ index 900fd9a57..8b979bd58 100644
 +			return ret;
 +	}
 +
++	if (of_property_read_u32(np, "qcom,throttle-decidegc",
++				 &chip->throttle_decidegc) ||
++	    of_property_read_u32(np, "qcom,throttle-clear-decidegc",
++				 &chip->throttle_clear_decidegc) ||
++	    of_property_read_u32(np, "qcom,throttle-current-microamp",
++				 &chip->throttle_ua))
++		chip->throttle_ua = 0;
++
 +	if (!of_property_read_u32(np, "qcom,charging-timeout-mins", &val)) {
 +		for (i = 0; i < ARRAY_SIZE(timeout_mins); i++)
 +			if (timeout_mins[i] == val)
@@ -668,10 +1336,23 @@ index 900fd9a57..8b979bd58 100644
  /**
   * @brief smbchg_init() - Main initialization routine
   *
-@@ -1652,6 +1886,13 @@ static int smbchg_init(struct smbchg_chip *chip)
+@@ -1631,8 +2038,8 @@ static int smbchg_init(struct smbchg_chip *chip)
+ 	}
+ 
+ 	/* Set constant charge current limit */
+-	ret = smbchg_charging_set_ilim(
+-		chip, chip->batt_info->constant_charge_current_max_ua);
++	chip->fcc_ua = chip->batt_info->constant_charge_current_max_ua;
++	ret = smbchg_charging_set_ilim(chip, chip->fcc_ua);
+ 	if (ret < 0) {
+ 		dev_err(chip->dev,
+ 			"Failed to set constant charge current limit: %pe\n",
+@@ -1652,8 +2059,15 @@ static int smbchg_init(struct smbchg_chip *chip)
  		return ret;
  	}
  
+-	/* Enable charging */
+-	ret = smbchg_charging_enable(chip, true);
 +	ret = smbchg_init_battery_protection(chip);
 +	if (ret) {
 +		dev_err(chip->dev, "Failed to set battery limits: %pe\n",
@@ -679,30 +1360,80 @@ index 900fd9a57..8b979bd58 100644
 +		return ret;
 +	}
 +
- 	/* Enable charging */
- 	ret = smbchg_charging_enable(chip, true);
++	/* Stop the watchdog of the firmware and enable charging */
++	ret = smbchg_stop_wdog(chip);
  	if (ret) {
-@@ -1742,6 +1983,7 @@ static int smbchg_probe(struct platform_device *pdev)
+ 		dev_err(chip->dev, "Failed to enable charging: %pe\n",
+ 			ERR_PTR(ret));
+@@ -1742,6 +2156,8 @@ static int smbchg_probe(struct platform_device *pdev)
  	mutex_init(&chip->lock);
  	INIT_WORK(&chip->otg_reset_work, smbchg_otg_reset_worker);
  	INIT_DELAYED_WORK(&chip->src_det_work, smbchg_src_det_work);
 +	INIT_WORK(&chip->policy_work, smbchg_policy_work);
++	INIT_DELAYED_WORK(&chip->batt_work, smbchg_batt_work);
  
  	/* Initialize OTG regulator */
  	chip->otg_rdesc.id = -1;
-@@ -1862,6 +2104,7 @@ static void smbchg_remove(struct platform_device *pdev)
+@@ -1850,6 +2266,8 @@ static int smbchg_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	platform_set_drvdata(pdev, chip);
++	/* A charger connected at boot does not cause an interrupt */
++	mod_delayed_work(system_freezable_wq, &chip->batt_work, 0);
+ 	return 0;
+ 
+ put_batt_info:
+@@ -1862,11 +2280,27 @@ static void smbchg_remove(struct platform_device *pdev)
  	struct smbchg_chip *chip = platform_get_drvdata(pdev);
  
  	cancel_delayed_work_sync(&chip->src_det_work);
 +	cancel_work_sync(&chip->policy_work);
++	disable_delayed_work_sync(&chip->batt_work);
  	smbchg_usb_enable(chip, false);
  	smbchg_charging_enable(chip, false);
  	power_supply_put_battery_info(chip->usb_psy, chip->batt_info);
+ }
+ 
++/* Do not leave charging switched off for the firmware */
++static void smbchg_shutdown(struct platform_device *pdev)
++{
++	struct smbchg_chip *chip = platform_get_drvdata(pdev);
++
++	disable_delayed_work_sync(&chip->batt_work);
++	mutex_lock(&chip->lock);
++	if (chip->limit_reached) {
++		chip->limit_reached = false;
++		smbchg_charging_enable(chip, true);
++	}
++	mutex_unlock(&chip->lock);
++}
++
+ static const struct of_device_id smbchg_id_table[] = {
+ 	{ .compatible = "qcom,pmi8994-smbchg", .data = &smbchg_pmi8994_data },
+ 	{ .compatible = "qcom,pmi8996-smbchg", .data = &smbchg_pmi8996_data },
+@@ -1877,6 +2311,7 @@ MODULE_DEVICE_TABLE(of, smbchg_id_table);
+ static struct platform_driver smbchg_driver = {
+ 	.probe = smbchg_probe,
+ 	.remove = smbchg_remove,
++	.shutdown = smbchg_shutdown,
+ 	.driver = {
+ 		.name = "qcom-smbchg",
+ 		.of_match_table = smbchg_id_table,
 diff --git a/drivers/power/supply/qcom-smbchg.h b/drivers/power/supply/qcom-smbchg.h
-index 4f2bab96c..702c3b1f0 100644
+index 4f2bab96c..cb8190899 100644
 --- a/drivers/power/supply/qcom-smbchg.h
 +++ b/drivers/power/supply/qcom-smbchg.h
-@@ -90,6 +90,23 @@
+@@ -68,7 +68,9 @@
+ #define SMBCHG_MISC_REVISION1			0x600
+ #define SMBCHG_MISC_IDEV_STS			0x608
+ #define SMBCHG_MISC_RT_STS			0x610
++#define SMBCHG_MISC_CMD_WDOG			0x640
+ #define SMBCHG_MISC_TEST			0x6e2
++#define SMBCHG_MISC_WDOG_CFG			0x6f1
+ #define SMBCHG_MISC_NTC_VOUT_CFG		0x6f3
+ #define SMBCHG_MISC_TRIM_OPT_15_8		0x6f5
+ #define SMBCHG_MISC_TRIM_OPT_7_0		0x6f6
+@@ -90,6 +92,23 @@
  /* CHGR_FV_CFG bits */
  #define FV_MASK				GENMASK(5, 0)
  
@@ -726,11 +1457,34 @@ index 4f2bab96c..702c3b1f0 100644
  /* CHGR_TCC_CFG bits */
  #define CHG_ITERM_MASK			GENMASK(2, 0)
  
-@@ -256,9 +273,15 @@ struct smbchg_chip {
+@@ -108,6 +127,15 @@
+ /* CHGR_CFG bits */
+ #define RCHG_LVL_BIT			BIT(0)
+ 
++/* MISC_CMD_WDOG bits */
++#define WDOG_PET_BIT			BIT(7)
++
++/* MISC_WDOG_CFG bits, all three set by the UEFI firmware to start it */
++#define WDOG_EN_MASK			GENMASK(2, 0)
++
++/* MISC_RT_STS bits */
++#define WDOG_TIMEOUT_BIT		BIT(2)
++
+ /* BAT_IF_CMD_CHG bits */
+ #define OTG_EN_BIT			BIT(0)
+ #define CHG_EN_BIT			BIT(1)
+@@ -256,9 +284,22 @@ struct smbchg_chip {
  	struct mutex lock;
  	struct work_struct otg_reset_work;
  	struct delayed_work src_det_work;
 +	struct work_struct policy_work;
++	struct delayed_work batt_work;
++	bool limit_reached;
++	bool throttled;
++	int fcc_ua;
++	u32 throttle_decidegc;
++	u32 throttle_clear_decidegc;
++	u32 throttle_ua;
  	bool usb_present;
  	bool sdp_icl_from_host;
  	unsigned int typec_icl_ua;
