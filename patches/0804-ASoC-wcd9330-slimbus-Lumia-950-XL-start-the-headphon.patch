@@ -46,10 +46,10 @@ qcauddev8994.sys and the ACPI tables of the phone.
  .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  |  21 +-
  drivers/slimbus/messaging.c                   |   6 +-
  drivers/slimbus/qcom-ngd-ctrl.c               | 351 ++++---
- sound/soc/codecs/wcd9330.c                    | 882 ++++++++++++------
+ sound/soc/codecs/wcd9330.c                    | 901 ++++++++++++------
  sound/soc/codecs/wcd9330.h                    | 132 +++
  sound/soc/qcom/apq8096.c                      |  19 +-
- 8 files changed, 1001 insertions(+), 454 deletions(-)
+ 8 files changed, 1018 insertions(+), 456 deletions(-)
 
 diff --git a/Documentation/sound/soc/qcom-lumia-octagon.rst b/Documentation/sound/soc/qcom-lumia-octagon.rst
 index 2bca503b9..819bc7425 100644
@@ -784,7 +784,7 @@ index 3a3f69df0..11abe8a0d 100644
  	return ret;
  }
 diff --git a/sound/soc/codecs/wcd9330.c b/sound/soc/codecs/wcd9330.c
-index f3be25569..0f321bef2 100644
+index f3be25569..bfb5e1fee 100644
 --- a/sound/soc/codecs/wcd9330.c
 +++ b/sound/soc/codecs/wcd9330.c
 @@ -11,8 +11,10 @@
@@ -925,7 +925,40 @@ index f3be25569..0f321bef2 100644
  		usleep_range(TOMTOM_HPH_PA_SETTLE_US,
  			     TOMTOM_HPH_PA_SETTLE_US + 1000);
  		break;
-@@ -733,34 +785,103 @@ static const struct soc_enum class_h_dsm_enum =
+@@ -644,6 +696,22 @@ static int wcd9330_hph_pa_event(struct snd_soc_dapm_widget *w,
+ 	return 0;
+ }
+ 
++/*
++ * The stream pairs channels with ports in rising order, so the list has to
++ * have that order too, whichever port is selected first.
++ */
++static void wcd9330_add_slim_ch(struct wcd9330_dai_data *dai,
++				struct wcd9330_slim_ch *new)
++{
++	struct wcd9330_slim_ch *ch;
++
++	list_for_each_entry(ch, &dai->slim_ch_list, list)
++		if (ch->port > new->port)
++			break;
++	/* Before ch, or at the end if there is no higher port */
++	list_add_tail(&new->list, &ch->list);
++}
++
+ static int slim_rx_mux_get(struct snd_kcontrol *kc,
+ 			   struct snd_ctl_elem_value *ucontrol)
+ {
+@@ -674,8 +742,7 @@ static int slim_rx_mux_put(struct snd_kcontrol *kc,
+ 	case 0:
+ 		break;
+ 	case 1:
+-		list_add_tail(&wcd->rx_chs[port_id].list,
+-			      &wcd->dai[AIF1_PB].slim_ch_list);
++		wcd9330_add_slim_ch(&wcd->dai[AIF1_PB], &wcd->rx_chs[port_id]);
+ 		break;
+ 	default:
+ 		return -EINVAL;
+@@ -733,34 +800,103 @@ static const struct soc_enum class_h_dsm_enum =
  static const struct snd_kcontrol_new class_h_dsm_mux =
  	SOC_DAPM_ENUM("CLASS_H_DSM MUX Mux", class_h_dsm_enum);
  
@@ -1046,7 +1079,7 @@ index f3be25569..0f321bef2 100644
  
  	SND_SOC_DAPM_MUX("SLIM RX1 MUX", SND_SOC_NOPM, 0, 0, &slim_rx_mux[0]),
  	SND_SOC_DAPM_MUX("SLIM RX2 MUX", SND_SOC_NOPM, 1, 0, &slim_rx_mux[1]),
-@@ -776,12 +897,12 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
+@@ -776,12 +912,12 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
  	SND_SOC_DAPM_MIXER("RX1 MIX2", SND_SOC_NOPM, 0, 0, NULL, 0),
  	SND_SOC_DAPM_MIXER("RX2 MIX2", SND_SOC_NOPM, 0, 0, NULL, 0),
  
@@ -1065,7 +1098,7 @@ index f3be25569..0f321bef2 100644
  	SND_SOC_DAPM_MIXER("RX1 CHAIN", TOMTOM_A_CDC_RX1_B6_CTL, 5, 0, NULL, 0),
  	SND_SOC_DAPM_MIXER("RX2 CHAIN", TOMTOM_A_CDC_RX2_B6_CTL, 5, 0, NULL, 0),
  	SND_SOC_DAPM_MUX_E("CLASS_H_DSM MUX", SND_SOC_NOPM, 0, 0, &class_h_dsm_mux,
-@@ -801,10 +922,10 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
+@@ -801,10 +937,10 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
  	SND_SOC_DAPM_MIXER("HPHR_PA_MIXER", SND_SOC_NOPM, 0, 0, NULL, 0),
  	SND_SOC_DAPM_PGA_E("HPHL", TOMTOM_A_RX_HPH_CNP_EN, 5, 0, NULL, 0,
  			   wcd9330_hph_pa_event,
@@ -1078,7 +1111,7 @@ index f3be25569..0f321bef2 100644
  	SND_SOC_DAPM_OUTPUT("HEADPHONE"),
  
  	SND_SOC_DAPM_SUPPLY("MCLK", SND_SOC_NOPM, 0, 0,
-@@ -818,8 +939,9 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
+@@ -818,8 +954,9 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
  static const struct snd_soc_dapm_route wcd9330_audio_map[] = {
  	{ "AIF1 PB", NULL, "MCLK" },
  	{ "RX_BIAS", NULL, "MCLK" },
@@ -1090,7 +1123,7 @@ index f3be25569..0f321bef2 100644
  	{ "SLIM RX1", NULL, "SLIM RX1 MUX" },
  	{ "SLIM RX2", NULL, "SLIM RX2 MUX" },
  
-@@ -833,8 +955,8 @@ static const struct snd_soc_dapm_route wcd9330_audio_map[] = {
+@@ -833,8 +970,8 @@ static const struct snd_soc_dapm_route wcd9330_audio_map[] = {
  	{ "RX2 MIX1", NULL, "RX2 MIX1 INP2" },
  	{ "RX1 MIX2", NULL, "RX1 MIX1" },
  	{ "RX2 MIX2", NULL, "RX2 MIX1" },
@@ -1101,7 +1134,7 @@ index f3be25569..0f321bef2 100644
  	{ "RX1 CHAIN", NULL, "RX1 INTERP" },
  	{ "RX2 CHAIN", NULL, "RX2 INTERP" },
  	{ "CLASS_H_DSM MUX", "DSM_HPHL_RX1", "RX1 CHAIN" },
-@@ -884,100 +1006,15 @@ static int wcd9330_set_interpolator_rate(struct snd_soc_dai *dai, u8 rx_fs)
+@@ -884,100 +1021,15 @@ static int wcd9330_set_interpolator_rate(struct snd_soc_dai *dai, u8 rx_fs)
  	return 0;
  }
  
@@ -1205,7 +1238,7 @@ index f3be25569..0f321bef2 100644
  	if (dai_data->sruntime) {
  		slim_stream_free(dai_data->sruntime);
  		dai_data->sruntime = NULL;
-@@ -989,41 +1026,26 @@ static int wcd9330_slim_set_hw_params(struct wcd9330_codec *wcd,
+@@ -989,41 +1041,26 @@ static int wcd9330_slim_set_hw_params(struct wcd9330_codec *wcd,
  
  	list_for_each_entry(ch, &dai_data->slim_ch_list, list) {
  		cfg->ch_count++;
@@ -1254,7 +1287,7 @@ index f3be25569..0f321bef2 100644
  }
  
  /*
-@@ -1087,7 +1109,6 @@ static int wcd9330_hw_params(struct snd_pcm_substream *substream,
+@@ -1087,7 +1124,6 @@ static int wcd9330_hw_params(struct snd_pcm_substream *substream,
  {
  	struct wcd9330_codec *wcd = snd_soc_component_get_drvdata(dai->component);
  	u8 rx_fs;
@@ -1262,7 +1295,7 @@ index f3be25569..0f321bef2 100644
  
  	switch (params_rate(params)) {
  	case 8000:
-@@ -1116,59 +1137,7 @@ static int wcd9330_hw_params(struct snd_pcm_substream *substream,
+@@ -1116,59 +1152,7 @@ static int wcd9330_hw_params(struct snd_pcm_substream *substream,
  	wcd9330_set_rxsb_port_format(params, dai);
  	wcd->dai[dai->id].sconfig.rate = params_rate(params);
  	wcd->dai[dai->id].sconfig.bps = params_width(params);
@@ -1323,7 +1356,7 @@ index f3be25569..0f321bef2 100644
  }
  
  static int wcd9330_set_channel_map(struct snd_soc_dai *dai,
-@@ -1208,7 +1177,6 @@ static int wcd9330_get_channel_map(const struct snd_soc_dai *dai,
+@@ -1208,7 +1192,6 @@ static int wcd9330_get_channel_map(const struct snd_soc_dai *dai,
  
  static const struct snd_soc_dai_ops wcd9330_dai_ops = {
  	.hw_params = wcd9330_hw_params,
@@ -1331,7 +1364,7 @@ index f3be25569..0f321bef2 100644
  	.set_channel_map = wcd9330_set_channel_map,
  	.get_channel_map = wcd9330_get_channel_map,
  };
-@@ -1287,23 +1255,80 @@ static void wcd9330_jack_sync(struct wcd9330_codec *wcd)
+@@ -1287,23 +1270,80 @@ static void wcd9330_jack_sync(struct wcd9330_codec *wcd)
  	wcd9330_insert_detect_setup(wcd, removed);
  }
  
@@ -1421,7 +1454,7 @@ index f3be25569..0f321bef2 100644
  	return IRQ_HANDLED;
  }
  
-@@ -1325,7 +1350,7 @@ static int wcd9330_mbhc_start(struct wcd9330_codec *wcd)
+@@ -1325,7 +1365,7 @@ static int wcd9330_mbhc_start(struct wcd9330_codec *wcd)
  	wcd9330_mbhc_gnd(wcd, true);
  	wcd9330_insert_detect_setup(wcd, true);
  	/* 3.10 irq_init masks every bit, then request_irq unmasks JACK_SWITCH */
@@ -1430,7 +1463,7 @@ index f3be25569..0f321bef2 100644
  	regmap_write(wcd->regmap, TOMTOM_A_INTR_MASK1, 0xff);
  	regmap_write(wcd->regmap, TOMTOM_A_INTR_MASK2, 0xff);
  	regmap_write(wcd->regmap, TOMTOM_A_INTR_MASK3, 0xff);
-@@ -1347,25 +1372,211 @@ static int wcd9330_set_jack(struct snd_soc_component *component,
+@@ -1347,25 +1387,211 @@ static int wcd9330_set_jack(struct snd_soc_component *component,
  	return wcd9330_mbhc_start(wcd);
  }
  
@@ -1495,7 +1528,8 @@ index f3be25569..0f321bef2 100644
 +	{ TOMTOM_A_BUCK_CTRL_CCL_4, 0x51 },
 +	{ TOMTOM_A_BUCK_CTRL_CCL_1, 0x5b },
 +};
-+
+ 
+-	wcd9330_update_set(comp, init, ARRAY_SIZE(init));
 +static const struct reg_sequence wcd9330_reg_defaults_1_0[] = {
 +	{ TOMTOM_A_TX_1_GAIN, 0x02 },
 +	{ TOMTOM_A_TX_2_GAIN, 0x02 },
@@ -1625,8 +1659,7 @@ index f3be25569..0f321bef2 100644
 +	{ TOMTOM_A_INTR_MODE, 0x04, 0x04 },
 +	{ TOMTOM_A_HDRIVE_OVERRIDE, 0x3f, 0x0c },	/* Windows only */
 +};
- 
--	wcd9330_update_set(comp, init, ARRAY_SIZE(init));
++
 +static const struct wcd9330_reg_mask_val wcd9330_reg_init_2_0[] = {
 +	{ TOMTOM_A_RX_HPH_L_TEST, 0x08, 0x00 },
 +	{ TOMTOM_A_RX_HPH_R_TEST, 0x08, 0x00 },
@@ -1660,7 +1693,7 @@ index f3be25569..0f321bef2 100644
  }
  
  /*
-@@ -1541,6 +1752,53 @@ int wcd9330_afe_set_config(struct snd_soc_component *comp, struct device *afe_de
+@@ -1541,6 +1767,53 @@ int wcd9330_afe_set_config(struct snd_soc_component *comp, struct device *afe_de
  }
  EXPORT_SYMBOL_GPL(wcd9330_afe_set_config);
  
@@ -1714,7 +1747,7 @@ index f3be25569..0f321bef2 100644
  static int wcd9330_codec_probe(struct snd_soc_component *component)
  {
  	struct wcd9330_codec *wcd = snd_soc_component_get_drvdata(component);
-@@ -1560,9 +1818,10 @@ static int wcd9330_codec_probe(struct snd_soc_component *component)
+@@ -1560,9 +1833,10 @@ static int wcd9330_codec_probe(struct snd_soc_component *component)
  	if (ret)
  		return ret;
  
@@ -1728,7 +1761,7 @@ index f3be25569..0f321bef2 100644
  
  	/* 3.10 irq_init: all sources masked until set_jack unmasks JACK_SWITCH */
  	regmap_write(wcd->regmap, TOMTOM_A_INTR_MASK0, 0xff);
-@@ -1574,9 +1833,21 @@ static int wcd9330_codec_probe(struct snd_soc_component *component)
+@@ -1574,9 +1848,21 @@ static int wcd9330_codec_probe(struct snd_soc_component *component)
  	return 0;
  }
  
@@ -1751,7 +1784,7 @@ index f3be25569..0f321bef2 100644
  	.controls = wcd9330_snd_controls,
  	.num_controls = ARRAY_SIZE(wcd9330_snd_controls),
  	.dapm_widgets = wcd9330_dapm_widgets,
-@@ -1673,6 +1944,11 @@ static int wcd9330_bring_up(struct wcd9330_codec *wcd)
+@@ -1673,6 +1959,11 @@ static int wcd9330_bring_up(struct wcd9330_codec *wcd)
  			major, TOMTOM_MAJOR);
  		return -ENODEV;
  	}
@@ -1763,7 +1796,7 @@ index f3be25569..0f321bef2 100644
  	return 0;
  }
  
-@@ -1687,6 +1963,9 @@ static int wcd9330_slim_probe(struct slim_device *sdev)
+@@ -1687,6 +1978,9 @@ static int wcd9330_slim_probe(struct slim_device *sdev)
  		return -ENOMEM;
  
  	wcd->dev = dev;
@@ -1773,7 +1806,7 @@ index f3be25569..0f321bef2 100644
  	dev_set_drvdata(dev, wcd);
  
  	ret = wcd9330_parse_dt(wcd);
-@@ -1696,58 +1975,133 @@ static int wcd9330_slim_probe(struct slim_device *sdev)
+@@ -1696,58 +1990,133 @@ static int wcd9330_slim_probe(struct slim_device *sdev)
  	return wcd9330_power_on_reset(wcd);
  }
  
@@ -1938,7 +1971,7 @@ index f3be25569..0f321bef2 100644
  static const struct slim_device_id wcd9330_slim_id[] = {
  	{ SLIM_MANF_ID_QCOM, SLIM_PROD_CODE_WCD9330, 0x1, 0x0 },
  	{ }
-@@ -1757,8 +2111,10 @@ MODULE_DEVICE_TABLE(slim, wcd9330_slim_id);
+@@ -1757,8 +2126,10 @@ MODULE_DEVICE_TABLE(slim, wcd9330_slim_id);
  static struct slim_driver wcd9330_slim_driver = {
  	.driver = {
  		.name = "wcd9330-slim",
