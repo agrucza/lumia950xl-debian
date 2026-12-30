@@ -25,19 +25,39 @@ Add the rest of the audio paths of the phone, all on the WCD9330:
   Windows.
 
 - ADSP: open the capture device without an echo reference (0xffff). The
-  zero that was sent is a port. Use a frontend of its own, q6routing
-  keeps only one port for each.
+  zero that was sent is a port. q6routing keeps only one port for each
+  frontend, so add one for the microphones and one to have the loudspeaker
+  apart from the codec.
+
+- Offer 16 bits only: the ADSP firmware of the phone plays 24 bits as
+  silence, and PipeWire takes the most it can get. Windows has 16 bits for
+  all the outputs.
+
+- PipeWire pauses a stream and prepares it again without a new open. Then
+  start with the first buffer and all counters at zero, otherwise only the
+  first sound is heard. Leave the AFE port running meanwhile, like
+  Qualcomm, so that the amplifier and the codec keep their clocks.
+
+- End a recording in the order of Qualcomm's kernel: stop the port of the
+  ADSP, remove the SLIMbus channels, then wait until the codec reports its
+  ports closed instead of disconnecting them. Every second recording was
+  silent.
 
 Sources: Qualcomm's 3.10 kernel (wcd9330.c, wcd9xxx-*.c, q6adm.c),
 qcauddev8994.sys, Codec_cal_8994.acdb and the ACPI tables of the phone.
 ---
  .../sound/soc/qcom-lumia-octagon.rst          |   14 +-
- .../msm8994-msft-lumia-octagon-cityman.dts    |   56 +-
- sound/soc/codecs/wcd9330.c                    | 1018 ++++++++++++++++-
- sound/soc/codecs/wcd9330.h                    |   64 ++
- sound/soc/qcom/apq8096.c                      |   17 +-
+ .../msm8994-msft-lumia-octagon-cityman.dts    |   70 +-
+ drivers/slimbus/stream.c                      |   16 +
+ include/linux/slimbus.h                       |    1 +
+ sound/soc/codecs/wcd9330.c                    | 1060 ++++++++++++++++-
+ sound/soc/codecs/wcd9330.h                    |   66 +
+ sound/soc/qcom/apq8096.c                      |   35 +-
  sound/soc/qcom/qdsp6/q6adm.c                  |    3 +
- 6 files changed, 1113 insertions(+), 59 deletions(-)
+ sound/soc/qcom/qdsp6/q6afe-dai.c              |   25 +
+ sound/soc/qcom/qdsp6/q6asm-dai.c              |    2 +
+ sound/soc/qcom/qdsp6/q6asm.c                  |    3 +
+ 11 files changed, 1234 insertions(+), 61 deletions(-)
 
 diff --git a/Documentation/sound/soc/qcom-lumia-octagon.rst b/Documentation/sound/soc/qcom-lumia-octagon.rst
 index 819bc7425..4bd6ef24c 100644
@@ -75,7 +95,7 @@ index 819bc7425..4bd6ef24c 100644
  Clock
  =====
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
-index d951eb323..98f60a6b8 100644
+index d951eb323..799b3710c 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
 +++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
 @@ -41,7 +41,28 @@ battery: battery {
@@ -108,7 +128,7 @@ index d951eb323..98f60a6b8 100644
  
  		/*
  		 * The compressor allows the 15 dB of Windows. 13 is 6 dB, the
-@@ -65,6 +86,14 @@ cpu {
+@@ -65,6 +86,23 @@ cpu {
  			};
  		};
  
@@ -120,10 +140,19 @@ index d951eb323..98f60a6b8 100644
 +			};
 +		};
 +
++		/* The loudspeaker and the codec can be open at the same time */
++		mm3-dai-link {
++			link-name = "MultiMedia3";
++
++			cpu {
++				sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA3>;
++			};
++		};
++
  		speaker-dai-link {
  			link-name = "Speaker";
  
-@@ -101,6 +130,23 @@ codec {
+@@ -101,6 +139,23 @@ codec {
  				sound-dai = <&tomtom 0>;
  			};
  		};
@@ -147,7 +176,7 @@ index d951eb323..98f60a6b8 100644
  	};
  };
  
-@@ -673,6 +719,12 @@ dai@0 {
+@@ -673,6 +728,17 @@ dai@0 {
  							reg = <MSM_FRONTEND_DAI_MULTIMEDIA1>;
  							direction = <Q6ASM_DAI_RX>;
  						};
@@ -157,10 +186,15 @@ index d951eb323..98f60a6b8 100644
 +							reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
 +							direction = <Q6ASM_DAI_TX>;
 +						};
++
++						dai@2 {
++							reg = <MSM_FRONTEND_DAI_MULTIMEDIA3>;
++							direction = <Q6ASM_DAI_RX>;
++						};
  					};
  				};
  
-@@ -752,6 +804,8 @@ tomtom: codec@1,0 {
+@@ -752,6 +818,8 @@ tomtom: codec@1,0 {
  				vdd-a-1p2v-supply = <&vreg_l11a_1p2>;
  				vdd-cx1-supply = <&vreg_l11a_1p2>;
  				vdd-cx2-supply = <&vreg_l11a_1p2>;
@@ -169,8 +203,47 @@ index d951eb323..98f60a6b8 100644
  				/* 3.10 wcd9xxx-irq cdc-int: TLMM 72, HIGH */
  				interrupts-extended = <&tlmm 72 IRQ_TYPE_LEVEL_HIGH>;
  				pinctrl-names = "default";
+diff --git a/drivers/slimbus/stream.c b/drivers/slimbus/stream.c
+index b4e70a7ed..9d1b1363b 100644
+--- a/drivers/slimbus/stream.c
++++ b/drivers/slimbus/stream.c
+@@ -464,6 +464,22 @@ int slim_stream_unprepare(struct slim_stream_runtime *stream)
+ }
+ EXPORT_SYMBOL_GPL(slim_stream_unprepare);
+ 
++/**
++ * slim_stream_release() - Un-prepare a SLIMbus Stream with closed ports
++ *
++ * @stream: instance of slim stream runtime to release
++ *
++ * Use this in place of slim_stream_unprepare() when the device has reported
++ * that its ports are closed. Nothing is left to disconnect then.
++ */
++void slim_stream_release(struct slim_stream_runtime *stream)
++{
++	kfree(stream->ports);
++	stream->ports = NULL;
++	stream->num_ports = 0;
++}
++EXPORT_SYMBOL_GPL(slim_stream_release);
++
+ /**
+  * slim_stream_free() - Free a SLIMbus Stream
+  *
+diff --git a/include/linux/slimbus.h b/include/linux/slimbus.h
+index ca6f1da4b..a4dbe080f 100644
+--- a/include/linux/slimbus.h
++++ b/include/linux/slimbus.h
+@@ -207,6 +207,7 @@ int slim_stream_prepare(struct slim_stream_runtime *stream,
+ int slim_stream_enable(struct slim_stream_runtime *stream);
+ int slim_stream_disable(struct slim_stream_runtime *stream);
+ int slim_stream_unprepare(struct slim_stream_runtime *stream);
++void slim_stream_release(struct slim_stream_runtime *stream);
+ int slim_stream_free(struct slim_stream_runtime *stream);
+ 
+ #endif /* _LINUX_SLIMBUS_H */
 diff --git a/sound/soc/codecs/wcd9330.c b/sound/soc/codecs/wcd9330.c
-index bfb5e1fee..ee9cb37a5 100644
+index bfb5e1fee..c79b26fcf 100644
 --- a/sound/soc/codecs/wcd9330.c
 +++ b/sound/soc/codecs/wcd9330.c
 @@ -18,6 +18,7 @@
@@ -222,24 +295,25 @@ index bfb5e1fee..ee9cb37a5 100644
  struct wcd9330_slim_ch {
  	u32 ch_num;
  	u16 port;
-@@ -66,10 +90,15 @@ struct wcd9330_dai_data {
+@@ -66,8 +90,16 @@ struct wcd9330_dai_data {
  	struct list_head slim_ch_list;
  	struct slim_stream_config sconfig;
  	struct slim_stream_runtime *sruntime;
 -	unsigned int chs[TOMTOM_RX_MAX];
 +	unsigned int chs[TOMTOM_TX_MAX];
  	bool slim_on;
- };
- 
++	/* Ports that still have to report that they are closed */
++	unsigned long open_ports;
++	wait_queue_head_t close_wait;
++};
++
 +struct wcd9330_dec {
 +	struct wcd9330_codec *wcd;
 +	struct delayed_work hpf_work;
-+};
-+
+ };
+ 
  struct wcd9330_codec {
- 	struct device *dev;
- 	struct slim_device *slim;
-@@ -97,8 +126,18 @@ struct wcd9330_codec {
+@@ -97,8 +129,18 @@ struct wcd9330_codec {
  	int ncp_users[2];
  	u32 rx_port_value[TOMTOM_RX_MAX];
  	struct wcd9330_slim_ch rx_chs[TOMTOM_RX_MAX];
@@ -258,7 +332,7 @@ index bfb5e1fee..ee9cb37a5 100644
  };
  
  /*
-@@ -288,6 +327,234 @@ static int wcd9330_codec_enable_rx_bias(struct snd_soc_dapm_widget *w,
+@@ -288,6 +330,234 @@ static int wcd9330_codec_enable_rx_bias(struct snd_soc_dapm_widget *w,
  	return 0;
  }
  
@@ -493,7 +567,7 @@ index bfb5e1fee..ee9cb37a5 100644
  static int wcd9330_codec_enable_interpolator(struct snd_soc_dapm_widget *w,
  					     struct snd_kcontrol *kcontrol,
  					     int event)
-@@ -350,10 +617,11 @@ static int wcd9330_codec_dsm_mux_event(struct snd_soc_dapm_widget *w,
+@@ -350,10 +620,11 @@ static int wcd9330_codec_dsm_mux_event(struct snd_soc_dapm_widget *w,
  /*
   * 3.10 wcd9xxx-common.c Class H. high_perf_mode defaults to 0, so
   * HPH uses wcd9xxx_clsh_fsm, not wcd9xxx_enable_high_perf_mode.
@@ -507,7 +581,7 @@ index bfb5e1fee..ee9cb37a5 100644
  #define WCD9330_CLSH_HPHL		(1 << 1)
  #define WCD9330_CLSH_HPHR		(1 << 2)
  #define WCD9330_CLSH_HPH_ST		(WCD9330_CLSH_HPHL | WCD9330_CLSH_HPHR)
-@@ -362,6 +630,7 @@ static int wcd9330_codec_dsm_mux_event(struct snd_soc_dapm_widget *w,
+@@ -362,6 +633,7 @@ static int wcd9330_codec_dsm_mux_event(struct snd_soc_dapm_widget *w,
  #define WCD9330_NCP_FCLK8		0
  #define WCD9330_NCP_FCLK5		1
  #define WCD9330_BUCK_VREF_0P494V	0x3f
@@ -515,7 +589,7 @@ index bfb5e1fee..ee9cb37a5 100644
  #define WCD9330_BUCK_SETTLE_US		50
  #define WCD9330_NCP_SETTLE_US		50
  
-@@ -459,6 +728,32 @@ static void wcd9330_cfg_clsh_param_hph(struct snd_soc_component *comp)
+@@ -459,6 +731,32 @@ static void wcd9330_cfg_clsh_param_hph(struct snd_soc_component *comp)
  	wcd9330_update_set(comp, reg_set, ARRAY_SIZE(reg_set));
  }
  
@@ -548,7 +622,7 @@ index bfb5e1fee..ee9cb37a5 100644
  static void wcd9330_clsh_comp_req(struct snd_soc_component *comp, int shift,
  				  bool on)
  {
-@@ -547,7 +842,32 @@ static void wcd9330_clsh_state_hph(struct snd_soc_component *comp,
+@@ -547,7 +845,32 @@ static void wcd9330_clsh_state_hph(struct snd_soc_component *comp,
  	}
  }
  
@@ -582,7 +656,7 @@ index bfb5e1fee..ee9cb37a5 100644
  static void wcd9330_clsh_fsm(struct snd_soc_component *comp, u8 req_state,
  			     bool enable, u8 event)
  {
-@@ -561,6 +881,14 @@ static void wcd9330_clsh_fsm(struct snd_soc_component *comp, u8 req_state,
+@@ -561,6 +884,14 @@ static void wcd9330_clsh_fsm(struct snd_soc_component *comp, u8 req_state,
  		new_state = old_state | req_state;
  		if (new_state == old_state)
  			return;
@@ -597,7 +671,7 @@ index bfb5e1fee..ee9cb37a5 100644
  		/* 3.10 hph_st enable is a no-op; first side programs CLSH. */
  		if (old_state == WCD9330_CLSH_IDLE &&
  		    (new_state == WCD9330_CLSH_HPHL ||
-@@ -575,6 +903,8 @@ static void wcd9330_clsh_fsm(struct snd_soc_component *comp, u8 req_state,
+@@ -575,6 +906,8 @@ static void wcd9330_clsh_fsm(struct snd_soc_component *comp, u8 req_state,
  		new_state = old_state & ~req_state;
  		if (new_state == old_state)
  			return;
@@ -606,7 +680,7 @@ index bfb5e1fee..ee9cb37a5 100644
  		if (old_state == WCD9330_CLSH_HPHL ||
  		    old_state == WCD9330_CLSH_HPHR)
  			wcd9330_clsh_state_hph(comp, wcd, false);
-@@ -582,6 +912,37 @@ static void wcd9330_clsh_fsm(struct snd_soc_component *comp, u8 req_state,
+@@ -582,6 +915,37 @@ static void wcd9330_clsh_fsm(struct snd_soc_component *comp, u8 req_state,
  	}
  }
  
@@ -644,7 +718,7 @@ index bfb5e1fee..ee9cb37a5 100644
  static int wcd9330_hphl_dac_event(struct snd_soc_dapm_widget *w,
  				  struct snd_kcontrol *kcontrol, int event)
  {
-@@ -644,35 +1005,29 @@ static int wcd9330_hphr_dac_event(struct snd_soc_dapm_widget *w,
+@@ -644,35 +1008,29 @@ static int wcd9330_hphr_dac_event(struct snd_soc_dapm_widget *w,
  	return 0;
  }
  
@@ -697,7 +771,7 @@ index bfb5e1fee..ee9cb37a5 100644
  	}
  }
  
-@@ -767,6 +1122,140 @@ static const struct snd_kcontrol_new slim_rx_mux[2] = {
+@@ -767,6 +1125,140 @@ static const struct snd_kcontrol_new slim_rx_mux[2] = {
  			  slim_rx_mux_get, slim_rx_mux_put),
  };
  
@@ -838,7 +912,7 @@ index bfb5e1fee..ee9cb37a5 100644
  static const char * const rx_mix1_text[] = {
  	"ZERO", "SRC1", "SRC2", "IIR1", "IIR2", "RX1", "RX2", "RX3", "RX4",
  	"RX5", "RX6", "RX7"
-@@ -800,6 +1289,10 @@ static const struct soc_enum class_h_dsm_enum =
+@@ -800,6 +1292,10 @@ static const struct soc_enum class_h_dsm_enum =
  static const struct snd_kcontrol_new class_h_dsm_mux =
  	SOC_DAPM_ENUM("CLASS_H_DSM MUX Mux", class_h_dsm_enum);
  
@@ -849,7 +923,7 @@ index bfb5e1fee..ee9cb37a5 100644
  static const struct snd_kcontrol_new hphl_switch[] = {
  	SOC_DAPM_SINGLE("Switch", TOMTOM_A_RX_HPH_L_DAC_CTL, 6, 1, 0)
  };
-@@ -811,14 +1304,28 @@ static const struct snd_kcontrol_new wcd9330_snd_controls[] = {
+@@ -811,14 +1307,28 @@ static const struct snd_kcontrol_new wcd9330_snd_controls[] = {
  			  -84, 40, digital_gain),
  	SOC_SINGLE_TLV("HPHL Volume", TOMTOM_A_RX_HPH_L_GAIN, 0, 20, 1, line_gain),
  	SOC_SINGLE_TLV("HPHR Volume", TOMTOM_A_RX_HPH_R_GAIN, 0, 20, 1, line_gain),
@@ -881,7 +955,7 @@ index bfb5e1fee..ee9cb37a5 100644
  {
  	struct wcd9330_slim_ch *ch;
  	unsigned int payload = 0;
-@@ -828,6 +1335,22 @@ static int wcd9330_cfg_rx_ports(struct wcd9330_codec *wcd,
+@@ -828,6 +1338,22 @@ static int wcd9330_cfg_rx_ports(struct wcd9330_codec *wcd,
  		payload |= BIT(ch->shift);
  
  	list_for_each_entry(ch, &dai->slim_ch_list, list) {
@@ -904,11 +978,32 @@ index bfb5e1fee..ee9cb37a5 100644
  		ret = regmap_write(wcd->if_regmap,
  				   TOMTOM_SB_PGD_RX_PORT_MULTI_CHNL_0(ch->port),
  				   payload);
-@@ -843,14 +1366,15 @@ static int wcd9330_cfg_rx_ports(struct wcd9330_codec *wcd,
+@@ -843,14 +1369,36 @@ static int wcd9330_cfg_rx_ports(struct wcd9330_codec *wcd,
  }
  
  /*
 - * 3.10 tomtom_codec_enable_slimrx. The stream has to start after the
++ * End a recording as 3.10 does: remove the channels, then the ports report
++ * that they are closed. Disconnect them only if they do not, otherwise every
++ * second recording is silent.
++ */
++static void wcd9330_stop_capture(struct wcd9330_codec *wcd,
++				 struct wcd9330_dai_data *dai_data)
++{
++	if (!slim_stream_disable(dai_data->sruntime) && wcd->irq_requested) {
++		if (wait_event_timeout(dai_data->close_wait,
++				       !dai_data->open_ports,
++				       msecs_to_jiffies(TOMTOM_SLIM_CLOSE_MS))) {
++			slim_stream_release(dai_data->sruntime);
++			return;
++		}
++		dev_err(wcd->dev, "SLIMbus TX ports %#lx did not close\n",
++			dai_data->open_ports);
++	}
++	slim_stream_unprepare(dai_data->sruntime);
++}
++
++/*
 + * 3.10 tomtom_codec_enable_slimrx and _slimtx. A playback stream has to start after the
   * interpolators and the DAC and before the amplifier: nothing empties the
   * ports before that, and they do not recover from the overflow. In 3.10 DAPM
@@ -924,27 +1019,37 @@ index bfb5e1fee..ee9cb37a5 100644
  {
  	struct snd_soc_component *comp = snd_soc_dapm_to_component(w->dapm);
  	struct wcd9330_codec *wcd = snd_soc_component_get_drvdata(comp);
-@@ -861,8 +1385,8 @@ static int wcd9330_codec_enable_slimrx(struct snd_soc_dapm_widget *w,
+@@ -861,8 +1409,10 @@ static int wcd9330_codec_enable_slimrx(struct snd_soc_dapm_widget *w,
  	case SND_SOC_DAPM_POST_PMU:
  		if (!dai_data->sruntime || dai_data->slim_on)
  			break;
 -		wcd9330_enable_int_port(wcd, dai_data);
 -		ret = wcd9330_cfg_rx_ports(wcd, dai_data);
++		if (w->shift == AIF1_CAP)
++			dai_data->open_ports = dai_data->sconfig.port_mask;
 +		wcd9330_enable_int_port(wcd, dai_data, true);
 +		ret = wcd9330_cfg_ports(wcd, dai_data);
  		if (ret) {
  			dev_err(wcd->dev, "failed to set up the ports: %d\n",
  				ret);
-@@ -883,7 +1407,7 @@ static int wcd9330_codec_enable_slimrx(struct snd_soc_dapm_widget *w,
+@@ -883,19 +1433,46 @@ static int wcd9330_codec_enable_slimrx(struct snd_soc_dapm_widget *w,
  	case SND_SOC_DAPM_POST_PMD:
  		if (!dai_data->slim_on)
  			break;
 -		wcd9330_disable_int_port(wcd, dai_data);
-+		wcd9330_enable_int_port(wcd, dai_data, false);
- 		slim_stream_disable(dai_data->sruntime);
- 		slim_stream_unprepare(dai_data->sruntime);
+-		slim_stream_disable(dai_data->sruntime);
+-		slim_stream_unprepare(dai_data->sruntime);
++		if (w->shift == AIF1_CAP) {
++			wcd9330_stop_capture(wcd, dai_data);
++			wcd9330_enable_int_port(wcd, dai_data, false);
++		} else {
++			wcd9330_enable_int_port(wcd, dai_data, false);
++			slim_stream_disable(dai_data->sruntime);
++			slim_stream_unprepare(dai_data->sruntime);
++		}
  		dai_data->slim_on = false;
-@@ -892,10 +1416,32 @@ static int wcd9330_codec_enable_slimrx(struct snd_soc_dapm_widget *w,
+ 		break;
+ 	}
  	return 0;
  }
  
@@ -978,7 +1083,7 @@ index bfb5e1fee..ee9cb37a5 100644
  			   SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
  
  	SND_SOC_DAPM_MUX("SLIM RX1 MUX", SND_SOC_NOPM, 0, 0, &slim_rx_mux[0]),
-@@ -943,6 +1489,65 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
+@@ -943,6 +1520,65 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
  			   SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_POST_PMD),
  	SND_SOC_DAPM_OUTPUT("HEADPHONE"),
  
@@ -1044,7 +1149,7 @@ index bfb5e1fee..ee9cb37a5 100644
  	SND_SOC_DAPM_SUPPLY("MCLK", SND_SOC_NOPM, 0, 0,
  			    wcd9330_codec_enable_mclk,
  			    SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
-@@ -986,6 +1591,48 @@ static const struct snd_soc_dapm_route wcd9330_audio_map[] = {
+@@ -986,6 +1622,48 @@ static const struct snd_soc_dapm_route wcd9330_audio_map[] = {
  	{ "HPHR", NULL, "HPHR_PA_MIXER" },
  	{ "HEADPHONE", NULL, "HPHL" },
  	{ "HEADPHONE", NULL, "HPHR" },
@@ -1093,7 +1198,7 @@ index bfb5e1fee..ee9cb37a5 100644
  };
  
  static int wcd9330_set_interpolator_rate(struct snd_soc_dai *dai, u8 rx_fs)
-@@ -1021,8 +1668,64 @@ static int wcd9330_set_interpolator_rate(struct snd_soc_dai *dai, u8 rx_fs)
+@@ -1021,8 +1699,64 @@ static int wcd9330_set_interpolator_rate(struct snd_soc_dai *dai, u8 rx_fs)
  	return 0;
  }
  
@@ -1159,7 +1264,7 @@ index bfb5e1fee..ee9cb37a5 100644
  {
  	struct slim_stream_config *cfg = &dai_data->sconfig;
  	struct wcd9330_slim_ch *ch;
-@@ -1036,7 +1739,7 @@ static int wcd9330_slim_set_hw_params(struct wcd9330_codec *wcd,
+@@ -1036,7 +1770,7 @@ static int wcd9330_slim_set_hw_params(struct wcd9330_codec *wcd,
  	}
  
  	cfg->ch_count = 0;
@@ -1168,7 +1273,7 @@ index bfb5e1fee..ee9cb37a5 100644
  	cfg->port_mask = 0;
  
  	list_for_each_entry(ch, &dai_data->slim_ch_list, list) {
-@@ -1045,7 +1748,10 @@ static int wcd9330_slim_set_hw_params(struct wcd9330_codec *wcd,
+@@ -1045,7 +1779,10 @@ static int wcd9330_slim_set_hw_params(struct wcd9330_codec *wcd,
  	}
  
  	if (!cfg->ch_count) {
@@ -1180,7 +1285,7 @@ index bfb5e1fee..ee9cb37a5 100644
  		return -EINVAL;
  	}
  	cfg->chs = dai_data->chs;
-@@ -1148,11 +1854,16 @@ static int wcd9330_hw_params(struct snd_pcm_substream *substream,
+@@ -1148,11 +1885,16 @@ static int wcd9330_hw_params(struct snd_pcm_substream *substream,
  		return -EINVAL;
  	}
  
@@ -1200,7 +1305,7 @@ index bfb5e1fee..ee9cb37a5 100644
  }
  
  static int wcd9330_set_channel_map(struct snd_soc_dai *dai,
-@@ -1162,14 +1873,14 @@ static int wcd9330_set_channel_map(struct snd_soc_dai *dai,
+@@ -1162,14 +1904,14 @@ static int wcd9330_set_channel_map(struct snd_soc_dai *dai,
  	struct wcd9330_codec *wcd = snd_soc_component_get_drvdata(dai->component);
  	int i;
  
@@ -1219,7 +1324,7 @@ index bfb5e1fee..ee9cb37a5 100644
  	return 0;
  }
  
-@@ -1180,18 +1891,22 @@ static int wcd9330_get_channel_map(const struct snd_soc_dai *dai,
+@@ -1180,18 +1922,22 @@ static int wcd9330_get_channel_map(const struct snd_soc_dai *dai,
  	struct wcd9330_codec *wcd = snd_soc_component_get_drvdata(dai->component);
  	struct wcd9330_slim_ch *ch;
  	int i = 0;
@@ -1245,7 +1350,7 @@ index bfb5e1fee..ee9cb37a5 100644
  	.set_channel_map = wcd9330_set_channel_map,
  	.get_channel_map = wcd9330_get_channel_map,
  };
-@@ -1211,6 +1926,20 @@ static struct snd_soc_dai_driver wcd9330_dai[] = {
+@@ -1211,6 +1957,20 @@ static struct snd_soc_dai_driver wcd9330_dai[] = {
  		},
  		.ops = &wcd9330_dai_ops,
  	},
@@ -1266,7 +1371,7 @@ index bfb5e1fee..ee9cb37a5 100644
  };
  
  /*
-@@ -1250,11 +1979,146 @@ static void wcd9330_mbhc_gnd(struct wcd9330_codec *wcd, bool enable)
+@@ -1250,11 +2010,146 @@ static void wcd9330_mbhc_gnd(struct wcd9330_codec *wcd, bool enable)
  	regmap_update_bits(wcd->regmap, TOMTOM_A_MBHC_HPH, 0x01, v);
  }
  
@@ -1414,7 +1519,7 @@ index bfb5e1fee..ee9cb37a5 100644
  	regmap_read(wcd->regmap, TOMTOM_A_MBHC_INSERT_DET_STATUS, &det);
  	regmap_read(wcd->regmap, TOMTOM_A_INTR_STATUS0, &st0);
  	regmap_read(wcd->regmap, TOMTOM_A_INTR_STATUS2, &st2);
-@@ -1266,8 +2130,11 @@ static void wcd9330_jack_sync(struct wcd9330_codec *wcd)
+@@ -1266,8 +2161,11 @@ static void wcd9330_jack_sync(struct wcd9330_codec *wcd)
  	if (wcd->hs_jack)
  		snd_soc_jack_report(wcd->hs_jack,
  				    removed ? 0 : SND_JACK_HEADPHONE,
@@ -1427,7 +1532,26 @@ index bfb5e1fee..ee9cb37a5 100644
  }
  
  static void wcd9330_jack_irq(struct wcd9330_codec *wcd)
-@@ -1362,6 +2229,7 @@ static int wcd9330_mbhc_start(struct wcd9330_codec *wcd)
+@@ -1287,6 +2185,7 @@ static void wcd9330_jack_irq(struct wcd9330_codec *wcd)
+  */
+ static void wcd9330_slimbus_irq(struct wcd9330_codec *wcd)
+ {
++	struct wcd9330_dai_data *cap = &wcd->dai[AIF1_CAP];
+ 	unsigned int status, source;
+ 	int i, bit, port;
+ 
+@@ -1312,6 +2211,10 @@ static void wcd9330_slimbus_irq(struct wcd9330_codec *wcd)
+ 						   TOMTOM_SB_PGD_PORT_INT_EN0 + i,
+ 						   BIT(bit), 0);
+ 			}
++			if (port >= 16 && (source & TOMTOM_SB_PGD_PORT_CLOSED)) {
++				clear_bit(port - 16, &cap->open_ports);
++				wake_up(&cap->close_wait);
++			}
+ 			regmap_write(wcd->if_regmap,
+ 				     TOMTOM_SB_PGD_PORT_INT_CLR_RX_0 + i,
+ 				     BIT(bit));
+@@ -1362,6 +2265,7 @@ static int wcd9330_mbhc_start(struct wcd9330_codec *wcd)
  	 */
  	regmap_update_bits(wcd->regmap, TOMTOM_A_RX_HPH_OCP_CTL, BIT(1),
  			   BIT(1));
@@ -1435,7 +1559,7 @@ index bfb5e1fee..ee9cb37a5 100644
  	wcd9330_mbhc_gnd(wcd, true);
  	wcd9330_insert_detect_setup(wcd, true);
  	/* 3.10 irq_init masks every bit, then request_irq unmasks JACK_SWITCH */
-@@ -1560,6 +2428,26 @@ static const struct wcd9330_reg_mask_val wcd9330_reg_init[] = {
+@@ -1560,6 +2464,26 @@ static const struct wcd9330_reg_mask_val wcd9330_reg_init[] = {
  	{ TOMTOM_A_CDC_MAD_INP_SEL, 0x0f, 0x08 },
  	{ TOMTOM_A_INTR_MODE, 0x04, 0x04 },
  	{ TOMTOM_A_HDRIVE_OVERRIDE, 0x3f, 0x0c },	/* Windows only */
@@ -1462,7 +1586,7 @@ index bfb5e1fee..ee9cb37a5 100644
  };
  
  static const struct wcd9330_reg_mask_val wcd9330_reg_init_2_0[] = {
-@@ -1828,6 +2716,11 @@ static int wcd9330_codec_probe(struct snd_soc_component *component)
+@@ -1828,6 +2752,11 @@ static int wcd9330_codec_probe(struct snd_soc_component *component)
  	memcpy(wcd->rx_chs, wcd9330_rx_chs, sizeof(wcd9330_rx_chs));
  	for (i = 0; i < TOMTOM_RX_MAX; i++)
  		INIT_LIST_HEAD(&wcd->rx_chs[i].list);
@@ -1474,7 +1598,7 @@ index bfb5e1fee..ee9cb37a5 100644
  
  	ret = wcd9330_enable_mclk(wcd, true);
  	if (ret)
-@@ -1855,6 +2748,9 @@ static void wcd9330_codec_remove(struct snd_soc_component *component)
+@@ -1855,6 +2784,9 @@ static void wcd9330_codec_remove(struct snd_soc_component *component)
  	/* The jack belongs to the card, do not report to it any more */
  	if (wcd->irq_requested)
  		disable_irq(wcd->irq);
@@ -1484,7 +1608,7 @@ index bfb5e1fee..ee9cb37a5 100644
  	wcd->hs_jack = NULL;
  	if (wcd->irq_requested)
  		enable_irq(wcd->irq);
-@@ -1896,6 +2792,11 @@ static int wcd9330_parse_dt(struct wcd9330_codec *wcd)
+@@ -1896,6 +2828,11 @@ static int wcd9330_parse_dt(struct wcd9330_codec *wcd)
  	if (ret)
  		return dev_err_probe(dev, ret, "static supplies\n");
  
@@ -1496,7 +1620,14 @@ index bfb5e1fee..ee9cb37a5 100644
  	wcd->insert_inverted = of_property_read_bool(dev->of_node,
  					"qcom,mbhc-insert-detect-inverted");
  	wcd->irq = of_irq_get(dev->of_node, 0);
-@@ -1981,6 +2882,14 @@ static int wcd9330_slim_probe(struct slim_device *sdev)
+@@ -1976,11 +2913,21 @@ static int wcd9330_slim_probe(struct slim_device *sdev)
+ 	wcd = devm_kzalloc(dev, sizeof(*wcd), GFP_KERNEL);
+ 	if (!wcd)
+ 		return -ENOMEM;
++	for (int i = 0; i < NUM_CODEC_DAIS; i++)
++		init_waitqueue_head(&wcd->dai[i].close_wait);
+ 
+ 	wcd->dev = dev;
  	ret = devm_mutex_init(dev, &wcd->clk_lock);
  	if (ret)
  		return ret;
@@ -1511,7 +1642,7 @@ index bfb5e1fee..ee9cb37a5 100644
  	dev_set_drvdata(dev, wcd);
  
  	ret = wcd9330_parse_dt(wcd);
-@@ -2103,6 +3012,7 @@ static int wcd9330_suspend(struct device *dev)
+@@ -2103,6 +3050,7 @@ static int wcd9330_suspend(struct device *dev)
  
  	if (wcd->registered && wcd->irq_requested)
  		disable_irq(wcd->irq);
@@ -1519,7 +1650,7 @@ index bfb5e1fee..ee9cb37a5 100644
  	return 0;
  }
  
-@@ -2112,6 +3022,8 @@ static int wcd9330_resume(struct device *dev)
+@@ -2112,6 +3060,8 @@ static int wcd9330_resume(struct device *dev)
  
  	if (wcd->registered && wcd->irq_requested)
  		enable_irq(wcd->irq);
@@ -1529,7 +1660,7 @@ index bfb5e1fee..ee9cb37a5 100644
  }
  
 diff --git a/sound/soc/codecs/wcd9330.h b/sound/soc/codecs/wcd9330.h
-index f53dff7af..39d50d414 100644
+index f53dff7af..ef491c2a5 100644
 --- a/sound/soc/codecs/wcd9330.h
 +++ b/sound/soc/codecs/wcd9330.h
 @@ -126,6 +126,64 @@
@@ -1597,7 +1728,7 @@ index f53dff7af..39d50d414 100644
  /* Registers that only get a default value */
  #define TOMTOM_A_PIN_CTL_OE0			0x010
  #define TOMTOM_A_PIN_CTL_OE1			0x011
-@@ -256,7 +314,12 @@
+@@ -256,16 +314,24 @@
   */
  #define TOMTOM_SB_PGD_RX_PORT_CFG(p)		(0x030 + (p))
  #define TOMTOM_SB_PGD_RX_PORT_MULTI_CHNL_0(p)	(0x140 + 4 * (p))
@@ -1610,7 +1741,11 @@ index f53dff7af..39d50d414 100644
  #define TOMTOM_SB_PGD_PORT_INT_STATUS_RX_0	0x34
  #define TOMTOM_SB_PGD_PORT_INT_CLR_RX_0		0x38
  #define TOMTOM_SB_PGD_PORT_INT_RX_SOURCE0	0x60
-@@ -266,6 +329,7 @@
+ #define TOMTOM_SB_PGD_PORT_OVERFLOW		BIT(0)
+ #define TOMTOM_SB_PGD_PORT_UNDERFLOW		BIT(1)
++#define TOMTOM_SB_PGD_PORT_CLOSED		BIT(2)
++#define TOMTOM_SLIM_CLOSE_MS			1000
+ #define TOMTOM_SLAVE_PORT_WATER_MARK_VAL	0x05
  
  #define TOMTOM_RX_PORT_START			16
  #define TOMTOM_RX_MAX				13
@@ -1619,7 +1754,7 @@ index f53dff7af..39d50d414 100644
  
  #define SLIM_MANF_ID_QCOM			0x217
 diff --git a/sound/soc/qcom/apq8096.c b/sound/soc/qcom/apq8096.c
-index 422117af1..1a748c148 100644
+index 422117af1..690aa1c1e 100644
 --- a/sound/soc/qcom/apq8096.c
 +++ b/sound/soc/qcom/apq8096.c
 @@ -54,6 +54,10 @@ static struct snd_soc_jack_pin apq8096_jack_pins[] = {
@@ -1662,6 +1797,40 @@ index 422117af1..1a748c148 100644
  						  &priv->jack,
  						  apq8096_jack_pins,
  						  ARRAY_SIZE(apq8096_jack_pins));
+@@ -354,8 +367,24 @@ static void apq8096_release_acdb(void *data)
+ 	release_firmware(priv->acdb);
+ }
+ 
++/*
++ * The ADSP firmware of the Lumia 950 XL plays 24 bit samples as silence. For
++ * Windows all the outputs have 16 bits.
++ */
++static int apq8096_16bit_startup(struct snd_pcm_substream *substream)
++{
++	return snd_pcm_hw_constraint_mask64(substream->runtime,
++					    SNDRV_PCM_HW_PARAM_FORMAT,
++					    SNDRV_PCM_FMTBIT_S16_LE);
++}
++
++static const struct snd_soc_ops apq8096_16bit_ops = {
++	.startup = apq8096_16bit_startup,
++};
++
+ static void apq8096_add_be_ops(struct snd_soc_card *card)
+ {
++	bool only_16bit = of_machine_is_compatible("microsoft,cityman");
+ 	struct snd_soc_dai_link *link;
+ 	int i;
+ 
+@@ -368,6 +397,8 @@ static void apq8096_add_be_ops(struct snd_soc_card *card)
+ 			link->ops = &apq8096_ops;
+ 			if (link->id != QUATERNARY_MI2S_RX)
+ 				link->init = apq8096_init;
++		} else if (only_16bit) {
++			link->ops = &apq8096_16bit_ops;
+ 		}
+ 	}
+ }
 diff --git a/sound/soc/qcom/qdsp6/q6adm.c b/sound/soc/qcom/qdsp6/q6adm.c
 index 175b338f5..11fa08e4d 100644
 --- a/sound/soc/qcom/qdsp6/q6adm.c
@@ -1676,6 +1845,96 @@ index 175b338f5..11fa08e4d 100644
  	open->topology_id = topology;
  	open->dev_num_channel = channel_mode & 0x00FF;
  	open->bit_width = bit_width;
+diff --git a/sound/soc/qcom/qdsp6/q6afe-dai.c b/sound/soc/qcom/qdsp6/q6afe-dai.c
+index 920345609..e779078c0 100644
+--- a/sound/soc/qcom/qdsp6/q6afe-dai.c
++++ b/sound/soc/qcom/qdsp6/q6afe-dai.c
+@@ -31,6 +31,8 @@ struct q6afe_dai_data {
+ 	struct q6afe_port *port[AFE_PORT_MAX];
+ 	struct q6afe_port_config port_config[AFE_PORT_MAX];
+ 	bool is_port_started[AFE_PORT_MAX];
++	/* What the port was started with */
++	struct q6afe_port_config started_config[AFE_PORT_MAX];
+ 	struct q6afe_dai_priv_data priv[AFE_PORT_MAX];
+ };
+ 
+@@ -391,6 +393,15 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
+ 	int rc;
+ 
+ 	if (dai_data->is_port_started[dai->id]) {
++		/*
++		 * A stream that is prepared again keeps the port and its
++		 * clocks running, as in Qualcomm's kernel
++		 */
++		if (!memcmp(&dai_data->started_config[dai->id],
++			    &dai_data->port_config[dai->id],
++			    sizeof(dai_data->port_config[dai->id])))
++			return 0;
++
+ 		/* stop the port and restart with new port config */
+ 		rc = q6afe_port_stop(dai_data->port[dai->id]);
+ 		if (rc < 0) {
+@@ -444,6 +455,7 @@ static int q6afe_dai_prepare(struct snd_pcm_substream *substream,
+ 		return rc;
+ 	}
+ 	dai_data->is_port_started[dai->id] = true;
++	dai_data->started_config[dai->id] = dai_data->port_config[dai->id];
+ 
+ 	return 0;
+ }
+@@ -744,12 +756,25 @@ static const struct snd_soc_dai_ops q6i2s_ops = {
+ 	.set_sysclk		= q6afe_mi2s_set_sysclk,
+ };
+ 
++/*
++ * Muting comes first when a stream ends. As in Qualcomm's kernel stop the port
++ * for a recording there, before the codec takes its SLIMbus channels away.
++ */
++static int q6slim_mute_stream(struct snd_soc_dai *dai, int mute, int direction)
++{
++	if (mute && direction == SNDRV_PCM_STREAM_CAPTURE)
++		q6afe_dai_shutdown(NULL, dai);
++
++	return 0;
++}
++
+ static const struct snd_soc_dai_ops q6slim_ops = {
+ 	.probe			= msm_dai_q6_dai_probe,
+ 	.remove			= msm_dai_q6_dai_remove,
+ 	.prepare		= q6afe_dai_prepare,
+ 	.hw_params		= q6slim_hw_params,
+ 	.shutdown		= q6afe_dai_shutdown,
++	.mute_stream		= q6slim_mute_stream,
+ 	.set_channel_map	= q6slim_set_channel_map,
+ };
+ 
+diff --git a/sound/soc/qcom/qdsp6/q6asm-dai.c b/sound/soc/qcom/qdsp6/q6asm-dai.c
+index 0fc067059..052ab9f1c 100644
+--- a/sound/soc/qcom/qdsp6/q6asm-dai.c
++++ b/sound/soc/qcom/qdsp6/q6asm-dai.c
+@@ -224,6 +224,8 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
+ 	}
+ 
+ 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
++	/* The core starts again at 0 too, without a new open after an underrun */
++	prtd->queue_ptr = 0;
+ 	/* rate and channels are sent to audio driver */
+ 	if (prtd->state == Q6ASM_STREAM_RUNNING) {
+ 		/* clear the previous setup if any  */
+diff --git a/sound/soc/qcom/qdsp6/q6asm.c b/sound/soc/qcom/qdsp6/q6asm.c
+index de0bd8fd0..c39722ee2 100644
+--- a/sound/soc/qcom/qdsp6/q6asm.c
++++ b/sound/soc/qcom/qdsp6/q6asm.c
+@@ -514,6 +514,9 @@ int q6asm_map_memory_regions(unsigned int dir, struct audio_client *ac,
+ 
+ 
+ 	ac->port[dir].buf = buf;
++	/* The stream starts with the first buffer again */
++	ac->port[dir].dsp_buf = 0;
++	atomic_set(&ac->port[dir].hw_ptr, 0);
+ 
+ 	buf[0].phys = phys;
+ 	buf[0].size = period_sz;
 -- 
 2.43.0
 

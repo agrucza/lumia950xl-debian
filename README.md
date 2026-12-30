@@ -12,6 +12,7 @@ Everything marked *(untested)* is planned but not yet verified on real hardware.
 |---|---|
 | `README.md` | This guide |
 | `patches/` | Kernel patches, applied with `git am` on top of the tested kernel commit (see [step 8](#8-build-the-kernel)) |
+| `ucm2/` | Description of the sound card for ALSA and PipeWire (see [12.13](#1213-audio)) |
 
 The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They are grouped by area (01xx USB, 02xx PCIe and Wi-Fi, 03xx display and GPU, 04xx Bluetooth, 05xx power, 06xx sensors, 07xx USB-C, see [8.3](#83-apply-the-patches)) and keep their original authors in the `From:` header: 0101-0103 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0201 and 0202 are PCIe fixes from linux-talkman, the rest are from this repo. You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
 
@@ -467,7 +468,7 @@ The patches are numbered by area: the first two digits are the area (01 USB, 02 
 | 0802 | this repo | Loudspeaker amplifier TAS2553: right start-up value for the reserved register 0x0d, battery limiter, boost bypass and largest gain (15 dB) as in the Windows ACPI tables. The headset part is left out of the sound card here; patch 0804 adds it again, once the WCD9330 starts by itself. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
 | 0803 | this repo | Compressor for the loudspeaker in the ADSP, with the values from the phone's own `Speaker_cal_8994.acdb` ([12.13](#1213-audio)). Without that file the amplifier is limited to 6 dB. **Changes the device tree** |
 | 0804 | this repo | Headphone codec WCD9330: its 9.6 MHz clock (divider and output of DIV_CLK1 in the PM8994, as in the Windows ACPI tables), start by itself when the ADSP is up, register values for revision 2.0 of the chip, order at start and stop as in Qualcomm's driver (the stream starts after the converters, otherwise its input overflows and the headphones stay silent), and requests refused by the ADSP are reported ([12.13](#1213-audio)). **Changes the device tree** |
-| 0805 | this repo | Earpiece, recording, the digital microphones and the headset microphone, with a check whether a plug has a microphone. Clock, voltages and gains are those of Windows ([12.13](#1213-audio)). **Changes the device tree** |
+| 0805 | this repo | Earpiece, recording, the digital microphones and the headset microphone, with a check whether a plug has a microphone. Own sound device for the loudspeaker, 16 bits only, and streams that can be paused and started again, as PipeWire needs. Clock, voltages and gains are those of Windows ([12.13](#1213-audio)). **Changes the device tree** |
 
 0101-0103 are the driver parts of linux-talkman patches 0009, 0011 and 0012 ([linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port)). 0104 adapts the device tree parts of their patches 0008, 0009, 0011 and 0012 to the 950 XL. 0201 and 0202 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -1418,6 +1419,26 @@ The phone has four microphones:
 
 `DMIC2` and `DMIC6` exist in the codec, but give exactly the signal of `DMIC1` and `DMIC5`. Place and direction are from the Windows driver settings (`cityman_qcaud8994.inf`) and fit recordings made while speaking at and scratching on the ends of the phone. All four at once, as Windows records: four `SLIM TX` ports (TX7 to TX10) and `arecord -c 4`.
 
+**Switching by itself.** PipeWire and WirePlumber choose the output, with the description of the sound card in `ucm2/` (ALSA Use Case Manager, the way other phones do it). On the phone, with `ucm2/` copied to `/tmp`:
+
+```
+sudo apt install pipewire-audio
+sudo cp -r /tmp/ucm2/* /usr/share/alsa/ucm2/
+systemctl --user enable --now pipewire pipewire-pulse wireplumber
+wpctl status
+```
+
+| Mode | Output, first that is there | Microphone |
+|---|---|---|
+| `HiFi` (normal) | headphones, loudspeaker | headset, main microphone |
+| `Voice Call` | headphones, earpiece, loudspeaker | headset, main microphone |
+
+Expected: under "Sinks" a `*` in front of "Loudspeaker". WirePlumber starts new outputs at 40 %; `wpctl set-volume @DEFAULT_AUDIO_SINK@ 60%` changes the current one.
+
+Tested: sound moves to the headphones when they are plugged in and back to the loudspeaker when they are pulled, without a click; the earpiece in `Voice Call`; playing and recording many times in a row. ⚠️ Not tested: Bluetooth audio, the headset microphone through PipeWire. Nothing selects `Voice Call` by itself yet, that is for a phone app. WirePlumber chooses again when a plug changes and then goes back to `HiFi`, according to its code.
+
+The sound devices are `0,0` headphones and earpiece, `0,1` microphones, `0,2` loudspeaker. The microphone gains (+20 dB, headset +14 dB) are our choice: without the processing of Windows the recordings are quiet. The kernel offers 16 bits only: the ADSP firmware of the phone plays 24 bits as silence, and Windows has 16 bits for the loudspeaker, the headphones and the earpiece as well. The `amixer` commands in this section are for tests without PipeWire.
+
 Loudspeaker tested: sine tones, speech and music, clean at every step up to 15 dB; the ADSP starts at boot, the accelerometer still works (Windows leaves it to the ADSP), and `s2idle` works with the ADSP running.
 
 ## 13. Debugging without a keyboard
@@ -1505,7 +1526,7 @@ Both are back to normal after a reboot.
 | GPU (Adreno 430) | ✅ Works without changes ([12.9](#129-gpu-adreno-430)): freedreno `FD430` with OpenGL 3.1 / OpenGL ES 3.1, `kmscube` renders on the display without kernel errors. 30-50 fps in `kmscube` (not examined; CPU frequency scaling is off). Not yet tested: a graphical session, long runs, suspend. |
 | Touchscreen (Synaptics S3708, RMI4) | ✅ Works without changes ([12.8](#128-touchscreen)): reported range matches the panel (0-1439 x 0-2559), origin at the top left, multi-touch (separate slots per finger). Not yet tested in a graphical session. |
 | Sensors | ✅ IMU (accelerometer, gyroscope, temperature) with patches 0601-0602, magnetometer (with mount matrix, 0602) and barometer, see [12.11](#1211-sensors). Axes checked on the phone. Not yet: buffered/interrupt-driven IMU readings, a test with `iio-sensor-proxy` (screen rotation), compass calibration. Proximity and ambient light sensor not looked at yet. |
-| Audio | ✅ Loudspeaker with patches 0801-0803 ([12.13](#1213-audio)): music and speech, clean up to the 15 dB gain of Windows, with a compressor to protect the speaker. ✅ Headphones with patch 0804: music plays, the jack is detected. ⚠️ Switching between loudspeaker and headphones is by hand. ✅ Earpiece, all four microphones, headset microphone and its detection with patch 0805. |
+| Audio | ✅ Loudspeaker with patches 0801-0803 ([12.13](#1213-audio)): music and speech, clean up to the 15 dB gain of Windows, with a compressor to protect the speaker. ✅ Headphones with patch 0804: music plays, the jack is detected. ✅ Earpiece, all four microphones, headset microphone and its detection with patch 0805. ✅ Switching between loudspeaker and headphones by itself with PipeWire and `ucm2/`. ⚠️ Bluetooth audio not tested. |
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
 | Temperature sensors | ✅ `/sys/class/thermal`: one sensor per CPU core (`cpu0-thermal` … `cpu7-thermal`), GPU, eMMC, PMIC, battery and others. `pa-therm1` and `quiet-therm` read -40 °C (not connected). |
 | Battery (fuel gauge) | ✅ `/sys/class/power_supply/battery`: capacity, `charge_now`, voltage, current, temperature, with the BV-T4D 3340 mAh profile (`microsoft_bvt4d_3340mah`). **Empty battery:** as in Windows, the phone shuts down by itself at 1 % when no charger is connected, and also at 3.2 V in case the percentage is wrong (patch 0507). Tested: at 1 % (3.31 V under load) it shut down cleanly. Microsoft's UEFI starts an operating system only from 7 %, so charge it first. Current is negative while discharging (about -0.6 A at idle with display and Wi-Fi on). The profile is byte for byte the one Microsoft stores on the phone (`PLAT` partition, `PROVISION/BATTERY.PROVISION`). Patch 0504 measures the real capacity while charging from at most 15 % up to full without interruption; the result is `charge_full`, and `sudo dmesg \| grep "capacity"` shows the measured value. One charge moves `charge_full` by at most +0.5 % or -10 %, so an aged battery needs several. Tested with one complete charge: the measurement starts, ends with status `Full` and the new value is stored. The measured value was not checked against an external meter; it depends on the individual battery and its age. `charge_now` uses the learned value; the percentage comes from the gauge and is not corrected by it. |
@@ -1524,7 +1545,7 @@ Both are back to normal after a reboot.
 3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4) ✅, GPU (Adreno 430, freedreno) ✅
 4. Wi-Fi ✅, Bluetooth ✅
 5. Suspend ✅ (s2idle, basic), charge limit (built in, not during suspend), battery capacity learning ✅, USB-C (UC120): charging ✅, host mode ✅ (USB stick)
-6. Audio: loudspeaker ✅ (TAS2553), headphones ✅ (WCD9330), earpiece ✅, microphones ✅, headset microphone ✅, automatic switching
+6. Audio: loudspeaker ✅ (TAS2553), headphones ✅ (WCD9330), earpiece ✅, microphones ✅, headset microphone ✅, automatic switching ✅ (cable), Bluetooth audio
 7. Modem (MSS remoteproc, rmtfs, QMI, ModemManager)
 8. Camera (CAMSS, IMX230)
 9. GPS, NFC, vibrator, sensors (IMU ✅, magnetometer ✅, barometer ✅, proximity/ambient light)
