@@ -462,6 +462,9 @@ The patches are numbered by area: the first two digits are the area (01 USB, 02 
 | 0702 | this repo | Lumia device tree for the UC120: mux the SPI clock pin (gpio56; the SoC default state muxes only gpio53-55, so the chip never got a clock), chip select as a GPIO, 4.8 MHz bus clock (Windows: 5 MHz, which the clock driver would round up to 9.6 MHz), drive strength and pulls as Windows sets them, and the logic clock DIV_CLK3 with its divider in the PM8994 set to 19.2 MHz, as the Windows ACPI tables request. Before, nothing set the divider. Needs patch 0703 and `SPMI_PMIC_CLKDIV=y` ([8.4](#84-configure)). **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)). Host mode: 5 V boost and VBUS switch (PMI8994 GPIO 5), link between the UC120 and the USB controller, host tuning of the USB2 PHY. **Changes the device tree** |
 | 0703 | this repo | PMIC clock divider driver: allow the device tree to name the outputs. The RPM clock driver already uses the name `div_clk3`, so the divider could not be registered |
 | 0704 | this repo | RPM regulator driver: add the 5 V boost of the PMI8994 (`bstb`), which supplies VBUS and VCONN |
+| **08xx** | | **Audio**, see [12.13](#1213-audio) |
+| 0801 | this repo | ADSP start (`qcom_q6v5_pas`): VDD_CX at turbo and the crypto engine clock on while TrustZone checks the firmware, as the 3.10 vendor kernel does. **Changes the device tree** |
+| 0802 | this repo | Loudspeaker amplifier TAS2553: right start-up value for the reserved register 0x0d, battery limiter, boost bypass and largest gain (15 dB) as in the Windows ACPI tables. The headset part is left out of the sound card until the WCD9330 starts by itself; before, the card never appeared without manual steps. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
 
 0101-0103 are the driver parts of linux-talkman patches 0009, 0011 and 0012 ([linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port)). 0104 adapts the device tree parts of their patches 0008, 0009, 0011 and 0012 to the 950 XL. 0201 and 0202 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -488,7 +491,7 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build mmo_defconfig
 | `PCIE_QCOM`, `PHY_QCOM_QMP_PCIE_8994`, `ATH10K_PCI` | PCIe and the QCA6174 Wi-Fi |
 | `NR_CPUS=8` | All 8 cores (4× Cortex-A53, 4× Cortex-A57) |
 
-Change nine things:
+Change ten things:
 
 ```
 ./scripts/config --file ../build/.config --disable QCOM_CLK_CPU_MSM8994 --disable CPUFREQ_DT
@@ -500,6 +503,7 @@ Change nine things:
 ./scripts/config --file ../build/.config --enable FTRACE --enable ENABLE_DEFAULT_TRACERS
 ./scripts/config --file ../build/.config --module INV_ICM20628 --disable INV_MPU6050_SPI
 ./scripts/config --file ../build/.config --enable SPMI_PMIC_CLKDIV
+./scripts/config --file ../build/.config --module QCOM_Q6V5_PAS
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 ```
 
@@ -512,15 +516,16 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 - **Trace events** (`FTRACE`, `ENABLE_DEFAULT_TRACERS`): tracepoints such as `clk:clk_disable` or the power events `powertop` uses, without the function tracer. They cost nothing while they are off. Used to check which clocks the kernel switches off at boot ([11](#11-grub-linux-boot-entries)).
 - **IMU driver** (`INV_ICM20628` = `m`, needs patch 0601; `INV_MPU6050_SPI` off): the phone's accelerometer/gyroscope is an ICM-20628 class chip on I2C ([12.11](#1211-sensors)). `mmo_defconfig` builds the MPU6050 driver for SPI only, where no such chip is connected; the MPU6050 driver can not drive this chip anyway.
 - **PMIC clock divider** (`SPMI_PMIC_CLKDIV` = `y`, needs patches 0702 and 0703): the USB controller and the UC120 take the PM8994 clock DIV_CLK3 through this driver. As a module it loads too late: USB waits for the clock and is missing until the root filesystem is mounted.
+- **ADSP loader as a module** (`QCOM_Q6V5_PAS` = `m`): built in, it asks for `qcadsp8994.mbn` before the root filesystem is mounted, fails (`-2`) and does not try again. As a module, udev loads it later ([12.13](#1213-audio)).
 - **Legacy USB gadgets** (`USB_ETH`, `USB_MASS_STORAGE`, `USB_G_SERIAL`, `USB_G_ACM_MS`): built in, they take the USB controller at boot (the PC sees an "RNDIS/Ethernet Gadget"), and the configfs gadget of [10.5](#105-usb-networking-ncm-gadget-needs-the-usb-patches-01xx) cannot bind. Configfs functions (NCM, ACM, mass storage, …) stay available.
 
 Check:
 
 ```
-grep -E "CONFIG_SPMI_PMIC_CLKDIV=|CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_BT=|CONFIG_BT_HCIUART=|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER|CONFIG_MODULE_COMPRESS_(GZIP|XZ)|CONFIG_DEVFREQ_THERMAL|CONFIG_EVENT_TRACING=|CONFIG_FUNCTION_TRACER=|CONFIG_INV_ICM20628|CONFIG_INV_MPU6050_SPI" ../build/.config
+grep -E "CONFIG_SPMI_PMIC_CLKDIV=|CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_BT=|CONFIG_BT_HCIUART=|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER|CONFIG_MODULE_COMPRESS_(GZIP|XZ)|CONFIG_DEVFREQ_THERMAL|CONFIG_EVENT_TRACING=|CONFIG_FUNCTION_TRACER=|CONFIG_INV_ICM20628|CONFIG_INV_MPU6050_SPI|CONFIG_QCOM_Q6V5_PAS=" ../build/.config
 ```
 
-Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM` and `SPMI_PMIC_CLKDIV`, `=m` for `ATH10K_PCI`, `CFG80211`, `MAC80211`, `BT`, `BT_HCIUART` and `DRM_MSM`, `CONFIG_NR_CPUS=8`, `=y` for `MODULE_COMPRESS_XZ`, `DEVFREQ_THERMAL` and `EVENT_TRACING`, `is not set` for `MODULE_COMPRESS_GZIP` and `FUNCTION_TRACER`, `=m` for `INV_ICM20628`, `is not set` for `INV_MPU6050_SPI`.
+Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM` and `SPMI_PMIC_CLKDIV`, `=m` for `ATH10K_PCI`, `CFG80211`, `MAC80211`, `BT`, `BT_HCIUART` and `DRM_MSM`, `CONFIG_NR_CPUS=8`, `=y` for `MODULE_COMPRESS_XZ`, `DEVFREQ_THERMAL` and `EVENT_TRACING`, `is not set` for `MODULE_COMPRESS_GZIP` and `FUNCTION_TRACER`, `=m` for `INV_ICM20628` and `QCOM_Q6V5_PAS`, `is not set` for `INV_MPU6050_SPI`.
 
 ### 8.5 Build
 
@@ -627,11 +632,11 @@ printf 'LABEL=lumia-root\t/\text4\tdefaults,noatime\t0\t1\n' | sudo tee /mnt/lum
 Runs inside a chroot through qemu. Pick your own user name:
 
 ```
-sudo chroot /mnt/lumia-root useradd -m -s /bin/bash -G sudo,video,render <user>
+sudo chroot /mnt/lumia-root useradd -m -s /bin/bash -G sudo,video,render,audio <user>
 sudo chroot /mnt/lumia-root passwd <user>
 ```
 
-`video` and `render` give access to the display and GPU device nodes (`/dev/dri/card0`, `/dev/dri/renderD128`). A graphical session gets that access from logind anyway, but programs started over SSH (tests in [12.9](#129-gpu-adreno-430)) need the groups; without them Mesa falls back to software rendering (`llvmpipe`). On an existing install: `sudo usermod -aG render,video <user>`, then log in again.
+`video` and `render` give access to the display and GPU device nodes (`/dev/dri/card0`, `/dev/dri/renderD128`), `audio` to the sound card (without it `aplay -l` finds no card over SSH). A graphical session gets that access from logind anyway, but programs started over SSH (tests in [12.9](#129-gpu-adreno-430)) need the groups; without them Mesa falls back to software rendering (`llvmpipe`). On an existing install: `sudo usermod -aG render,video <user>`, then log in again.
 
 ### 10.5 USB networking (NCM gadget) *(needs the USB patches 01xx)*
 
@@ -1334,6 +1339,36 @@ Expected: `supplying VBUS` and `USB host`; `new high-speed USB device`; `[source
 - High-speed (USB 2.0) only.
 - A USB-C-to-A adapter alone already counts as a device: the phone supplies 5 V as long as it is plugged in.
 
+### 12.13 Audio
+
+*(needs patches 0801 and 0802 and `QCOM_Q6V5_PAS=m`, see [8.4](#84-configure).)*
+
+The audio DSP (ADSP) feeds the loudspeaker amplifier (TAS2553) over I2S and the codec (WCD9330: headphones) over SLIMbus. So far only the loudspeaker. There is one; the amplifier plays the average of left and right.
+
+**Firmware.** `qcadsp8994.mbn` is Microsoft's/Qualcomm's and not in this repository. Take it from your own phone's MainOS partition; `ntfscat` only reads it. On the phone:
+
+```
+sudo apt install ntfs-3g alsa-utils
+sudo ntfscat /dev/disk/by-partlabel/MainOS Windows/System32/qcadsp8994.mbn > /tmp/qcadsp8994.mbn
+sudo install -D -m 644 /tmp/qcadsp8994.mbn /lib/firmware/qcom/msft/cityman/qcadsp8994.mbn
+```
+
+After a reboot, `cat /sys/class/remoteproc/remoteproc*/{name,state}` shows `adsp` as `running`, and `aplay -l` the card `cityman-speaker` (the user must be in the group `audio`).
+
+**Loudspeaker.** Connect the playback device to the amplifier and set the gain. 13 is 6 dB; the range is 0 (-7 dB) to 22 (15 dB, what Windows uses):
+
+```
+amixer -c 0 cset name='QUAT_MI2S_RX Audio Mixer MultiMedia1' on
+amixer -c 0 cset name='Speaker Driver Playback Volume' 13
+aplay -D plughw:0,0 /usr/share/sounds/alsa/Front_Center.wav
+```
+
+Both settings survive a reboot (`alsa-utils` stores them).
+
+⚠️ Do not go above 13 for now: Windows also filters the sound for this small speaker in the ADSP, Linux does not do that yet, and loud bass can damage it. The 6 dB are our own careful limit, not a value from a data sheet.
+
+Tested: sine tones, speech and music, clean at -7, 0, 3 and 6 dB; the ADSP starts at boot, the accelerometer still works (Windows leaves it to the ADSP), and `s2idle` works with the ADSP running.
+
 ## 13. Debugging without a keyboard
 
 ### Film the screen
@@ -1419,7 +1454,7 @@ Both are back to normal after a reboot.
 | GPU (Adreno 430) | ✅ Works without changes ([12.9](#129-gpu-adreno-430)): freedreno `FD430` with OpenGL 3.1 / OpenGL ES 3.1, `kmscube` renders on the display without kernel errors. 30-50 fps in `kmscube` (not examined; CPU frequency scaling is off). Not yet tested: a graphical session, long runs, suspend. |
 | Touchscreen (Synaptics S3708, RMI4) | ✅ Works without changes ([12.8](#128-touchscreen)): reported range matches the panel (0-1439 x 0-2559), origin at the top left, multi-touch (separate slots per finger). Not yet tested in a graphical session. |
 | Sensors | ✅ IMU (accelerometer, gyroscope, temperature) with patches 0601-0602, magnetometer (with mount matrix, 0602) and barometer, see [12.11](#1211-sensors). Axes checked on the phone. Not yet: buffered/interrupt-driven IMU readings, a test with `iio-sensor-proxy` (screen rotation), compass calibration. Proximity and ambient light sensor not looked at yet. |
-| ADSP / audio | ❌ Firmware missing, sound card deferred (previous kernel). Not rechecked. |
+| Audio | ✅ Loudspeaker with patches 0801 and 0802 ([12.13](#1213-audio)): music and speech, clean up to 6 dB gain. ⚠️ The speaker filter of Windows is missing, so not louder for now. ❌ Headphones (the kernel this guide builds on starts the codec only by hand and stays silent), earpiece, microphones, headset microphone. |
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
 | Temperature sensors | ✅ `/sys/class/thermal`: one sensor per CPU core (`cpu0-thermal` … `cpu7-thermal`), GPU, eMMC, PMIC, battery and others. `pa-therm1` and `quiet-therm` read -40 °C (not connected). |
 | Battery (fuel gauge) | ✅ `/sys/class/power_supply/battery`: capacity, `charge_now`, voltage, current, temperature, with the BV-T4D 3340 mAh profile (`microsoft_bvt4d_3340mah`). **Empty battery:** as in Windows, the phone shuts down by itself at 1 % when no charger is connected, and also at 3.2 V in case the percentage is wrong (patch 0507). Tested: at 1 % (3.31 V under load) it shut down cleanly. Microsoft's UEFI starts an operating system only from 7 %, so charge it first. Current is negative while discharging (about -0.6 A at idle with display and Wi-Fi on). The profile is byte for byte the one Microsoft stores on the phone (`PLAT` partition, `PROVISION/BATTERY.PROVISION`). Patch 0504 measures the real capacity while charging from at most 15 % up to full without interruption; the result is `charge_full`, and `sudo dmesg \| grep "capacity"` shows the measured value. One charge moves `charge_full` by at most +0.5 % or -10 %, so an aged battery needs several. Tested with one complete charge: the measurement starts, ends with status `Full` and the new value is stored. The measured value was not checked against an external meter; it depends on the individual battery and its age. `charge_now` uses the learned value; the percentage comes from the gauge and is not corrected by it. |
@@ -1438,7 +1473,7 @@ Both are back to normal after a reboot.
 3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4) ✅, GPU (Adreno 430, freedreno) ✅
 4. Wi-Fi ✅, Bluetooth ✅
 5. Suspend ✅ (s2idle, basic), charge limit (built in, not during suspend), battery capacity learning ✅, USB-C (UC120): charging ✅, host mode ✅ (USB stick)
-6. Audio (WCD9330, amplifiers)
+6. Audio: loudspeaker ✅ (TAS2553; speaker filter missing), WCD9330 (headphones, earpiece, microphones)
 7. Modem (MSS remoteproc, rmtfs, QMI, ModemManager)
 8. Camera (CAMSS, IMX230)
 9. GPS, NFC, vibrator, sensors (IMU ✅, magnetometer ✅, barometer ✅, proximity/ambient light)
