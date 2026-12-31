@@ -14,8 +14,9 @@ Everything marked *(untested)* is planned but not yet verified on real hardware.
 | `patches/` | Kernel patches, applied with `git am` on top of the tested kernel commit (see [step 8](#8-build-the-kernel)) |
 | `ucm2/` | Description of the sound card for ALSA and PipeWire (see [12.13](#1213-audio)) |
 | `wireplumber/` | Settings and a script for sound and voice over Bluetooth (see [12.7](#127-bluetooth)) |
+| `modem/` | Services that start the modem and activate the SIM (see [12.14](#1214-modem)) |
 
-The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They are grouped by area (01xx USB, 02xx PCIe and Wi-Fi, 03xx display and GPU, 04xx Bluetooth, 05xx power, 06xx sensors, 07xx USB-C, 08xx audio, see [8.3](#83-apply-the-patches)) and keep their original authors in the `From:` header: 0101-0103 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0201 and 0202 are PCIe fixes from linux-talkman, the rest are from this repo. You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
+The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They are grouped by area (01xx USB, 02xx PCIe and Wi-Fi, 03xx display and GPU, 04xx Bluetooth, 05xx power, 06xx sensors, 07xx USB-C, 08xx audio, 09xx modem, see [8.3](#83-apply-the-patches)) and keep their original authors in the `From:` header: 0101-0103 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0201 and 0202 are PCIe fixes from linux-talkman, the rest are from this repo. You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
 
 Tested on: Lumia 950 XL **RM-1085** (single SIM). The dual-SIM RM-1116 should behave the same but has not been tested.
 
@@ -470,6 +471,8 @@ The patches are numbered by area: the first two digits are the area (01 USB, 02 
 | 0803 | this repo | Compressor for the loudspeaker in the ADSP, with the values from the phone's own `Speaker_cal_8994.acdb` ([12.13](#1213-audio)). Without that file the amplifier is limited to 6 dB. **Changes the device tree** |
 | 0804 | this repo | Headphone codec WCD9330: its 9.6 MHz clock (divider and output of DIV_CLK1 in the PM8994, as in the Windows ACPI tables), start by itself when the ADSP is up, register values for revision 2.0 of the chip, order at start and stop as in Qualcomm's driver (the stream starts after the converters, otherwise its input overflows and the headphones stay silent), and requests refused by the ADSP are reported ([12.13](#1213-audio)). One request at a time on the SLIMbus: there is a single register for the answers, and when two came together one got lost and plugging in headphones went unnoticed until the next boot. **Changes the device tree** |
 | 0805 | this repo | Earpiece, recording, the digital microphones and the headset microphone, with a check whether a plug has a microphone. Own sound device for the loudspeaker, 16 bits only, and streams that can be paused and started again, as PipeWire needs. Clock, voltages and gains are those of Windows ([12.13](#1213-audio)). Voice over Bluetooth: the PCM interface between the ADSP and the QCA6174 at 8 and 16 kHz, with the same rate control as Qualcomm's kernel, and the setup of the voice link in the Bluetooth driver ([12.7](#127-bluetooth)). Needs `SND_SOC_BT_SCO` ([8.4](#84-configure)). **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
+| **09xx** | | **Modem**, see [12.14](#1214-modem) |
+| 0901 | this repo | Start the modem as Windows does: memory for its loader and its storage, supplies, halt registers and clocks as in the Windows ACPI tables and Qualcomm's 3.10 kernel. The clock of the modem registers was called by the name of another clock, so the kernel switched it off at boot, and starting the modem reset the phone. The same mix-ups were found by EpicLPer and by davigamer987 / Lorenzo Giannoccaro. **Changes the device tree**: add the Bluetooth address again ([12.7](#127-bluetooth)) |
 
 0101-0103 are the driver parts of linux-talkman patches 0009, 0011 and 0012 ([linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port)). 0104 adapts the device tree parts of their patches 0008, 0009, 0011 and 0012 to the 950 XL. 0201 and 0202 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -1482,6 +1485,64 @@ The sound devices are `0,0` headphones and earpiece, `0,1` microphones, `0,2` lo
 
 Loudspeaker tested: sine tones, speech and music, clean at every step up to 15 dB; the ADSP starts at boot, the accelerometer still works (Windows leaves it to the ADSP), and `s2idle` works with the ADSP running.
 
+### 12.14 Modem
+
+*(needs patch 0901.)*
+
+> ⚠️ The partitions `MODEM_FS1`, `MODEM_FS2`, `MODEM_FSG` and `MODEM_FSC` hold the IMEI and the calibration of the radio. **Never write to them**, and have the backup from [3.3](#33-full-emmc-backup-linux). The setup below only reads them, and what the modem changes is kept in memory until it stops.
+
+**Firmware.** `qcdsp1v28994.mbn` (the loader) and `qcdsp28994.mbn` (the program of the modem) are Microsoft's/Qualcomm's and not in this repository. Take them from your own phone's MainOS partition, as in [12.13](#1213-audio). On the phone:
+
+```
+sudo ntfscat /dev/disk/by-partlabel/MainOS Windows/System32/qcdsp1v28994.mbn > /tmp/qcdsp1v28994.mbn
+sudo ntfscat /dev/disk/by-partlabel/MainOS Windows/System32/qcdsp28994.mbn > /tmp/qcdsp28994.mbn
+sudo install -m 644 /tmp/qcdsp1v28994.mbn /tmp/qcdsp28994.mbn /lib/firmware/qcom/msft/cityman/
+```
+
+They are 371920 and 56293392 bytes long.
+
+**Programs.** `rmtfs` gives the modem its storage and starts it, `ModemManager` handles SIM, network and SMS (NetworkManager uses it), `lumia-modem` from this repository does what is needed in between. Mask `rmtfs` first: Debian's service would start the modem right away and look for the partitions under Android's names.
+
+```
+sudo systemctl mask rmtfs.service
+sudo apt install rmtfs modemmanager libqmi-utils python3
+```
+
+With `modem/` copied to `/tmp`:
+
+```
+sudo cp -r /tmp/modem/systemd/system/* /etc/systemd/system/
+sudo cp /tmp/modem/tmpfiles.d/modem-fs.conf /etc/tmpfiles.d/
+sudo install -m 755 /tmp/modem/lumia-modem /usr/local/sbin/lumia-modem
+sudo systemctl unmask rmtfs.service
+sudo systemctl daemon-reload
+sudo systemctl enable lumia-modem.service
+sudo reboot
+```
+
+About a minute after the start:
+
+```
+sudo journalctl -b -u lumia-modem
+sudo mmcli -m any | grep -E "state|operator name|access tech|signal"
+```
+
+`mmcli -m any` without the `grep` also prints the IMEI and the phone number; leave them out when you post the output somewhere. **A SIM with a PIN is not tested yet.** `lumia-modem` is written for it, but so far only a SIM without a PIN has been used on the phone. To be safe, switch the PIN off in another phone first: three wrong attempts lock the SIM.
+
+What `lumia-modem` does, in the order of the LineageOS port for this phone:
+
+1. The modem opens its control port (`/dev/wwan0qmi0`) only when asked through its Data Port Mapper service.
+2. After a start it reports the mode "shutting down". It is put into low power; ModemManager switches the radio on.
+3. It puts the SIM on the primary session. Without that ModemManager reports `sim-missing`.
+4. The modem then waits for the answer that the SIM may be used, after the PIN if there is one.
+5. The first subscription is made the active one. With none active the modem looks for no cell.
+
+`qmicli` and `ModemManager` do not know the messages for 4 and 5. While ModemManager runs, call `qmicli` with `-p`, otherwise both read from the same port and lose answers.
+
+If the phone does not start any more because of the modem, put the SD card into the PC and mask the service there: `sudo ln -sf /dev/null /mnt/lumia-root/etc/systemd/system/rmtfs.service`.
+
+Tested with a Telekom SIM without a PIN: registered on LTE, ModemManager shows the network and the signal, the modem can be stopped and started again. Not yet: mobile data (ModemManager can not set up the data format), SMS, calls, GPS, a SIM with a PIN, suspend with the modem running, the second SIM of the RM-1116.
+
 ## 13. Debugging without a keyboard
 
 ### Film the screen
@@ -1567,7 +1628,8 @@ Both are back to normal after a reboot.
 | GPU (Adreno 430) | ✅ Works without changes ([12.9](#129-gpu-adreno-430)): freedreno `FD430` with OpenGL 3.1 / OpenGL ES 3.1, `kmscube` renders on the display without kernel errors. 30-50 fps in `kmscube` (not examined; CPU frequency scaling is off). Not yet tested: a graphical session, long runs, suspend. |
 | Touchscreen (Synaptics S3708, RMI4) | ✅ Works without changes ([12.8](#128-touchscreen)): reported range matches the panel (0-1439 x 0-2559), origin at the top left, multi-touch (separate slots per finger). Not yet tested in a graphical session. |
 | Sensors | ✅ IMU (accelerometer, gyroscope, temperature) with patches 0601-0602, magnetometer (with mount matrix, 0602) and barometer, see [12.11](#1211-sensors). Axes checked on the phone. Not yet: buffered/interrupt-driven IMU readings, a test with `iio-sensor-proxy` (screen rotation), compass calibration. Proximity and ambient light sensor not looked at yet. |
-| Audio | ✅ Loudspeaker with patches 0801-0803 ([12.13](#1213-audio)): music and speech, clean up to the 15 dB gain of Windows, with a compressor to protect the speaker. ✅ Headphones with patch 0804: music plays, the jack is detected. ✅ Earpiece, all four microphones, headset microphone and its detection with patch 0805. ✅ Switching between loudspeaker and headphones by itself with PipeWire and `ucm2/`. ✅ Bluetooth headphones, voice and microphone of a Bluetooth headset ([12.7](#127-bluetooth)). ⚠️ Phone calls need the modem. |
+| Audio | ✅ Loudspeaker with patches 0801-0803 ([12.13](#1213-audio)): music and speech, clean up to the 15 dB gain of Windows, with a compressor to protect the speaker. ✅ Headphones with patch 0804: music plays, the jack is detected. ✅ Earpiece, all four microphones, headset microphone and its detection with patch 0805. ✅ Switching between loudspeaker and headphones by itself with PipeWire and `ucm2/`. ✅ Bluetooth headphones, voice and microphone of a Bluetooth headset ([12.7](#127-bluetooth)). ⚠️ Phone calls are not set up yet. |
+| Modem | ✅ With patch 0901 and `modem/` ([12.14](#1214-modem)): starts and stops, SIM, registered on LTE, ModemManager. ⚠️ Not yet: mobile data, calls, GPS. SMS and a SIM with a PIN are not tested. |
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
 | Temperature sensors | ✅ `/sys/class/thermal`: one sensor per CPU core (`cpu0-thermal` … `cpu7-thermal`), GPU, eMMC, PMIC, battery and others. `pa-therm1` and `quiet-therm` read -40 °C (not connected). |
 | Battery (fuel gauge) | ✅ `/sys/class/power_supply/battery`: capacity, `charge_now`, voltage, current, temperature, with the BV-T4D 3340 mAh profile (`microsoft_bvt4d_3340mah`). **Empty battery:** as in Windows, the phone shuts down by itself at 1 % when no charger is connected, and also at 3.2 V in case the percentage is wrong (patch 0507). Tested: at 1 % (3.31 V under load) it shut down cleanly. Microsoft's UEFI starts an operating system only from 7 %, so charge it first. Current is negative while discharging (about -0.6 A at idle with display and Wi-Fi on). The profile is byte for byte the one Microsoft stores on the phone (`PLAT` partition, `PROVISION/BATTERY.PROVISION`). Patch 0504 measures the real capacity while charging from at most 15 % up to full without interruption; the result is `charge_full`, and `sudo dmesg \| grep "capacity"` shows the measured value. One charge moves `charge_full` by at most +0.5 % or -10 %, so an aged battery needs several. Tested with one complete charge: the measurement starts, ends with status `Full` and the new value is stored. The measured value was not checked against an external meter; it depends on the individual battery and its age. `charge_now` uses the learned value; the percentage comes from the gauge and is not corrected by it. |
@@ -1586,8 +1648,8 @@ Both are back to normal after a reboot.
 3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4) ✅, GPU (Adreno 430, freedreno) ✅
 4. Wi-Fi ✅, Bluetooth ✅
 5. Suspend ✅ (s2idle, basic), charge limit (built in, not during suspend), battery capacity learning ✅, USB-C (UC120): charging ✅, host mode ✅ (USB stick)
-6. Audio: loudspeaker ✅ (TAS2553), headphones ✅ (WCD9330), earpiece ✅, microphones ✅, headset microphone ✅, automatic switching ✅ (cable, Bluetooth), Bluetooth headphones ✅, Bluetooth headset microphone ✅, phone calls (need the modem)
-7. Modem (MSS remoteproc, rmtfs, QMI, ModemManager)
+6. Audio: loudspeaker ✅ (TAS2553), headphones ✅ (WCD9330), earpiece ✅, microphones ✅, headset microphone ✅, automatic switching ✅ (cable, Bluetooth), Bluetooth headphones ✅, Bluetooth headset microphone ✅, phone calls
+7. Modem: start ✅, SIM and LTE registration ✅ (ModemManager), mobile data, SMS, calls, SIM PIN
 8. Camera (CAMSS, IMX230)
 9. GPS, NFC, vibrator, sensors (IMU ✅, magnetometer ✅, barometer ✅, proximity/ambient light)
 
@@ -1613,6 +1675,7 @@ Both are back to normal after a reboot.
 - EpicLPer ([EpicLPer/linux](https://github.com/EpicLPer/linux)): the kernel this guide builds on (`octagon-next`), with PCIe and QCA6174 Wi-Fi, charger, fuel gauge and audio for the Lumia 950 XL
 - [Android4Lumia950](https://github.com/Android4Lumia950): mainline kernel work, UC120 driver (kernel base of earlier versions of this guide)
 - Ankit ([linux-talkman](https://github.com/ankitsagwekar/linux-talkman), postmarketOS port for the Lumia 950): USB2 PHY init, D+ pull-up, PHY CSR wake and TCSR port routing (patches 0101-0103 in this repo), the device tree changes that patch 0104 adapts, and the PCIe fixes in patches 0201-0202
+- Lorenzo Giannoccaro ([LineageOS port for the Lumia 950 XL](https://github.com/giannoccarol/linux/tree/lineage-24-cityman)) and davigamer987 (msm8994-mainline): the clock of the modem registers, and the messages and their order in `modem/lumia-modem`
 - René Lergner (HeathCliff74): [WPinternals](https://github.com/ReneLergner/WPinternals)
 
 ## License
@@ -1620,4 +1683,4 @@ Both are back to normal after a reboot.
 This repository is licensed under the **GNU General Public License v2.0** (see `LICENSE`), the same license as the Linux kernel.
 
 - `patches/`: changes to the Linux kernel, licensed under GPL-2.0 like the files they modify. Each patch keeps its original author.
-- Guide, scripts and configuration snippets: GPL-2.0.
+- `modem/`, guide, scripts and configuration snippets: GPL-2.0.

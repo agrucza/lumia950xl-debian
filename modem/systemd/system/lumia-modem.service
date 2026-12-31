@@ -1,0 +1,15 @@
+[Unit]
+Description=Open the QMI port of the modem and activate the SIM
+Requires=rmtfs.service qmi-proxy.service
+After=rmtfs.service qmi-proxy.service
+Before=ModemManager.service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/sbin/lumia-modem
+TimeoutStartSec=120
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

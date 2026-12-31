@@ -1,0 +1,294 @@
+#!/usr/bin/python3 -u
+# SPDX-License-Identifier: GPL-2.0-only
+"""Open the QMI port of the MSM8994 modem and activate the SIM.
+
+Neither the modem nor ModemManager does this by itself:
+
+- The modem opens its QMI port (SMD channel DATA5_CNTL, /dev/wwan0qmi0) only
+  when asked through the Data Port Mapper service.
+- After a start it reports the mode "shutting down". It is put into low power,
+  ModemManager switches the radio on.
+- The SIM has to be put on the primary session, and the modem waits for the
+  answer that it may be used ("Subscription OK"), also after the PIN.
+- The first subscription has to be made the active one. With none active the
+  modem looks for no cell.
+
+libqmi does not know two of these messages, so they go through qmi-proxy,
+which ModemManager uses as well. Messages and order as in the radio HAL of
+the LineageOS port for this phone (Lorenzo Giannoccaro).
+"""
+import os
+import socket
+import struct
+import subprocess
+import time
+
+PORT = "/dev/wwan0qmi0"
+# 4 and 5: the pipes of the IPA to and from the modem
+OPEN_PORT = ("ctrl-ep-type=embedded,ctrl-ep-iface-number=1,"
+             "ctrl-port-name=DATA5_CNTL,"
+             "hw-data-ep-type=embedded,hw-data-ep-iface-number=1,"
+             "hw-data-rx-id=4,hw-data-tx-id=5")
+# ModemManager waits this long for the modem, and for a card to show up
+MODEM_WAIT = 60
+CARD_WAIT = 15
+
+CTL, DMS, NAS, UIM = 0x00, 0x02, 0x03, 0x0B
+ONLINE, LOW_POWER = 0, 1
+NO_SESSION = 0xFFFF
+CARD_PRESENT = 1
+SIM, USIM = 1, 2
+UNKNOWN, DETECTED, PERSONALIZATION, READY = 0, 1, 4, 7
+PERSONALIZATION_READY = 2
+PIN_VERIFIED, PIN_DISABLED = 2, 3
+
+
+class QmiError(Exception):
+    """The modem refused a request."""
+
+
+def tlv(kind, data):
+    return struct.pack("<BH", kind, len(data)) + data
+
+
+class Modem:
+    """A client of qmi-proxy."""
+
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(20)
+        self.sock.connect("\0qmi-proxy")
+        self.buf = b""
+        self.txn = 0
+        self.cids = {CTL: 0}
+        self.card_changed = False
+        self.request(CTL, 0xFF00, tlv(0x01, PORT.encode()))
+        for service in (DMS, NAS, UIM):
+            answer = self.request(CTL, 0x0022, tlv(0x01, bytes([service])))
+            self.cids[service] = answer[0x01][1]
+
+    def receive(self):
+        """The next message; a timeout in between loses nothing."""
+        while True:
+            if len(self.buf) >= 3:
+                marker, length = struct.unpack("<BH", self.buf[:3])
+                if marker != 1:
+                    raise OSError("unexpected data from qmi-proxy")
+                if len(self.buf) > length:
+                    data = self.buf[4:length + 1]
+                    self.buf = self.buf[length + 1:]
+                    break
+            data = self.sock.recv(4096)
+            if not data:
+                raise OSError("the QMI port is gone")
+            self.buf += data
+        service, cid = data[0], data[1]
+        head = "<BBHH" if service == CTL else "<BHHH"
+        size = struct.calcsize(head)
+        flags, txn, message, _ = struct.unpack(head, data[2:2 + size])
+        tlvs, rest = {}, data[2 + size:]
+        while len(rest) >= 3:
+            kind, length = struct.unpack("<BH", rest[:3])
+            tlvs[kind] = rest[3:3 + length]
+            rest = rest[3 + length:]
+        if service == UIM and message == 0x0032:
+            self.card_changed = True
+        is_response = flags == (1 if service == CTL else 2)
+        return service, cid, is_response, txn, message, tlvs
+
+    def request(self, service, message, tlvs=b""):
+        # one byte in messages of the control service
+        self.txn = self.txn % 255 + 1
+        head = "<BBHH" if service == CTL else "<BHHH"
+        data = struct.pack(head, 0, self.txn, message, len(tlvs)) + tlvs
+        cid = self.cids[service]
+        self.sock.settimeout(20)
+        self.sock.sendall(
+            struct.pack("<BHBBB", 1, len(data) + 5, 0, service, cid) + data)
+        wanted = (service, cid, True, self.txn, message)
+        while True:
+            *what, answer = self.receive()
+            if tuple(what) == wanted:
+                break
+        result, error = struct.unpack("<HH", answer[0x02][:4])
+        if result:
+            raise QmiError(f"QMI error {error}")
+        return answer
+
+    def try_request(self, name, *args):
+        try:
+            self.request(*args)
+        except QmiError as err:
+            print(f"{name}: {err}")
+            return False
+        print(f"{name}: ok")
+        return True
+
+    def wait_for_card(self, seconds):
+        """Until the modem reports a change of the card, or time is up."""
+        end = None if seconds is None else time.monotonic() + seconds
+        while not self.card_changed:
+            left = None if end is None else end - time.monotonic()
+            if left is not None and left <= 0:
+                return
+            self.sock.settimeout(left)
+            try:
+                self.receive()
+            except TimeoutError:
+                return
+        self.card_changed = False
+
+
+def parse_card_status(data):
+    """Index of the primary session and the cards with their applications."""
+    primary = struct.unpack_from("<H", data)[0]
+    pos, cards = 9, []
+    for _ in range(data[8]):
+        state, count = data[pos], data[pos + 5]
+        pos += 6
+        apps = []
+        for _ in range(count):
+            app = dict(zip(("type", "state", "personalization"), data[pos:]))
+            length = data[pos + 6]
+            pos += 7
+            app["aid"] = data[pos:pos + length]
+            pos += length
+            app["pin1"] = data[pos + 1]
+            pos += 7
+            apps.append(app)
+        cards.append((state, apps))
+    return primary, cards
+
+
+class Sim:
+    def __init__(self, modem):
+        self.modem = modem
+        self.activations = 0
+        self.accepted = 0
+        self.standby = False
+
+    def update(self):
+        """Do what the modem waits for; True once ModemManager can go on."""
+        answer = self.modem.request(UIM, 0x002F)
+        primary, cards = parse_card_status(answer[0x10])
+
+        if primary == NO_SESSION:
+            self.accepted = 0
+            self.activate(cards)
+            return False
+        self.activations = 0
+        try:
+            app = cards[primary >> 8][1][primary & 0xFF]
+        except IndexError:
+            return False
+
+        if app["state"] == PERSONALIZATION:
+            if (app["personalization"] == PERSONALIZATION_READY
+                    and app["pin1"] in (PIN_VERIFIED, PIN_DISABLED)
+                    and self.accepted < 3):
+                self.accepted += 1
+                # primary session without an application id; accepted
+                self.modem.try_request("use the SIM", UIM, 0x0040,
+                                       tlv(0x01, b"\0\0") + tlv(0x02, b"\1"))
+                self.standby = False
+        else:
+            self.accepted = 0
+        if not self.standby:
+            # bit mask of the active subscriptions
+            self.standby = self.modem.try_request(
+                "make the subscription active", NAS, 0x004B,
+                tlv(0x14, struct.pack("<Q", 1)))
+        return app["state"] not in (UNKNOWN, DETECTED, PERSONALIZATION)
+
+    def activate(self, cards):
+        for slot, (state, apps) in enumerate(cards, 1):
+            if state != CARD_PRESENT:
+                continue
+            usable = [a for a in apps
+                      if a["type"] in (SIM, USIM) and a["state"] != UNKNOWN]
+            if not usable or self.activations >= 3:
+                continue
+            app = max(usable, key=lambda a: a["type"])
+            self.activations += 1
+            self.modem.try_request(
+                f"activate the SIM in slot {slot}", UIM, 0x0038,
+                tlv(0x01, b"\0\1")
+                + tlv(0x10, bytes([slot, len(app["aid"])]) + app["aid"]))
+            return
+
+
+class Service:
+    def __init__(self):
+        self.started = False
+        self.ready = False
+        self.deadline = time.monotonic() + MODEM_WAIT
+
+    def notify(self):
+        """Let ModemManager start, or start over after the modem did."""
+        if self.ready:
+            return
+        self.ready = True
+        if self.started:
+            print("the modem was restarted, restarting ModemManager")
+            subprocess.run(["systemctl", "--no-block", "try-restart",
+                            "ModemManager.service"], check=False)
+            return
+        self.started = True
+        path = os.environ.get("NOTIFY_SOCKET")
+        if path:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+                sock.sendto(b"READY=1", path.replace("@", "\0", 1))
+
+    def open_port(self):
+        while not os.path.exists(PORT):
+            if not self.started and time.monotonic() > self.deadline:
+                self.notify()
+            try:
+                done = subprocess.run(
+                    ["qmicli", "-d", "qrtr://0",
+                     f"--dpm-open-port={OPEN_PORT}"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=20, check=False).returncode == 0
+            except subprocess.TimeoutExpired:
+                done = False
+            for _ in range(50 if done else 20):
+                if os.path.exists(PORT):
+                    print("the QMI port is open")
+                    break
+                time.sleep(0.1)
+
+    def session(self):
+        modem = Modem()
+        mode = modem.request(DMS, 0x002D)[0x01][0]
+        if mode not in (ONLINE, LOW_POWER):
+            print(f"operating mode {mode}")
+            for name, new in ("low power", LOW_POWER), ("online", ONLINE):
+                if modem.try_request(name, DMS, 0x002E,
+                                     tlv(0x01, bytes([new]))):
+                    break
+        modem.request(NAS, 0x0045, tlv(0x01, b"\0"))
+        # report changes of the card
+        modem.request(UIM, 0x002E, tlv(0x01, struct.pack("<I", 1)))
+        sim = Sim(modem)
+        end = time.monotonic() + CARD_WAIT
+        while True:
+            if sim.update():
+                self.notify()
+            elif time.monotonic() > end:
+                self.notify()
+            modem.wait_for_card(None if self.ready else 2)
+
+    def run(self):
+        while True:
+            self.open_port()
+            # ModemManager may have given up while there was no modem
+            self.ready = False
+            try:
+                self.session()
+            except (OSError, QmiError) as err:
+                print(f"error: {err}")
+            time.sleep(1)
+
+
+if __name__ == "__main__":
+    Service().run()

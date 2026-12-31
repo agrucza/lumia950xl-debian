@@ -1,0 +1,319 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Thu, 31 Dec 2026 12:32:43 +0000
+Subject: [PATCH] remoteproc, arm64: dts: Lumia 950 XL: start the modem as
+ Windows does
+
+The modem could be started before, but with several mix-ups in the
+description of the board:
+
+- Memory: the loader of the modem (MBA) was put at 0x06e80000. That is the
+  buffer for the storage of the modem in the ACPI tables (RMTB, RMTX) and in
+  the UEFI memory map. Give it to rmtfs, reserve the small buffer below it
+  (RFMB) and take 1 MiB of ordinary memory for the MBA, like the 3.10 kernel.
+
+- Supplies: S7 of the PM8994 feeds the core of the modem as long as it runs,
+  L12 its PLL while it starts (3.10 vdd_mss and vdd_pll, S7 at 1.0 V also in
+  the Windows PEP tables). S7 was called the PLL supply and L12 was missing.
+
+- Halt registers: they are in the second page of the TCSR mutex block, but
+  only the first one was mapped. The ports of the modem were never stopped.
+
+- Clock: vote for XO at the RPM while the modem starts, like 3.10. The fixed
+  clock in its place did nothing.
+
+- Clock of the modem registers: gcc-msm8994 had it under the name of another
+  clock (LPASS Q6 AXI, which is at 0x11c0 in the 3.10 driver). Without a user
+  the kernel switched it off at boot, and the first access to the modem ended
+  in an SError. Give it its name and switch it on for the modem. MSM8992
+  leaves the wrong clock out, so the Lumia 950 did not have this problem.
+
+- Firmware: use the files that Windows has on this phone.
+
+The modem does not start by itself.
+
+The same mix-ups were found by EpicLPer (branch msm8994-modem-telephony) and
+are solved the same way in the msm8994-mainline kernel by davigamer987 and
+its Lumia branch by Lorenzo Giannoccaro.
+---
+ .../msm8994-msft-lumia-octagon-cityman.dts    |  7 +-
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  | 70 +++++++------------
+ arch/arm64/boot/dts/qcom/msm8994.dtsi         |  9 ++-
+ drivers/clk/qcom/gcc-msm8994.c                | 11 +--
+ drivers/remoteproc/qcom_q6v5_mss.c            | 23 +++---
+ include/dt-bindings/clock/qcom,gcc-msm8994.h  |  1 +
+ 6 files changed, 58 insertions(+), 63 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+index 43acef47d..06ef1e08c 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+@@ -648,6 +648,12 @@ &ipa_bam {
+ 	status = "okay";
+ };
+ 
++/* Both from Windows/System32 of the phone: the loader (MBA) and the modem */
++&mss_pil {
++	firmware-name = "qcom/msft/cityman/qcdsp1v28994.mbn",
++			"qcom/msft/cityman/qcdsp28994.mbn";
++};
++
+ /*
+  * LPASS Q6 / ADSP. Same node as Android4Lumia950/linux 0299fe45
+  * msm8994.dtsi remoteproc@fe200000 (Talkman ADSP loaded there).
+@@ -660,7 +666,6 @@ &ipa_bam {
+  *
+  * firmware-name was Talkman-only on that tree. Cityman blob is
+  * firmware/cityman-adsp/qcadsp8994.mbn. Do not use 8992 on the XL.
+- * Do not enable &mss_pil.
+  */
+ &soc {
+ 	adsp_pil: remoteproc@fe200000 {
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+index 26617b009..87b4bc6fd 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+@@ -24,10 +24,7 @@
+ /delete-node/ &audio_mem;
+ /delete-node/ &mba_mem;
+ /delete-node/ &mpss_mem;
+-/*
+- * Keep &peripheral_region: the MSS metadata (modem.mdt hash, PH01
+- * p_paddr = 0x0ca00000) is placed there so the MBA can authenticate it.
+- */
++/delete-node/ &peripheral_region;
+ /delete-node/ &res_hyp_mem;
+ /delete-node/ &rmtfs_mem;
+ /delete-node/ &smem_mem;
+@@ -375,37 +372,22 @@ rfsa_adsp_mem: memory@6e60000 {
+ 			no-map;
+ 		};
+ 
+-		/*
+-		 * Shared memory rmtfs hands to the modem for its EFS partitions.
+-		 *
+-		 * The device's ACPI DSDT describes this as 0x10000, but the modem
+-		 * asks for a 0x180000 allocation and will not bring up its EFS/QMI
+-		 * stack without it ("rmtfs shared memory not large enough for
+-		 * allocation request 0x180000 vs 65536"). 0x180000 also matches the
+-		 * size the generic msm8994.dtsi gives rmtfs_mem.
+-		 *
+-		 * It cannot simply be enlarged in place: at 0x06e70000 the region
+-		 * abuts mba_mem at 0x06e80000. Place it in the hole between
+-		 * venus_mem (ends 0x0e700000) and the end of the reserved PIL area
+-		 * (0x0ef00000), where it overlaps nothing.
+-		 */
+-		rmtfs_mem: memory@e700000 {
+-			compatible = "qcom,rmtfs-mem";
+-			reg = <0 0x0e700000 0 0x180000>;
++		/* RFMB in the ACPI tables: buffer for other files of the modem */
++		rfsa_mpss_mem: memory@6e70000 {
++			reg = <0 0x06e70000 0 0x10000>;
+ 			no-map;
+-
+-			qcom,client-id = <1>;
+ 		};
+ 
+ 		/*
+-		 * Value obtained from the device original ACPI DSDT table
+-		 * MPSS_EFS / SBL
+-		 *
+-		 * Here goes MBA
++		 * RMTB and RMTX in the ACPI tables, MPSS_EFS in the UEFI: the
++		 * buffer for the storage of the modem (rmtfs)
+ 		 */
+-		mba_mem: memory@6e80000 {
++		rmtfs_mem: memory@6e80000 {
++			compatible = "qcom,rmtfs-mem";
+ 			reg = <0 0x06e80000 0 0x180000>;
+ 			no-map;
++
++			qcom,client-id = <1>;
+ 		};
+ 
+ 		/*
+@@ -431,12 +413,23 @@ venus_mem: memory@e200000 {
+ 			no-map;
+ 		};
+ 
++		/* The rest of the region belongs to the firmware, too */
++		memory@e700000 {
++			reg = <0 0x0e700000 0 0x800000>;
++			no-map;
++		};
+ 		/* Peripheral Image loader region end */
+ 
+ 		cnss_mem: memory@ef00000 {
+ 			reg = <0 0x0ef00000 0 0x300000>;
+ 			no-map;
+ 		};
++
++		/* The loader of the modem (MBA). The 3.10 kernel takes any 1 MiB */
++		mba_mem: memory@c6700000 {
++			reg = <0 0xc6700000 0 0x100000>;
++			no-map;
++		};
+ 	};
+ };
+ 
+@@ -1715,24 +1708,13 @@ &pciephy0 {
+ 	vdda-supply = <&vreg_l12a_1p8>;
+ };
+ 
+-/* Modem (MSS): vdd_mss = PM8994 S7, vdd_pll = L12 (1.8 V). */
+ /*
+- * The modem (MSS) remoteproc.
+- *
+- * No `metadata` child on purpose: the driver then allocates the metadata
+- * buffer with dma_alloc_attrs(), i.e. ordinary non-secure DRAM, which is what
+- * tzbsp_pil_populate_elf_info() requires and what downstream's working
+- * self-auth path uses. Placing it in a reserved region instead only adds a
+- * memremap() and has to satisfy the same non-secure requirement anyway.
+- *
+- * "pll-supply" is pm8994_s7 - the Q6 core rail - not the always-on PLL rail
+- * of the reference designs (downstream has vdd_mss = pm8994_s7 for the core
+- * and vdd_pll = pm8994_l12 for the PLL). It is therefore declared as an
+- * *active* supply in the driver, so it stays enabled for as long as the modem
+- * runs instead of being dropped when the modem signals handover; the modem
+- * only brings up its SMD/QMI stack after that point.
++ * Modem: S7 feeds the core as long as it runs, L12 its PLL while it starts
++ * (3.10 vdd_mss and vdd_pll). The metadata has no region of its own, the driver
++ * takes ordinary memory for it like 3.10.
+  */
+ &mss_pil {
+ 	status = "okay";
+-	pll-supply = <&vreg_s7a_1p0>;
++	mss-supply = <&vreg_s7a_1p0>;
++	pll-supply = <&vreg_l12a_1p8>;
+ };
+diff --git a/arch/arm64/boot/dts/qcom/msm8994.dtsi b/arch/arm64/boot/dts/qcom/msm8994.dtsi
+index 2fdfad4cf..9ca6ea472 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994.dtsi
+@@ -1345,8 +1345,10 @@ mss_pil: remoteproc@fc880000 {
+ 				 <&gcc GCC_MSS_Q6_BIMC_AXI_CLK>,
+ 				 <&gcc GCC_BOOT_ROM_AHB_CLK>,
+ 				 <&gcc GPLL0_OUT_MSSCC>,
+-				 <&xo_board>;
+-			clock-names = "iface", "bus", "mem", "gpll0_mss", "xo";
++				 <&rpmcc RPM_SMD_XO_CLK_SRC>,
++				 <&gcc GCC_MSS_CFG_AHB_CLK>;
++			clock-names = "iface", "bus", "mem", "gpll0_mss", "xo",
++				      "cfg_ahb";
+ 
+ 			resets = <&gcc MSS_RESET>;
+ 			reset-names = "mss_restart";
+@@ -1457,7 +1459,8 @@ spmi_bus: spmi@fc4cf000 {
+ 
+ 		tcsr_mutex: hwlock@fd484000 {
+ 			compatible = "qcom,msm8994-tcsr-mutex", "qcom,tcsr-mutex", "syscon";
+-			reg = <0xfd484000 0x1000>;
++			/* The second page has the halt registers of the modem */
++			reg = <0xfd484000 0x2000>;
+ 			#hwlock-cells = <1>;
+ 		};
+ 
+diff --git a/drivers/clk/qcom/gcc-msm8994.c b/drivers/clk/qcom/gcc-msm8994.c
+index 338d33ddc..818f78254 100644
+--- a/drivers/clk/qcom/gcc-msm8994.c
++++ b/drivers/clk/qcom/gcc-msm8994.c
+@@ -1749,13 +1749,17 @@ static struct clk_branch gcc_gp3_clk = {
+ 	},
+ };
+ 
+-static struct clk_branch gcc_lpass_q6_axi_clk = {
++/*
++ * This was called gcc_lpass_q6_axi_clk, but in the 3.10 driver that one is at
++ * 0x11c0. Nobody used it, so the kernel switched the registers of the modem off.
++ */
++static struct clk_branch gcc_mss_cfg_ahb_clk = {
+ 	.halt_reg = 0x0280,
+ 	.clkr = {
+ 		.enable_reg = 0x0280,
+ 		.enable_mask = BIT(0),
+ 		.hw.init = &(struct clk_init_data){
+-			.name = "gcc_lpass_q6_axi_clk",
++			.name = "gcc_mss_cfg_ahb_clk",
+ 			.ops = &clk_branch2_ops,
+ 		},
+ 	},
+@@ -2580,7 +2584,7 @@ static struct clk_regmap *gcc_msm8994_clocks[] = {
+ 	[GCC_GP1_CLK] = &gcc_gp1_clk.clkr,
+ 	[GCC_GP2_CLK] = &gcc_gp2_clk.clkr,
+ 	[GCC_GP3_CLK] = &gcc_gp3_clk.clkr,
+-	[GCC_LPASS_Q6_AXI_CLK] = &gcc_lpass_q6_axi_clk.clkr,
++	[GCC_MSS_CFG_AHB_CLK] = &gcc_mss_cfg_ahb_clk.clkr,
+ 	[GCC_MSS_Q6_BIMC_AXI_CLK] = &gcc_mss_q6_bimc_axi_clk.clkr,
+ 	[GCC_PCIE_0_AUX_CLK] = &gcc_pcie_0_aux_clk.clkr,
+ 	[GCC_PCIE_0_CFG_AHB_CLK] = &gcc_pcie_0_cfg_ahb_clk.clkr,
+@@ -2690,7 +2694,6 @@ static int gcc_msm8994_probe(struct platform_device *pdev)
+ 	if (of_device_is_compatible(pdev->dev.of_node, "qcom,gcc-msm8992")) {
+ 		/* MSM8992 features less clocks and some have different freq tables */
+ 		gcc_msm8994_desc.clks[UFS_AXI_CLK_SRC] = NULL;
+-		gcc_msm8994_desc.clks[GCC_LPASS_Q6_AXI_CLK] = NULL;
+ 		gcc_msm8994_desc.clks[UFS_PHY_LDO] = NULL;
+ 		gcc_msm8994_desc.clks[GCC_UFS_AHB_CLK] = NULL;
+ 		gcc_msm8994_desc.clks[GCC_UFS_AXI_CLK] = NULL;
+diff --git a/drivers/remoteproc/qcom_q6v5_mss.c b/drivers/remoteproc/qcom_q6v5_mss.c
+index 79a221a9a..36e444c5a 100644
+--- a/drivers/remoteproc/qcom_q6v5_mss.c
++++ b/drivers/remoteproc/qcom_q6v5_mss.c
+@@ -2973,6 +2973,7 @@ static const struct rproc_hexagon_res msm8994_mss = {
+ 		"bus",
+ 		"mem",
+ 		"gpll0_mss",
++		"cfg_ahb",
+ 		NULL
+ 	},
+ 	.proxy_pd_names = (char*[]){
+@@ -3004,24 +3005,24 @@ static const struct rproc_hexagon_res msm8994_mss = {
+ 	.version = MSS_MSM8994,
+ 	.ssctl_id = 0x12,
+ 	/*
+-	 * Downstream pil-q6v55-mss drives two rails: the PLL rail
+-	 * (vdd_pll = pm8994_l12, 1.8V, always on) and the Q6 core rail
+-	 * (vdd_mss = pm8994_s7, 1.0V). This board binds "pll-supply" to
+-	 * pm8994_s7, i.e. the Q6 core rail, so unlike msm8996 (where the "pll"
+-	 * proxy vote is a separate rail) this supply must stay enabled for as
+-	 * long as the modem runs. Dropping it in qcom_msa_handover() - which is
+-	 * what a proxy supply would do - stops the modem before it has brought
+-	 * up its SMD/QMI stack, and it never raises its doorbell or answers
+-	 * rmtfs again. Declaring it as an active supply keeps it enabled for
+-	 * the lifetime of the remoteproc.
++	 * 3.10 pil-q6v5-mss: vdd_mss is on while the modem runs, vdd_pll only
++	 * until the modem has taken over. No voltage for vdd_mss, the regulator
++	 * has a fixed one.
+ 	 */
+-	.active_supply = (struct qcom_mss_reg_res[]) {
++	.proxy_supply = (struct qcom_mss_reg_res[]) {
+ 		{
+ 			.supply = "pll",
+ 			.uA = 100000,
+ 		},
+ 		{}
+ 	},
++	.active_supply = (struct qcom_mss_reg_res[]) {
++		{
++			.supply = "mss",
++			.uA = 100000,
++		},
++		{}
++	},
+ };
+ 
+ static const struct rproc_hexagon_res msm8226_mss = {
+diff --git a/include/dt-bindings/clock/qcom,gcc-msm8994.h b/include/dt-bindings/clock/qcom,gcc-msm8994.h
+index f6836f430..cc35d0dd0 100644
+--- a/include/dt-bindings/clock/qcom,gcc-msm8994.h
++++ b/include/dt-bindings/clock/qcom,gcc-msm8994.h
+@@ -160,6 +160,7 @@
+ #define GCC_BOOT_ROM_AHB_CLK		150
+ #define GCC_PRNG_AHB_CLK			151
+ #define GCC_USB3_PHY_PIPE_CLK		152
++#define GCC_MSS_CFG_AHB_CLK		153
+ 
+ /* GDSCs */
+ #define PCIE_GDSC			0
+-- 
+2.43.0
+

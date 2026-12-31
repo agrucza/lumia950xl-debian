@@ -1,0 +1,7 @@
+[Unit]
+Description=Share the QMI port of the modem between programs
+
+[Service]
+ExecStart=/usr/libexec/qmi-proxy --no-exit
+Restart=always
+RestartSec=1
