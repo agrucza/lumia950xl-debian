@@ -13,8 +13,9 @@ Everything marked *(untested)* is planned but not yet verified on real hardware.
 | `README.md` | This guide |
 | `patches/` | Kernel patches, applied with `git am` on top of the tested kernel commit (see [step 8](#8-build-the-kernel)) |
 | `ucm2/` | Description of the sound card for ALSA and PipeWire (see [12.13](#1213-audio)) |
+| `wireplumber/` | Settings and a script for sound and voice over Bluetooth (see [12.7](#127-bluetooth)) |
 
-The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They are grouped by area (01xx USB, 02xx PCIe and Wi-Fi, 03xx display and GPU, 04xx Bluetooth, 05xx power, 06xx sensors, 07xx USB-C, see [8.3](#83-apply-the-patches)) and keep their original authors in the `From:` header: 0101-0103 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0201 and 0202 are PCIe fixes from linux-talkman, the rest are from this repo. You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
+The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They are grouped by area (01xx USB, 02xx PCIe and Wi-Fi, 03xx display and GPU, 04xx Bluetooth, 05xx power, 06xx sensors, 07xx USB-C, 08xx audio, see [8.3](#83-apply-the-patches)) and keep their original authors in the `From:` header: 0101-0103 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0201 and 0202 are PCIe fixes from linux-talkman, the rest are from this repo. You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
 
 Tested on: Lumia 950 XL **RM-1085** (single SIM). The dual-SIM RM-1116 should behave the same but has not been tested.
 
@@ -416,7 +417,7 @@ git log --format='%h %an: %s' -34
 
 Expected: 34 commits on top of the tested commit, the oldest three by Ankit.
 
-The patches are numbered by area: the first two digits are the area (01 USB, 02 PCIe and Wi-Fi, 03 display and GPU, 04 Bluetooth, 05 power, 06 sensors, 07 USB-C), the last two the order within it. A later fix to an existing patch is folded into that patch; new work gets the next number of its area.
+The patches are numbered by area: the first two digits are the area (01 USB, 02 PCIe and Wi-Fi, 03 display and GPU, 04 Bluetooth, 05 power, 06 sensors, 07 USB-C, 08 audio), the last two the order within it. A later fix to an existing patch is folded into that patch; new work gets the next number of its area.
 
 | Patch | Author | What it does |
 |---|---|---|
@@ -467,8 +468,8 @@ The patches are numbered by area: the first two digits are the area (01 USB, 02 
 | 0801 | this repo | ADSP start (`qcom_q6v5_pas`): VDD_CX at turbo and the crypto engine clock on while TrustZone checks the firmware, as the 3.10 vendor kernel does. **Changes the device tree** |
 | 0802 | this repo | Loudspeaker amplifier TAS2553: right start-up value for the reserved register 0x0d, battery limiter, boost bypass and largest gain (15 dB) as in the Windows ACPI tables. The headset part is left out of the sound card here; patch 0804 adds it again, once the WCD9330 starts by itself. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
 | 0803 | this repo | Compressor for the loudspeaker in the ADSP, with the values from the phone's own `Speaker_cal_8994.acdb` ([12.13](#1213-audio)). Without that file the amplifier is limited to 6 dB. **Changes the device tree** |
-| 0804 | this repo | Headphone codec WCD9330: its 9.6 MHz clock (divider and output of DIV_CLK1 in the PM8994, as in the Windows ACPI tables), start by itself when the ADSP is up, register values for revision 2.0 of the chip, order at start and stop as in Qualcomm's driver (the stream starts after the converters, otherwise its input overflows and the headphones stay silent), and requests refused by the ADSP are reported ([12.13](#1213-audio)). **Changes the device tree** |
-| 0805 | this repo | Earpiece, recording, the digital microphones and the headset microphone, with a check whether a plug has a microphone. Own sound device for the loudspeaker, 16 bits only, and streams that can be paused and started again, as PipeWire needs. Clock, voltages and gains are those of Windows ([12.13](#1213-audio)). **Changes the device tree** |
+| 0804 | this repo | Headphone codec WCD9330: its 9.6 MHz clock (divider and output of DIV_CLK1 in the PM8994, as in the Windows ACPI tables), start by itself when the ADSP is up, register values for revision 2.0 of the chip, order at start and stop as in Qualcomm's driver (the stream starts after the converters, otherwise its input overflows and the headphones stay silent), and requests refused by the ADSP are reported ([12.13](#1213-audio)). One request at a time on the SLIMbus: there is a single register for the answers, and when two came together one got lost and plugging in headphones went unnoticed until the next boot. **Changes the device tree** |
+| 0805 | this repo | Earpiece, recording, the digital microphones and the headset microphone, with a check whether a plug has a microphone. Own sound device for the loudspeaker, 16 bits only, and streams that can be paused and started again, as PipeWire needs. Clock, voltages and gains are those of Windows ([12.13](#1213-audio)). Voice over Bluetooth: the PCM interface between the ADSP and the QCA6174 at 8 and 16 kHz, with the same rate control as Qualcomm's kernel, and the setup of the voice link in the Bluetooth driver ([12.7](#127-bluetooth)). Needs `SND_SOC_BT_SCO` ([8.4](#84-configure)). **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
 
 0101-0103 are the driver parts of linux-talkman patches 0009, 0011 and 0012 ([linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port)). 0104 adapts the device tree parts of their patches 0008, 0009, 0011 and 0012 to the 950 XL. 0201 and 0202 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
 
@@ -495,7 +496,7 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build mmo_defconfig
 | `PCIE_QCOM`, `PHY_QCOM_QMP_PCIE_8994`, `ATH10K_PCI` | PCIe and the QCA6174 Wi-Fi |
 | `NR_CPUS=8` | All 8 cores (4× Cortex-A53, 4× Cortex-A57) |
 
-Change ten things:
+Change these options:
 
 ```
 ./scripts/config --file ../build/.config --disable QCOM_CLK_CPU_MSM8994 --disable CPUFREQ_DT
@@ -503,11 +504,13 @@ Change ten things:
 ./scripts/config --file ../build/.config --module DRM_MSM --disable FW_LOADER_USER_HELPER_FALLBACK --disable FW_LOADER_USER_HELPER
 ./scripts/config --file ../build/.config --module CFG80211 --module MAC80211 --module ATH10K --module ATH10K_PCI
 ./scripts/config --file ../build/.config --module BT --module BT_HCIUART --module BT_QCA --module BT_HIDP
+./scripts/config --file ../build/.config --module BT_RFCOMM --enable BT_RFCOMM_TTY --module BT_BNEP --enable BT_BNEP_MC_FILTER --enable BT_BNEP_PROTO_FILTER --module UHID
 ./scripts/config --file ../build/.config --disable MODULE_COMPRESS_GZIP --enable MODULE_COMPRESS_XZ --enable DEVFREQ_THERMAL
 ./scripts/config --file ../build/.config --enable FTRACE --enable ENABLE_DEFAULT_TRACERS
 ./scripts/config --file ../build/.config --module INV_ICM20628 --disable INV_MPU6050_SPI
 ./scripts/config --file ../build/.config --enable SPMI_PMIC_CLKDIV
 ./scripts/config --file ../build/.config --module QCOM_Q6V5_PAS
+./scripts/config --file ../build/.config --enable SND_SOC_BT_SCO
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 ```
 
@@ -515,21 +518,23 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 - **Display driver as a module** (`DRM_MSM=m`): built in, the GPU part asks for `qcom/a420_pm4.fw` before the root filesystem is mounted and the boot stalls. As a module it loads later, with the firmware from `/lib/firmware` ([12.6](#126-display-driver-msm)). Needs patch 0301. The firmware loader fallback (`FW_LOADER_USER_HELPER*`) is off in the tested configuration.
 - **Wi-Fi as modules** (`CFG80211`, `MAC80211`, `ATH10K`, `ATH10K_PCI` = `m`): built in, `ath10k_pci` probes as soon as PCIe has its link (about 9 s) and asks for `ath10k/QCA6174/hw3.0/firmware-*.bin` before the root filesystem is mounted; it fails (`could not fetch firmware files (-2)`) and never retries, so there is no Wi-Fi interface. Built-in `cfg80211` fails the same way on `regulatory.db`. As modules, udev loads them after the root filesystem is mounted. `WCN36XX` (Wi-Fi of other Qualcomm SoCs, unused here) becomes a module with them.
 - **Bluetooth as modules** (`BT`, `BT_HCIUART`, `BT_QCA`, `BT_HIDP` = `m`): built in, `hci_qca` sets up the controller before the root filesystem is mounted; without `qca/rampatch_00440302.bin` and `qca/nvm_00440302.bin` it silently keeps running the controller's ROM firmware (`QCA Failed to request file … (-2)`). As modules, udev loads them later.
+- **Bluetooth protocols** (`BT_RFCOMM`, `BT_BNEP`, `UHID` = `m`): `mmo_defconfig` leaves them out. RFCOMM carries the hands-free profile, which Windows has on this phone too; without it BlueZ logs `RFCOMM server failed for Hands-Free Voice gateway: Protocol not supported (93)`. BlueZ uses UHID for Bluetooth keyboards and mice, BNEP is networking over Bluetooth. Only sound over Bluetooth is tested.
 - **Module compression XZ** (`MODULE_COMPRESS_XZ`): `mmo_defconfig` turns module compression on, which defaults to gzip (`.ko.gz`). Debian's `kmod` is built without zlib (`kmod --version` shows `-ZLIB`), so `depmod` writes an empty `modules.dep`, `modprobe` finds nothing and no module loads (no display driver, Wi-Fi, Bluetooth). XZ is what Debian's own kernels use.
 - **GPU cooling device** (`DEVFREQ_THERMAL`): lets the GPU register as a cooling device (`devfreq-fdb00000.gpu` in `/sys/class/thermal`). Without it `msm` logs `Couldn't register GPU cooling device`. The device tree has no throttling rule for the GPU yet (only the critical trip at 115 °C).
 - **Trace events** (`FTRACE`, `ENABLE_DEFAULT_TRACERS`): tracepoints such as `clk:clk_disable` or the power events `powertop` uses, without the function tracer. They cost nothing while they are off. Used to check which clocks the kernel switches off at boot ([11](#11-grub-linux-boot-entries)).
 - **IMU driver** (`INV_ICM20628` = `m`, needs patch 0601; `INV_MPU6050_SPI` off): the phone's accelerometer/gyroscope is an ICM-20628 class chip on I2C ([12.11](#1211-sensors)). `mmo_defconfig` builds the MPU6050 driver for SPI only, where no such chip is connected; the MPU6050 driver can not drive this chip anyway.
 - **PMIC clock divider** (`SPMI_PMIC_CLKDIV` = `y`, needs patches 0702 and 0703): the USB controller and the UC120 take the PM8994 clock DIV_CLK3 through this driver. As a module it loads too late: USB waits for the clock and is missing until the root filesystem is mounted.
+- **Bluetooth voice** (`SND_SOC_BT_SCO` = `y`, needs patch 0805): stands for the Bluetooth chip at the end of the voice interface of the sound card ([12.7](#127-bluetooth)).
 - **ADSP loader as a module** (`QCOM_Q6V5_PAS` = `m`): built in, it asks for `qcadsp8994.mbn` before the root filesystem is mounted, fails (`-2`) and does not try again. As a module, udev loads it later ([12.13](#1213-audio)).
 - **Legacy USB gadgets** (`USB_ETH`, `USB_MASS_STORAGE`, `USB_G_SERIAL`, `USB_G_ACM_MS`): built in, they take the USB controller at boot (the PC sees an "RNDIS/Ethernet Gadget"), and the configfs gadget of [10.5](#105-usb-networking-ncm-gadget-needs-the-usb-patches-01xx) cannot bind. Configfs functions (NCM, ACM, mass storage, …) stay available.
 
 Check:
 
 ```
-grep -E "CONFIG_SPMI_PMIC_CLKDIV=|CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_BT=|CONFIG_BT_HCIUART=|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER|CONFIG_MODULE_COMPRESS_(GZIP|XZ)|CONFIG_DEVFREQ_THERMAL|CONFIG_EVENT_TRACING=|CONFIG_FUNCTION_TRACER=|CONFIG_INV_ICM20628|CONFIG_INV_MPU6050_SPI|CONFIG_QCOM_Q6V5_PAS=" ../build/.config
+grep -E "CONFIG_SPMI_PMIC_CLKDIV=|CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_BT=|CONFIG_BT_HCIUART=|CONFIG_BT_RFCOMM=|CONFIG_BT_BNEP=|CONFIG_UHID=|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER|CONFIG_MODULE_COMPRESS_(GZIP|XZ)|CONFIG_DEVFREQ_THERMAL|CONFIG_EVENT_TRACING=|CONFIG_FUNCTION_TRACER=|CONFIG_INV_ICM20628|CONFIG_INV_MPU6050_SPI|CONFIG_QCOM_Q6V5_PAS=|CONFIG_SND_SOC_BT_SCO=" ../build/.config
 ```
 
-Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM` and `SPMI_PMIC_CLKDIV`, `=m` for `ATH10K_PCI`, `CFG80211`, `MAC80211`, `BT`, `BT_HCIUART` and `DRM_MSM`, `CONFIG_NR_CPUS=8`, `=y` for `MODULE_COMPRESS_XZ`, `DEVFREQ_THERMAL` and `EVENT_TRACING`, `is not set` for `MODULE_COMPRESS_GZIP` and `FUNCTION_TRACER`, `=m` for `INV_ICM20628` and `QCOM_Q6V5_PAS`, `is not set` for `INV_MPU6050_SPI`.
+Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM`, `SPMI_PMIC_CLKDIV` and `SND_SOC_BT_SCO`, `=m` for `ATH10K_PCI`, `CFG80211`, `MAC80211`, `BT`, `BT_HCIUART`, `BT_RFCOMM`, `BT_BNEP`, `UHID` and `DRM_MSM`, `CONFIG_NR_CPUS=8`, `=y` for `MODULE_COMPRESS_XZ`, `DEVFREQ_THERMAL` and `EVENT_TRACING`, `is not set` for `MODULE_COMPRESS_GZIP` and `FUNCTION_TRACER`, `=m` for `INV_ICM20628` and `QCOM_Q6V5_PAS`, `is not set` for `INV_MPU6050_SPI`.
 
 ### 8.5 Build
 
@@ -1178,7 +1183,39 @@ Expected: `hci0: Primary controller` with your address and empty `missing option
 bluetoothctl
 ```
 
-Then, inside `bluetoothctl`: `agent on`, `default-agent`, `scan on` (wait for the device's `[NEW] Device XX:XX:… name` line), `pair XX:XX:…`, confirm the passkey on both devices (`yes`), `scan off`, `info XX:XX:…` (expected: `Paired: yes`, `Bonded: yes`), `quit`.
+Then, inside `bluetoothctl`: `agent on`, `default-agent`, `scan on` (wait for the device's `[NEW] Device XX:XX:… name` line), `pair XX:XX:…`, confirm the passkey on both devices (`yes`), `scan off`, `info XX:XX:…` (expected: `Paired: yes`, `Bonded: yes`), `quit`. For headphones also `trust XX:XX:…`, so that they may connect by themselves later.
+
+**Headphones that connect by themselves.** Set `Client = false` in the `[GATT]` section of `/etc/bluetooth/main.conf`:
+
+```
+sudo sed -i 's/^\[GATT\]$/&\nClient = false/' /etc/bluetooth/main.conf
+grep -A1 '^\[GATT\]' /etc/bluetooth/main.conf
+sudo systemctl restart bluetooth
+```
+
+Expected: `Client = false` below `[GATT]`. BlueZ (5.82) otherwise searches every device that connects to the phone for GATT services and at the end writes its `Client Supported Features`. The headphones tested here (Marshall Motif II A.N.C.) never answer that write and go silent within 77 ms; the link ends with `Connection Timeout`, they connect again, and so on about every 10 seconds, without a sound output. Seen in all seven recorded connections, gone with this setting. It only concerns devices that connect to the phone, not those the phone connects to.
+
+**Sound and voice over Bluetooth** need PipeWire 1.6 and WirePlumber from backports with the files in `ucm2/` ([12.13](#1213-audio)), an experimental feature of BlueZ, and the files in `wireplumber/`. On the phone, with `wireplumber/` copied to `/tmp`:
+
+```
+sudo sed -i 's/^\[General\]$/&\nKernelExperimental = a6695ace-ee7f-4fb9-881a-5fac66c629af/' /etc/bluetooth/main.conf
+grep '^KernelExperimental' /etc/bluetooth/main.conf
+sudo systemctl restart bluetooth
+sudo mkdir -p /etc/wireplumber/wireplumber.conf.d /usr/local/share/wireplumber/scripts
+sudo cp /tmp/wireplumber/wireplumber.conf.d/*.conf /etc/wireplumber/wireplumber.conf.d/
+sudo cp /tmp/wireplumber/scripts/*.lua /usr/local/share/wireplumber/scripts/
+systemctl --user restart wireplumber
+```
+
+Expected: one line `KernelExperimental = a6695ace-…`. It lets BlueZ tell the kernel which codec a call uses.
+
+- `50-bluetooth-ohne-anmeldung.conf`: WirePlumber handles Bluetooth only for a user who is logged in at the screen. Over SSH, without a graphical session, there would be no Bluetooth sound. Remove it once a desktop runs.
+- `51-bluetooth-telefon.conf`: the phone offers itself as a phone (music source and hands-free gateway) with the usual codecs. The default is every role and codec PipeWire knows. Tested with this file; whether it works without it is not tested.
+- `52-bluetooth-voice.conf` and `bluetooth-voice.lua`: music goes to the Bluetooth chip through BlueZ, voice does not. It has its own PCM interface between the ADSP and the chip, as in Windows. WirePlumber opens the voice link; the script connects the headset with the sound card (`hw:0,3` out, `hw:0,4` in) and sets the control `AUX PCM SampleRate` to 8000 (CVSD) or 16000 (mSBC), the codec the headset chose.
+
+As soon as a program records from the headset, the phone changes from music to voice, and back afterwards. In voice mode the headset plays in telephone quality.
+
+Tested with the Marshall Motif II A.N.C.: they connect when taken out of the case, the sound moves to them and back to the loudspeaker when they are put away, left and right are correct. Voice in both directions with mSBC (16 kHz), and the change between music and voice. The very first sound after connecting can be missing. ⚠️ Not tested: a headset with CVSD (8 kHz) through PipeWire (only in an emulation with the drivers of this kernel), a voice link that the headset opens, phone calls (there is no modem support yet), keyboards, networking over Bluetooth.
 
 ### 12.8 Touchscreen
 
@@ -1422,7 +1459,9 @@ The phone has four microphones:
 **Switching by itself.** PipeWire and WirePlumber choose the output, with the description of the sound card in `ucm2/` (ALSA Use Case Manager, the way other phones do it). On the phone, with `ucm2/` copied to `/tmp`:
 
 ```
-sudo apt install pipewire-audio
+echo "deb http://deb.debian.org/debian trixie-backports main" | sudo tee /etc/apt/sources.list.d/backports.list
+sudo apt update
+sudo apt install -t trixie-backports pipewire pipewire-bin pipewire-audio libspa-0.2-modules libspa-0.2-bluetooth wireplumber
 sudo cp -r /tmp/ucm2/* /usr/share/alsa/ucm2/
 systemctl --user enable --now pipewire pipewire-pulse wireplumber
 wpctl status
@@ -1433,11 +1472,13 @@ wpctl status
 | `HiFi` (normal) | headphones, loudspeaker | headset, main microphone |
 | `Voice Call` | headphones, earpiece, loudspeaker | headset, main microphone |
 
+WirePlumber comes from backports because version 0.5.8 in trixie remembers 100 % as the volume of an output that is not plugged in, so headphones start at full volume. Fixed in 0.5.11; tested with 0.5.12. PipeWire comes from there because voice over Bluetooth ([12.7](#127-bluetooth)) needs version 1.6; tested with 1.6.9.
+
 Expected: under "Sinks" a `*` in front of "Loudspeaker". WirePlumber starts new outputs at 40 %; `wpctl set-volume @DEFAULT_AUDIO_SINK@ 60%` changes the current one.
 
-Tested: sound moves to the headphones when they are plugged in and back to the loudspeaker when they are pulled, without a click; the earpiece in `Voice Call`; playing and recording many times in a row. ⚠️ Not tested: Bluetooth audio, the headset microphone through PipeWire. Nothing selects `Voice Call` by itself yet, that is for a phone app. WirePlumber chooses again when a plug changes and then goes back to `HiFi`, according to its code.
+Tested: sound moves to the headphones when they are plugged in and back to the loudspeaker when they are pulled, without a click; the earpiece in `Voice Call`; playing and recording many times in a row; the headset microphone through PipeWire; headphones starting at 40 %; Bluetooth headphones ([12.7](#127-bluetooth)). Nothing selects `Voice Call` by itself yet, that is for a phone app. WirePlumber chooses again when a plug changes and then goes back to `HiFi`, according to its code.
 
-The sound devices are `0,0` headphones and earpiece, `0,1` microphones, `0,2` loudspeaker. The microphone gains (+20 dB, headset +14 dB) are our choice: without the processing of Windows the recordings are quiet. The kernel offers 16 bits only: the ADSP firmware of the phone plays 24 bits as silence, and Windows has 16 bits for the loudspeaker, the headphones and the earpiece as well. The `amixer` commands in this section are for tests without PipeWire.
+The sound devices are `0,0` headphones and earpiece, `0,1` microphones, `0,2` loudspeaker, `0,3` and `0,4` voice to and from the Bluetooth chip. The microphone gains (+20 dB, headset +14 dB) are our choice: without the processing of Windows the recordings are quiet. The kernel offers 16 bits only: the ADSP firmware of the phone plays 24 bits as silence, and Windows has 16 bits for the loudspeaker, the headphones and the earpiece as well. The `amixer` commands in this section are for tests without PipeWire.
 
 Loudspeaker tested: sine tones, speech and music, clean at every step up to 15 dB; the ADSP starts at boot, the accelerometer still works (Windows leaves it to the ADSP), and `s2idle` works with the ADSP running.
 
@@ -1522,11 +1563,11 @@ Both are back to normal after a reboot.
 | IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0302). The GPU SMMU starts only once the GPU is first used (patch 0308); before that it logged `oxili_gfx3d_clk status stuck at 'off'` warnings at every boot. |
 | Display (`msm`) | ✅ Works with the display patches 03xx ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults, turning the display off and on. **Green display:** on some boots green stripes appeared and grew until the whole display glowed green, because the kernel switched the OLED supplies on by itself, before the panel was initialised. Patch 0312 leaves that to the panel, as Microsoft's UEFI does. With it: seven boots and one cold start with the battery removed, no green. If it ever comes back, switch the display off at once. |
 | USB-C (UC120) | ✅ Charging with patches 0701-0703 ([12.12](#1212-usb-c-uc120)): plug orientation, Type-C current, USB PD at 5 V. Tested with a USB-C PD charger (cable both ways round, unplugging, booting with it connected), a USB-A-to-C cable, several reboots and a cold start with the battery removed. ✅ Host mode with 5 V for the device (patches 0106, 0507, 0701, 0702, 0704): a USB stick runs at high speed and reads 200 MiB without errors; unplugging, charging and USB networking to the PC work afterwards. ✅ A keyboard (Keychron K2 Pro) works through a USB-A-to-C adapter. ❌ The same keyboard connected directly to the phone, without the adapter, is not detected (no `attached` message); not known yet whether the cause is the keyboard, the cable or the phone. ⚠️ Not tested yet: hubs, role swaps with a hub that has its own charger, low battery cut-off. ❌ Not yet: DisplayPort, SuperSpeed. |
-| Bluetooth | ✅ With the Bluetooth patches 04xx: `hci0` comes up on the first try, loads its firmware and uses the phone's own address from the DPP; scanning (BR/EDR and LE) and pairing work ([12.7](#127-bluetooth)). Tested: pairing with a phone (Secure Simple Pairing). Audio over Bluetooth not tested (no sound card yet). ⚠️ Seen once: after the firmware setup the controller did not answer the next `HCI_Reset` (`Bluetooth: hci0: Opcode 0x0c03 failed: -110`), so there was no controller (`btmgmt info`: `Index list with 0 items`); after a reboot it worked. Cause unknown. |
+| Bluetooth | ✅ With the Bluetooth patches 04xx: `hci0` comes up on the first try, loads its firmware and uses the phone's own address from the DPP; scanning (BR/EDR and LE) and pairing work ([12.7](#127-bluetooth)). Tested: pairing with a phone (Secure Simple Pairing). Headphones connect by themselves and play music, with `Client = false` in BlueZ's `main.conf` ([12.7](#127-bluetooth)). ⚠️ Seen once: after the firmware setup the controller did not answer the next `HCI_Reset` (`Bluetooth: hci0: Opcode 0x0c03 failed: -110`), so there was no controller (`btmgmt info`: `Index list with 0 items`); after a reboot it worked. Cause unknown. |
 | GPU (Adreno 430) | ✅ Works without changes ([12.9](#129-gpu-adreno-430)): freedreno `FD430` with OpenGL 3.1 / OpenGL ES 3.1, `kmscube` renders on the display without kernel errors. 30-50 fps in `kmscube` (not examined; CPU frequency scaling is off). Not yet tested: a graphical session, long runs, suspend. |
 | Touchscreen (Synaptics S3708, RMI4) | ✅ Works without changes ([12.8](#128-touchscreen)): reported range matches the panel (0-1439 x 0-2559), origin at the top left, multi-touch (separate slots per finger). Not yet tested in a graphical session. |
 | Sensors | ✅ IMU (accelerometer, gyroscope, temperature) with patches 0601-0602, magnetometer (with mount matrix, 0602) and barometer, see [12.11](#1211-sensors). Axes checked on the phone. Not yet: buffered/interrupt-driven IMU readings, a test with `iio-sensor-proxy` (screen rotation), compass calibration. Proximity and ambient light sensor not looked at yet. |
-| Audio | ✅ Loudspeaker with patches 0801-0803 ([12.13](#1213-audio)): music and speech, clean up to the 15 dB gain of Windows, with a compressor to protect the speaker. ✅ Headphones with patch 0804: music plays, the jack is detected. ✅ Earpiece, all four microphones, headset microphone and its detection with patch 0805. ✅ Switching between loudspeaker and headphones by itself with PipeWire and `ucm2/`. ⚠️ Bluetooth audio not tested. |
+| Audio | ✅ Loudspeaker with patches 0801-0803 ([12.13](#1213-audio)): music and speech, clean up to the 15 dB gain of Windows, with a compressor to protect the speaker. ✅ Headphones with patch 0804: music plays, the jack is detected. ✅ Earpiece, all four microphones, headset microphone and its detection with patch 0805. ✅ Switching between loudspeaker and headphones by itself with PipeWire and `ucm2/`. ✅ Bluetooth headphones, voice and microphone of a Bluetooth headset ([12.7](#127-bluetooth)). ⚠️ Phone calls need the modem. |
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
 | Temperature sensors | ✅ `/sys/class/thermal`: one sensor per CPU core (`cpu0-thermal` … `cpu7-thermal`), GPU, eMMC, PMIC, battery and others. `pa-therm1` and `quiet-therm` read -40 °C (not connected). |
 | Battery (fuel gauge) | ✅ `/sys/class/power_supply/battery`: capacity, `charge_now`, voltage, current, temperature, with the BV-T4D 3340 mAh profile (`microsoft_bvt4d_3340mah`). **Empty battery:** as in Windows, the phone shuts down by itself at 1 % when no charger is connected, and also at 3.2 V in case the percentage is wrong (patch 0507). Tested: at 1 % (3.31 V under load) it shut down cleanly. Microsoft's UEFI starts an operating system only from 7 %, so charge it first. Current is negative while discharging (about -0.6 A at idle with display and Wi-Fi on). The profile is byte for byte the one Microsoft stores on the phone (`PLAT` partition, `PROVISION/BATTERY.PROVISION`). Patch 0504 measures the real capacity while charging from at most 15 % up to full without interruption; the result is `charge_full`, and `sudo dmesg \| grep "capacity"` shows the measured value. One charge moves `charge_full` by at most +0.5 % or -10 %, so an aged battery needs several. Tested with one complete charge: the measurement starts, ends with status `Full` and the new value is stored. The measured value was not checked against an external meter; it depends on the individual battery and its age. `charge_now` uses the learned value; the percentage comes from the gauge and is not corrected by it. |
@@ -1545,7 +1586,7 @@ Both are back to normal after a reboot.
 3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4) ✅, GPU (Adreno 430, freedreno) ✅
 4. Wi-Fi ✅, Bluetooth ✅
 5. Suspend ✅ (s2idle, basic), charge limit (built in, not during suspend), battery capacity learning ✅, USB-C (UC120): charging ✅, host mode ✅ (USB stick)
-6. Audio: loudspeaker ✅ (TAS2553), headphones ✅ (WCD9330), earpiece ✅, microphones ✅, headset microphone ✅, automatic switching ✅ (cable), Bluetooth audio
+6. Audio: loudspeaker ✅ (TAS2553), headphones ✅ (WCD9330), earpiece ✅, microphones ✅, headset microphone ✅, automatic switching ✅ (cable, Bluetooth), Bluetooth headphones ✅, Bluetooth headset microphone ✅, phone calls (need the modem)
 7. Modem (MSS remoteproc, rmtfs, QMI, ModemManager)
 8. Camera (CAMSS, IMX230)
 9. GPS, NFC, vibrator, sensors (IMU ✅, magnetometer ✅, barometer ✅, proximity/ambient light)

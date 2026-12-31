@@ -23,6 +23,12 @@ start at all.
   a starting stream overwrote each other's messages and timed out. Take
   the lock first, and clear the interrupts before waking anybody up.
 
+- Two answers at once: there is only one register for them too. At the end of
+  a recording the codec interrupt read a register while the ADSP still had to
+  acknowledge the removed channel. One answer got lost, the driver gave the
+  interrupt up, and plugging in headphones went unnoticed until the next
+  boot. Wait for one answer before sending the next request.
+
 - Refused requests: report them. A refusal by the ADSP counted as success.
   Remove the channels again when a stream ends.
 
@@ -32,9 +38,11 @@ start at all.
   values, for example to stop pulling the outputs to ground. Select the
   external clock like both of them. Start the SLIMbus stream after the
   interpolators and the DAC and before the amplifier, like Qualcomm. The
-  ports overflow for good when the samples come first. Report lost samples. Cope
-  with a restart of the ADSP and with system suspend. The digital volume
-  controls work again (0 to 124, 84 is 0 dB).
+  ports overflow for good when the samples come first. Report lost samples.
+  Cope with a restart of the ADSP and with system suspend. Try every register access
+  up to three times like Qualcomm. Clear the jack interrupt before looking at
+  the plug, otherwise a bouncing contact can lose the second one.
+  The digital volume controls work again (0 to 124, 84 is 0 dB).
 
 - Machine driver: create the jack again with a new card.
 
@@ -45,11 +53,11 @@ qcauddev8994.sys and the ACPI tables of the phone.
  .../msm8994-msft-lumia-octagon-cityman.dts    |  15 +-
  .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  |  21 +-
  drivers/slimbus/messaging.c                   |   6 +-
- drivers/slimbus/qcom-ngd-ctrl.c               | 351 ++++---
- sound/soc/codecs/wcd9330.c                    | 901 ++++++++++++------
+ drivers/slimbus/qcom-ngd-ctrl.c               | 370 ++++---
+ sound/soc/codecs/wcd9330.c                    | 938 +++++++++++++-----
  sound/soc/codecs/wcd9330.h                    | 132 +++
  sound/soc/qcom/apq8096.c                      |  19 +-
- 8 files changed, 1018 insertions(+), 456 deletions(-)
+ 8 files changed, 1066 insertions(+), 464 deletions(-)
 
 diff --git a/Documentation/sound/soc/qcom-lumia-octagon.rst b/Documentation/sound/soc/qcom-lumia-octagon.rst
 index 2bca503b9..819bc7425 100644
@@ -217,7 +225,7 @@ index e2dbe4a66..c30ca5f80 100644
  		 * remove runtime-pm vote if this was TX only, or
  		 * if there was error during this transaction
 diff --git a/drivers/slimbus/qcom-ngd-ctrl.c b/drivers/slimbus/qcom-ngd-ctrl.c
-index 3a3f69df0..11abe8a0d 100644
+index 3a3f69df0..18e72b991 100644
 --- a/drivers/slimbus/qcom-ngd-ctrl.c
 +++ b/drivers/slimbus/qcom-ngd-ctrl.c
 @@ -7,7 +7,6 @@
@@ -387,7 +395,7 @@ index 3a3f69df0..11abe8a0d 100644
  		return -ETIMEDOUT;
  	}
  
-@@ -957,13 +994,36 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
+@@ -957,13 +994,53 @@ static int qcom_slim_ngd_xfer_msg(struct slim_controller *sctrl,
  		if (!time_left) {
  			dev_err(sctrl->dev, "TX timed out:MC:0x%x,mt:0x%x",
  				txn->mc, txn->mt);
@@ -400,6 +408,20 @@ index 3a3f69df0..11abe8a0d 100644
 +				txn->mc, wbuf[0], wbuf[1], rbuf[0]);
 +			return -EIO;
 +		}
++	} else if (!ctrl->dma_rx_channel && txn->comp &&
++		   (slim_tid_txn(txn->mt, txn->mc) ||
++		    txn->mt == SLIM_MSG_MT_DEST_REFERRED_USER)) {
++		/*
++		 * Without the message queue there is one register for all
++		 * answers. The codec raises its interrupt as soon as the ADSP
++		 * removes a channel: a read from the interrupt handler and the
++		 * acknowledgment of the ADSP were on their way together, and
++		 * one of them got lost. So keep the lock until the answer is
++		 * here, and leave the completion for the caller.
++		 */
++		if (!wait_for_completion_timeout(txn->comp, HZ))
++			return -ETIMEDOUT;
++		complete(txn->comp);
  	}
  
 -	mutex_unlock(&ctrl->tx_lock);
@@ -419,14 +441,17 @@ index 3a3f69df0..11abe8a0d 100644
 +{
 +	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(sctrl->dev);
 +
-+	/* 3.10 ngd_xfer_msg: from taking the buffer until it is sent */
++	/*
++	 * 3.10 ngd_xfer_msg: from taking the buffer until it is sent, and
++	 * without the message queue until the answer is here
++	 */
 +	guard(mutex)(&ctrl->tx_lock);
 +
 +	return __qcom_slim_ngd_xfer_msg(sctrl, txn);
  }
  
  static int qcom_slim_ngd_xfer_msg_sync(struct slim_controller *ctrl,
-@@ -1046,6 +1106,59 @@ static int qcom_slim_calc_coef(struct slim_stream_runtime *rt, int *exp)
+@@ -1046,6 +1123,59 @@ static int qcom_slim_calc_coef(struct slim_stream_runtime *rt, int *exp)
  	return coef;
  }
  
@@ -486,7 +511,7 @@ index 3a3f69df0..11abe8a0d 100644
  static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
  {
  	struct slim_device *sdev = rt->dev;
-@@ -1120,36 +1233,51 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
+@@ -1120,36 +1250,51 @@ static int qcom_slim_ngd_enable_stream(struct slim_stream_runtime *rt)
  		rt->num_ports ? rt->ports[0].ch.id : 0,
  		rt->num_ports > 1 ? rt->ports[1].ch.id : 0);
  
@@ -559,7 +584,16 @@ index 3a3f69df0..11abe8a0d 100644
  }
  
  static int qcom_slim_ngd_get_laddr(struct slim_controller *ctrl,
-@@ -1500,6 +1628,8 @@ static int qcom_slim_ngd_qmi_new_server(struct qmi_handle *hdl,
+@@ -1350,7 +1495,7 @@ static void qcom_slim_ngd_notify_slaves(struct qcom_slim_ngd_ctrl *ctrl)
+ static void qcom_slim_ngd_master_worker(struct work_struct *work)
+ {
+ 	struct qcom_slim_ngd_ctrl *ctrl;
+-	struct slim_msg_txn txn;
++	struct slim_msg_txn txn = {0};
+ 	struct slim_val_inf msg = {0};
+ 	int retries = 0;
+ 	u8 wbuf[8];
+@@ -1500,6 +1645,8 @@ static int qcom_slim_ngd_qmi_new_server(struct qmi_handle *hdl,
  	dev_dbg(ctrl->dev, "QMI new_server node=%u port=%u\n",
  		service->node, service->port);
  	complete(&ctrl->qmi_up);
@@ -568,7 +602,7 @@ index 3a3f69df0..11abe8a0d 100644
  
  	return 0;
  }
-@@ -1573,6 +1703,9 @@ static void qcom_slim_ngd_down(struct qcom_slim_ngd_ctrl *ctrl)
+@@ -1573,6 +1720,9 @@ static void qcom_slim_ngd_down(struct qcom_slim_ngd_ctrl *ctrl)
  	mutex_unlock(&ctrl->ssr_lock);
  }
  
@@ -578,7 +612,7 @@ index 3a3f69df0..11abe8a0d 100644
  static void qcom_slim_ngd_up_worker(struct work_struct *work)
  {
  	struct qcom_slim_ngd_ctrl *ctrl;
-@@ -1582,12 +1715,18 @@ static void qcom_slim_ngd_up_worker(struct work_struct *work)
+@@ -1582,12 +1732,18 @@ static void qcom_slim_ngd_up_worker(struct work_struct *work)
  	/* Make sure qmi service is up before continuing */
  	if (!wait_for_completion_interruptible_timeout(&ctrl->qmi_up,
  						       msecs_to_jiffies(MSEC_PER_SEC))) {
@@ -599,7 +633,7 @@ index 3a3f69df0..11abe8a0d 100644
  	mutex_unlock(&ctrl->ssr_lock);
  }
  
-@@ -1694,7 +1833,6 @@ static int qcom_slim_ngd_probe(struct platform_device *pdev)
+@@ -1694,7 +1850,6 @@ static int qcom_slim_ngd_probe(struct platform_device *pdev)
  {
  	struct device *dev = &pdev->dev;
  	struct qcom_slim_ngd_ctrl *ctrl = dev_get_drvdata(dev->parent);
@@ -607,7 +641,7 @@ index 3a3f69df0..11abe8a0d 100644
  
  	ctrl->ctrl.dev = dev;
  
-@@ -1704,14 +1842,8 @@ static int qcom_slim_ngd_probe(struct platform_device *pdev)
+@@ -1704,14 +1859,8 @@ static int qcom_slim_ngd_probe(struct platform_device *pdev)
  	pm_runtime_set_suspended(dev);
  	pm_runtime_enable(dev);
  	pm_runtime_get_noresume(dev);
@@ -623,7 +657,7 @@ index 3a3f69df0..11abe8a0d 100644
  }
  
  static int qcom_slim_ngd_ctrl_hw_attach(struct platform_device *pdev,
-@@ -1778,88 +1910,10 @@ static int qcom_slim_ngd_ctrl_hw_attach(struct platform_device *pdev,
+@@ -1778,88 +1927,10 @@ static int qcom_slim_ngd_ctrl_hw_attach(struct platform_device *pdev,
  	return ret;
  }
  
@@ -712,7 +746,7 @@ index 3a3f69df0..11abe8a0d 100644
  
  	ctrl = devm_kzalloc(dev, sizeof(*ctrl), GFP_KERNEL);
  	if (!ctrl)
-@@ -1876,6 +1930,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
+@@ -1876,6 +1947,7 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
  	ctrl->ctrl.clkgear = SLIM_MAX_CLK_GEAR;
  	ctrl->ctrl.get_laddr = qcom_slim_ngd_get_laddr;
  	ctrl->ctrl.enable_stream = qcom_slim_ngd_enable_stream;
@@ -720,7 +754,7 @@ index 3a3f69df0..11abe8a0d 100644
  	ctrl->ctrl.xfer_msg = qcom_slim_ngd_xfer_msg;
  	ctrl->ctrl.wakeup = NULL;
  	ctrl->state = QCOM_SLIM_NGD_CTRL_DOWN;
-@@ -1890,24 +1945,19 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
+@@ -1890,24 +1962,19 @@ static int qcom_slim_ngd_ctrl_probe(struct platform_device *pdev)
  	INIT_WORK(&ctrl->m_work, qcom_slim_ngd_master_worker);
  	INIT_WORK(&ctrl->ngd_up_work, qcom_slim_ngd_up_worker);
  
@@ -752,7 +786,7 @@ index 3a3f69df0..11abe8a0d 100644
  	if (!ctrl->hw_attached)
  		return;
  
-@@ -1927,7 +1977,6 @@ static void qcom_slim_ngd_remove(struct platform_device *pdev)
+@@ -1927,7 +1994,6 @@ static void qcom_slim_ngd_remove(struct platform_device *pdev)
  	pm_runtime_disable(&pdev->dev);
  	qcom_slim_ngd_enable(ctrl, false);
  	qcom_slim_ngd_exit_dma(ctrl);
@@ -760,7 +794,7 @@ index 3a3f69df0..11abe8a0d 100644
  
  	kfree(ctrl->ngd);
  	ctrl->ngd = NULL;
-@@ -1952,11 +2001,21 @@ static int __maybe_unused qcom_slim_ngd_runtime_suspend(struct device *dev)
+@@ -1952,11 +2018,21 @@ static int __maybe_unused qcom_slim_ngd_runtime_suspend(struct device *dev)
  	if (!ctrl->qmi.handle)
  		return 0;
  
@@ -784,7 +818,7 @@ index 3a3f69df0..11abe8a0d 100644
  	return ret;
  }
 diff --git a/sound/soc/codecs/wcd9330.c b/sound/soc/codecs/wcd9330.c
-index f3be25569..bfb5e1fee 100644
+index f3be25569..99191cb96 100644
 --- a/sound/soc/codecs/wcd9330.c
 +++ b/sound/soc/codecs/wcd9330.c
 @@ -11,8 +11,10 @@
@@ -798,7 +832,15 @@ index f3be25569..bfb5e1fee 100644
  #include <linux/regmap.h>
  #include <linux/regulator/consumer.h>
  #include <linux/slimbus.h>
-@@ -64,7 +66,7 @@ struct wcd9330_dai_data {
+@@ -26,6 +28,7 @@
+ #include "../qcom/qdsp6/q6afe.h"
+ #include "wcd9330.h"
+ 
++#define WCD9330_SLIM_TRIES	3	/* 3.10 WCD9XXX_SLIM_RW_MAX_TRIES */
+ #define WCD9330_RATES		(SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | \
+ 				 SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_48000 | \
+ 				 SNDRV_PCM_RATE_96000 | SNDRV_PCM_RATE_192000)
+@@ -64,7 +67,7 @@ struct wcd9330_dai_data {
  	struct list_head slim_ch_list;
  	struct slim_stream_config sconfig;
  	struct slim_stream_runtime *sruntime;
@@ -807,7 +849,7 @@ index f3be25569..bfb5e1fee 100644
  	bool slim_on;
  };
  
-@@ -79,7 +81,12 @@ struct wcd9330_codec {
+@@ -79,7 +82,13 @@ struct wcd9330_codec {
  	struct snd_soc_component *component;
  	struct snd_soc_jack *hs_jack;
  	int irq;
@@ -815,12 +857,13 @@ index f3be25569..bfb5e1fee 100644
 +	bool registered;
 +	bool rev_1_0;
  	bool insert_inverted;
++	bool jack_out;
 +	/* The jack interrupt and DAPM both use the clock */
 +	struct mutex clk_lock;
  	int clk_mclk_users;
  	int bg_users;
  	int rx_bias_users;
-@@ -119,8 +126,8 @@ static const struct wcd9330_slim_ch wcd9330_rx_chs[TOMTOM_RX_MAX] = {
+@@ -119,8 +128,8 @@ static const struct wcd9330_slim_ch wcd9330_rx_chs[TOMTOM_RX_MAX] = {
  	TOMTOM_SLIM_RX_CH(12),
  };
  
@@ -831,7 +874,54 @@ index f3be25569..bfb5e1fee 100644
  static const DECLARE_TLV_DB_SCALE(line_gain, 0, 700, 1);
  
  /* 3.10 rx_digital_gain_reg — RX1/RX2 only on this DAI */
-@@ -200,6 +207,8 @@ static int wcd9330_enable_mclk(struct wcd9330_codec *wcd, bool enable)
+@@ -129,15 +138,24 @@ static const u16 wcd9330_rx_digital_gain_reg[] = {
+ 	TOMTOM_A_CDC_RX2_VOL_CTL_B2_CTL,
+ };
+ 
++/*
++ * 3.10 wcd9xxx_slim_read_device and wcd9xxx_slim_write_device: up to 3 tries,
++ * 5 ms apart
++ */
+ static int wcd9330_slim_read(void *context, const void *reg, size_t reg_size,
+ 			     void *val, size_t val_size)
+ {
+ 	struct slim_device *sdev = context;
+ 	unsigned int addr = *(const u16 *)reg;
+-	int ret;
++	int ret, tries = WCD9330_SLIM_TRIES;
+ 
+-	ret = slim_read(sdev, TOMTOM_REGISTER_START_OFFSET + addr,
+-			val_size, val);
++	while (1) {
++		ret = slim_read(sdev, TOMTOM_REGISTER_START_OFFSET + addr,
++				val_size, val);
++		if (!ret || !--tries)
++			break;
++		usleep_range(5000, 5100);
++	}
+ 	if (ret)
+ 		dev_err_ratelimited(&sdev->dev, "slim read 0x%x: %d\n",
+ 				    addr, ret);
+@@ -149,10 +167,15 @@ static int wcd9330_slim_write(void *context, const void *data, size_t count)
+ 	struct slim_device *sdev = context;
+ 	unsigned int addr = *(const u16 *)data;
+ 	const u8 *val = data + sizeof(u16);
+-	int ret;
++	int ret, tries = WCD9330_SLIM_TRIES;
+ 
+-	ret = slim_write(sdev, TOMTOM_REGISTER_START_OFFSET + addr,
+-			 count - sizeof(u16), (u8 *)val);
++	while (1) {
++		ret = slim_write(sdev, TOMTOM_REGISTER_START_OFFSET + addr,
++				 count - sizeof(u16), (u8 *)val);
++		if (!ret || !--tries)
++			break;
++		usleep_range(5000, 5100);
++	}
+ 	if (ret)
+ 		dev_err_ratelimited(&sdev->dev, "slim write 0x%x: %d\n",
+ 				    addr, ret);
+@@ -200,6 +223,8 @@ static int wcd9330_enable_mclk(struct wcd9330_codec *wcd, bool enable)
  	struct regmap *rm = wcd->regmap;
  	int ret;
  
@@ -840,7 +930,7 @@ index f3be25569..bfb5e1fee 100644
  	if (enable) {
  		if (++wcd->clk_mclk_users != 1)
  			return 0;
-@@ -209,14 +218,25 @@ static int wcd9330_enable_mclk(struct wcd9330_codec *wcd, bool enable)
+@@ -209,14 +234,25 @@ static int wcd9330_enable_mclk(struct wcd9330_codec *wcd, bool enable)
  			return ret;
  		}
  		wcd9330_enable_bg(wcd, true);
@@ -867,7 +957,7 @@ index f3be25569..bfb5e1fee 100644
  		/* 3.10 wcd9xxx_disable_clock_block TOMTOM */
  		regmap_update_bits(rm, TOMTOM_A_CLK_BUFF_EN2, 0x04, 0x00);
  		usleep_range(50, 55);
-@@ -522,8 +542,8 @@ static void wcd9330_clsh_state_hph(struct snd_soc_component *comp,
+@@ -522,8 +558,8 @@ static void wcd9330_clsh_state_hph(struct snd_soc_component *comp,
  		wcd9330_enable_buck(comp, wcd, false);
  		wcd9330_clsh_comp_req(comp, 3, false);
  		wcd9330_clsh_comp_req(comp, 2, false);
@@ -877,7 +967,7 @@ index f3be25569..bfb5e1fee 100644
  	}
  }
  
-@@ -624,6 +644,38 @@ static int wcd9330_hphr_dac_event(struct snd_soc_dapm_widget *w,
+@@ -624,6 +660,38 @@ static int wcd9330_hphr_dac_event(struct snd_soc_dapm_widget *w,
  	return 0;
  }
  
@@ -916,7 +1006,7 @@ index f3be25569..bfb5e1fee 100644
  static int wcd9330_hph_pa_event(struct snd_soc_dapm_widget *w,
  				struct snd_kcontrol *kcontrol, int event)
  {
-@@ -636,7 +688,7 @@ static int wcd9330_hph_pa_event(struct snd_soc_dapm_widget *w,
+@@ -636,7 +704,7 @@ static int wcd9330_hph_pa_event(struct snd_soc_dapm_widget *w,
  			     TOMTOM_HPH_PA_SETTLE_US + 1000);
  		wcd9330_clsh_fsm(comp, req, true, WCD9330_CLSH_POST_PA);
  		break;
@@ -925,7 +1015,7 @@ index f3be25569..bfb5e1fee 100644
  		usleep_range(TOMTOM_HPH_PA_SETTLE_US,
  			     TOMTOM_HPH_PA_SETTLE_US + 1000);
  		break;
-@@ -644,6 +696,22 @@ static int wcd9330_hph_pa_event(struct snd_soc_dapm_widget *w,
+@@ -644,6 +712,22 @@ static int wcd9330_hph_pa_event(struct snd_soc_dapm_widget *w,
  	return 0;
  }
  
@@ -948,7 +1038,7 @@ index f3be25569..bfb5e1fee 100644
  static int slim_rx_mux_get(struct snd_kcontrol *kc,
  			   struct snd_ctl_elem_value *ucontrol)
  {
-@@ -674,8 +742,7 @@ static int slim_rx_mux_put(struct snd_kcontrol *kc,
+@@ -674,8 +758,7 @@ static int slim_rx_mux_put(struct snd_kcontrol *kc,
  	case 0:
  		break;
  	case 1:
@@ -958,7 +1048,7 @@ index f3be25569..bfb5e1fee 100644
  		break;
  	default:
  		return -EINVAL;
-@@ -733,34 +800,103 @@ static const struct soc_enum class_h_dsm_enum =
+@@ -733,34 +816,103 @@ static const struct soc_enum class_h_dsm_enum =
  static const struct snd_kcontrol_new class_h_dsm_mux =
  	SOC_DAPM_ENUM("CLASS_H_DSM MUX Mux", class_h_dsm_enum);
  
@@ -1079,7 +1169,7 @@ index f3be25569..bfb5e1fee 100644
  
  	SND_SOC_DAPM_MUX("SLIM RX1 MUX", SND_SOC_NOPM, 0, 0, &slim_rx_mux[0]),
  	SND_SOC_DAPM_MUX("SLIM RX2 MUX", SND_SOC_NOPM, 1, 0, &slim_rx_mux[1]),
-@@ -776,12 +912,12 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
+@@ -776,12 +928,12 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
  	SND_SOC_DAPM_MIXER("RX1 MIX2", SND_SOC_NOPM, 0, 0, NULL, 0),
  	SND_SOC_DAPM_MIXER("RX2 MIX2", SND_SOC_NOPM, 0, 0, NULL, 0),
  
@@ -1098,7 +1188,7 @@ index f3be25569..bfb5e1fee 100644
  	SND_SOC_DAPM_MIXER("RX1 CHAIN", TOMTOM_A_CDC_RX1_B6_CTL, 5, 0, NULL, 0),
  	SND_SOC_DAPM_MIXER("RX2 CHAIN", TOMTOM_A_CDC_RX2_B6_CTL, 5, 0, NULL, 0),
  	SND_SOC_DAPM_MUX_E("CLASS_H_DSM MUX", SND_SOC_NOPM, 0, 0, &class_h_dsm_mux,
-@@ -801,10 +937,10 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
+@@ -801,10 +953,10 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
  	SND_SOC_DAPM_MIXER("HPHR_PA_MIXER", SND_SOC_NOPM, 0, 0, NULL, 0),
  	SND_SOC_DAPM_PGA_E("HPHL", TOMTOM_A_RX_HPH_CNP_EN, 5, 0, NULL, 0,
  			   wcd9330_hph_pa_event,
@@ -1111,7 +1201,7 @@ index f3be25569..bfb5e1fee 100644
  	SND_SOC_DAPM_OUTPUT("HEADPHONE"),
  
  	SND_SOC_DAPM_SUPPLY("MCLK", SND_SOC_NOPM, 0, 0,
-@@ -818,8 +954,9 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
+@@ -818,8 +970,9 @@ static const struct snd_soc_dapm_widget wcd9330_dapm_widgets[] = {
  static const struct snd_soc_dapm_route wcd9330_audio_map[] = {
  	{ "AIF1 PB", NULL, "MCLK" },
  	{ "RX_BIAS", NULL, "MCLK" },
@@ -1123,7 +1213,7 @@ index f3be25569..bfb5e1fee 100644
  	{ "SLIM RX1", NULL, "SLIM RX1 MUX" },
  	{ "SLIM RX2", NULL, "SLIM RX2 MUX" },
  
-@@ -833,8 +970,8 @@ static const struct snd_soc_dapm_route wcd9330_audio_map[] = {
+@@ -833,8 +986,8 @@ static const struct snd_soc_dapm_route wcd9330_audio_map[] = {
  	{ "RX2 MIX1", NULL, "RX2 MIX1 INP2" },
  	{ "RX1 MIX2", NULL, "RX1 MIX1" },
  	{ "RX2 MIX2", NULL, "RX2 MIX1" },
@@ -1134,7 +1224,7 @@ index f3be25569..bfb5e1fee 100644
  	{ "RX1 CHAIN", NULL, "RX1 INTERP" },
  	{ "RX2 CHAIN", NULL, "RX2 INTERP" },
  	{ "CLASS_H_DSM MUX", "DSM_HPHL_RX1", "RX1 CHAIN" },
-@@ -884,100 +1021,15 @@ static int wcd9330_set_interpolator_rate(struct snd_soc_dai *dai, u8 rx_fs)
+@@ -884,100 +1037,15 @@ static int wcd9330_set_interpolator_rate(struct snd_soc_dai *dai, u8 rx_fs)
  	return 0;
  }
  
@@ -1238,7 +1328,7 @@ index f3be25569..bfb5e1fee 100644
  	if (dai_data->sruntime) {
  		slim_stream_free(dai_data->sruntime);
  		dai_data->sruntime = NULL;
-@@ -989,41 +1041,26 @@ static int wcd9330_slim_set_hw_params(struct wcd9330_codec *wcd,
+@@ -989,41 +1057,26 @@ static int wcd9330_slim_set_hw_params(struct wcd9330_codec *wcd,
  
  	list_for_each_entry(ch, &dai_data->slim_ch_list, list) {
  		cfg->ch_count++;
@@ -1287,7 +1377,7 @@ index f3be25569..bfb5e1fee 100644
  }
  
  /*
-@@ -1087,7 +1124,6 @@ static int wcd9330_hw_params(struct snd_pcm_substream *substream,
+@@ -1087,7 +1140,6 @@ static int wcd9330_hw_params(struct snd_pcm_substream *substream,
  {
  	struct wcd9330_codec *wcd = snd_soc_component_get_drvdata(dai->component);
  	u8 rx_fs;
@@ -1295,7 +1385,7 @@ index f3be25569..bfb5e1fee 100644
  
  	switch (params_rate(params)) {
  	case 8000:
-@@ -1116,59 +1152,7 @@ static int wcd9330_hw_params(struct snd_pcm_substream *substream,
+@@ -1116,59 +1168,7 @@ static int wcd9330_hw_params(struct snd_pcm_substream *substream,
  	wcd9330_set_rxsb_port_format(params, dai);
  	wcd->dai[dai->id].sconfig.rate = params_rate(params);
  	wcd->dai[dai->id].sconfig.bps = params_width(params);
@@ -1356,7 +1446,7 @@ index f3be25569..bfb5e1fee 100644
  }
  
  static int wcd9330_set_channel_map(struct snd_soc_dai *dai,
-@@ -1208,7 +1192,6 @@ static int wcd9330_get_channel_map(const struct snd_soc_dai *dai,
+@@ -1208,7 +1208,6 @@ static int wcd9330_get_channel_map(const struct snd_soc_dai *dai,
  
  static const struct snd_soc_dai_ops wcd9330_dai_ops = {
  	.hw_params = wcd9330_hw_params,
@@ -1364,7 +1454,15 @@ index f3be25569..bfb5e1fee 100644
  	.set_channel_map = wcd9330_set_channel_map,
  	.get_channel_map = wcd9330_get_channel_map,
  };
-@@ -1287,23 +1270,80 @@ static void wcd9330_jack_sync(struct wcd9330_codec *wcd)
+@@ -1278,6 +1277,7 @@ static void wcd9330_jack_sync(struct wcd9330_codec *wcd)
+ 	dev_info(wcd->dev,
+ 		 "MBHC %s det=0x%x st0=0x%x st2=0x%x\n",
+ 		 removed ? "out" : "in", det, st0, st2);
++	wcd->jack_out = removed;
+ 
+ 	wcd9330_mbhc_gnd(wcd, removed);
+ 	if (wcd->hs_jack)
+@@ -1287,23 +1287,87 @@ static void wcd9330_jack_sync(struct wcd9330_codec *wcd)
  	wcd9330_insert_detect_setup(wcd, removed);
  }
  
@@ -1375,7 +1473,9 @@ index f3be25569..bfb5e1fee 100644
 +
 +	/* 3.10 SWCH_IRQ_DEBOUNCE_TIME_US */
 +	usleep_range(TOMTOM_SWCH_DEBOUNCE_US, TOMTOM_SWCH_DEBOUNCE_US + 1000);
-+	wcd9330_jack_sync(wcd);
++	/* The contact bounces: detection stays set up for the same change */
++	if (wcd9330_jack_removed(wcd) != wcd->jack_out)
++		wcd9330_jack_sync(wcd);
 +	wcd9330_enable_mclk(wcd, false);
 +}
 +
@@ -1440,6 +1540,13 @@ index f3be25569..bfb5e1fee 100644
 -	usleep_range(TOMTOM_SWCH_DEBOUNCE_US, TOMTOM_SWCH_DEBOUNCE_US + 1000);
 +	if (status0 & BIT(TOMTOM_IRQ_SLIMBUS))
 +		wcd9330_slimbus_irq(wcd);
++	regmap_write(wcd->regmap, TOMTOM_A_INTR_CLEAR0, status0);
++
++	/*
++	 * 3.10 clear_first: the plug can move again while it is looked at, and
++	 * clearing after that would lose the second interrupt
++	 */
++	regmap_write(wcd->regmap, TOMTOM_A_INTR_CLEAR2, status2);
 +	if (status2 & BIT(TOMTOM_IRQ_MBHC_JACK_SWITCH % 8))
 +		wcd9330_jack_irq(wcd);
  
@@ -1447,14 +1554,12 @@ index f3be25569..bfb5e1fee 100644
 -	wcd9330_jack_sync(wcd);
 -	regmap_write(wcd->regmap, TOMTOM_A_INTR_CLEAR2,
 -		     BIT(TOMTOM_IRQ_MBHC_JACK_SWITCH % 8) | status2);
-+	regmap_write(wcd->regmap, TOMTOM_A_INTR_CLEAR0, status0);
-+	regmap_write(wcd->regmap, TOMTOM_A_INTR_CLEAR2, status2);
  	regmap_update_bits(wcd->regmap, TOMTOM_A_INTR_MODE, 0x02, 0x02);
 -	wcd9330_enable_mclk(wcd, false);
  	return IRQ_HANDLED;
  }
  
-@@ -1325,7 +1365,7 @@ static int wcd9330_mbhc_start(struct wcd9330_codec *wcd)
+@@ -1325,7 +1389,7 @@ static int wcd9330_mbhc_start(struct wcd9330_codec *wcd)
  	wcd9330_mbhc_gnd(wcd, true);
  	wcd9330_insert_detect_setup(wcd, true);
  	/* 3.10 irq_init masks every bit, then request_irq unmasks JACK_SWITCH */
@@ -1463,7 +1568,7 @@ index f3be25569..bfb5e1fee 100644
  	regmap_write(wcd->regmap, TOMTOM_A_INTR_MASK1, 0xff);
  	regmap_write(wcd->regmap, TOMTOM_A_INTR_MASK2, 0xff);
  	regmap_write(wcd->regmap, TOMTOM_A_INTR_MASK3, 0xff);
-@@ -1347,25 +1387,211 @@ static int wcd9330_set_jack(struct snd_soc_component *component,
+@@ -1347,25 +1411,211 @@ static int wcd9330_set_jack(struct snd_soc_component *component,
  	return wcd9330_mbhc_start(wcd);
  }
  
@@ -1528,8 +1633,7 @@ index f3be25569..bfb5e1fee 100644
 +	{ TOMTOM_A_BUCK_CTRL_CCL_4, 0x51 },
 +	{ TOMTOM_A_BUCK_CTRL_CCL_1, 0x5b },
 +};
- 
--	wcd9330_update_set(comp, init, ARRAY_SIZE(init));
++
 +static const struct reg_sequence wcd9330_reg_defaults_1_0[] = {
 +	{ TOMTOM_A_TX_1_GAIN, 0x02 },
 +	{ TOMTOM_A_TX_2_GAIN, 0x02 },
@@ -1589,7 +1693,8 @@ index f3be25569..bfb5e1fee 100644
 +	{ TOMTOM_A_CDC_COMP0_B5_CTL, 0x7f },
 +	{ TOMTOM_A_CDC_COMP0_B5_CTL, 0x7f },
 +};
-+
+ 
+-	wcd9330_update_set(comp, init, ARRAY_SIZE(init));
 +static const struct reg_sequence wcd9330_reg_defaults_2_0[] = {
 +	{ TOMTOM_A_CDC_MAD_MAIN_CTL_2, 0x32 },
 +	{ TOMTOM_A_RCO_CTRL, 0x10 },
@@ -1693,7 +1798,7 @@ index f3be25569..bfb5e1fee 100644
  }
  
  /*
-@@ -1541,6 +1767,53 @@ int wcd9330_afe_set_config(struct snd_soc_component *comp, struct device *afe_de
+@@ -1541,6 +1791,53 @@ int wcd9330_afe_set_config(struct snd_soc_component *comp, struct device *afe_de
  }
  EXPORT_SYMBOL_GPL(wcd9330_afe_set_config);
  
@@ -1747,7 +1852,7 @@ index f3be25569..bfb5e1fee 100644
  static int wcd9330_codec_probe(struct snd_soc_component *component)
  {
  	struct wcd9330_codec *wcd = snd_soc_component_get_drvdata(component);
-@@ -1560,9 +1833,10 @@ static int wcd9330_codec_probe(struct snd_soc_component *component)
+@@ -1560,9 +1857,10 @@ static int wcd9330_codec_probe(struct snd_soc_component *component)
  	if (ret)
  		return ret;
  
@@ -1761,7 +1866,7 @@ index f3be25569..bfb5e1fee 100644
  
  	/* 3.10 irq_init: all sources masked until set_jack unmasks JACK_SWITCH */
  	regmap_write(wcd->regmap, TOMTOM_A_INTR_MASK0, 0xff);
-@@ -1574,9 +1848,21 @@ static int wcd9330_codec_probe(struct snd_soc_component *component)
+@@ -1574,9 +1872,21 @@ static int wcd9330_codec_probe(struct snd_soc_component *component)
  	return 0;
  }
  
@@ -1784,7 +1889,15 @@ index f3be25569..bfb5e1fee 100644
  	.controls = wcd9330_snd_controls,
  	.num_controls = ARRAY_SIZE(wcd9330_snd_controls),
  	.dapm_widgets = wcd9330_dapm_widgets,
-@@ -1673,6 +1959,11 @@ static int wcd9330_bring_up(struct wcd9330_codec *wcd)
+@@ -1650,7 +1960,6 @@ static int wcd9330_bring_up(struct wcd9330_codec *wcd)
+ 	if (wr)
+ 		dev_err(wcd->dev, "WCD9330 bring_up slim write %d\n", wr);
+ 
+-	/* 3.10 wcd9xxx_slim_read_device: up to 3 tries, 5 ms apart */
+ 	for (tries = 0; tries < 3; tries++) {
+ 		ret = regmap_read(wcd->regmap, TOMTOM_A_CHIP_ID_BYTE_0, &b0);
+ 		ret |= regmap_read(wcd->regmap, TOMTOM_A_CHIP_ID_BYTE_1, &b1);
+@@ -1673,6 +1982,11 @@ static int wcd9330_bring_up(struct wcd9330_codec *wcd)
  			major, TOMTOM_MAJOR);
  		return -ENODEV;
  	}
@@ -1796,7 +1909,7 @@ index f3be25569..bfb5e1fee 100644
  	return 0;
  }
  
-@@ -1687,6 +1978,9 @@ static int wcd9330_slim_probe(struct slim_device *sdev)
+@@ -1687,6 +2001,9 @@ static int wcd9330_slim_probe(struct slim_device *sdev)
  		return -ENOMEM;
  
  	wcd->dev = dev;
@@ -1806,7 +1919,7 @@ index f3be25569..bfb5e1fee 100644
  	dev_set_drvdata(dev, wcd);
  
  	ret = wcd9330_parse_dt(wcd);
-@@ -1696,58 +1990,133 @@ static int wcd9330_slim_probe(struct slim_device *sdev)
+@@ -1696,58 +2013,133 @@ static int wcd9330_slim_probe(struct slim_device *sdev)
  	return wcd9330_power_on_reset(wcd);
  }
  
@@ -1895,22 +2008,22 @@ index f3be25569..bfb5e1fee 100644
  		if (ret)
  			return dev_err_probe(dev, ret, "cdc-int\n");
 +		wcd->irq_requested = true;
- 	}
- 
--	return devm_snd_soc_register_component(dev, &wcd9330_component_drv,
--					       wcd9330_dai,
--					       ARRAY_SIZE(wcd9330_dai));
++	}
++
 +	ret = snd_soc_register_component(dev, &wcd9330_component_drv,
 +					 wcd9330_dai, ARRAY_SIZE(wcd9330_dai));
 +	if (ret) {
 +		if (wcd->irq_requested)
 +			disable_irq(wcd->irq);
 +		return ret;
-+	}
+ 	}
 +	wcd->registered = true;
 +	return 0;
 +}
-+
+ 
+-	return devm_snd_soc_register_component(dev, &wcd9330_component_drv,
+-					       wcd9330_dai,
+-					       ARRAY_SIZE(wcd9330_dai));
 +static void wcd9330_slim_down(struct wcd9330_codec *wcd)
 +{
 +	if (!wcd->registered)
@@ -1919,8 +2032,8 @@ index f3be25569..bfb5e1fee 100644
 +		disable_irq(wcd->irq);
 +	snd_soc_unregister_component(wcd->dev);
 +	wcd->registered = false;
-+}
-+
+ }
+ 
 +static int wcd9330_slim_status(struct slim_device *sdev,
 +			       enum slim_device_status status)
 +{
@@ -1936,8 +2049,8 @@ index f3be25569..bfb5e1fee 100644
 +		break;
 +	}
 +	return 0;
- }
- 
++}
++
 +static void wcd9330_slim_remove(struct slim_device *sdev)
 +{
 +	struct wcd9330_codec *wcd = dev_get_drvdata(&sdev->dev);
@@ -1971,7 +2084,7 @@ index f3be25569..bfb5e1fee 100644
  static const struct slim_device_id wcd9330_slim_id[] = {
  	{ SLIM_MANF_ID_QCOM, SLIM_PROD_CODE_WCD9330, 0x1, 0x0 },
  	{ }
-@@ -1757,8 +2126,10 @@ MODULE_DEVICE_TABLE(slim, wcd9330_slim_id);
+@@ -1757,8 +2149,10 @@ MODULE_DEVICE_TABLE(slim, wcd9330_slim_id);
  static struct slim_driver wcd9330_slim_driver = {
  	.driver = {
  		.name = "wcd9330-slim",
