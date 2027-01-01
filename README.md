@@ -494,6 +494,11 @@ Change these options:
 ./scripts/config --file ../build/.config --enable SPMI_PMIC_CLKDIV
 ./scripts/config --file ../build/.config --module QCOM_Q6V5_PAS
 ./scripts/config --file ../build/.config --enable SND_SOC_BT_SCO
+./scripts/config --file ../build/.config --set-str LOCALVERSION "-lumia" --enable IPV6_MULTIPLE_TABLES
+./scripts/config --file ../build/.config --module USB_RTL8152 --module USB_LAN78XX --module USB_NET_SMSC95XX --module USB_NET_RNDIS_HOST
+./scripts/config --file ../build/.config --module RTL8XXXU --enable RTL8XXXU_UNTESTED --module RTW88 --module RTW88_8822BU --module RTW88_8822CU --module RTW88_8723DU --module RTW88_8821CU --module RTW88_8821AU --module RTW88_8812AU --module RTW88_8814AU
+./scripts/config --file ../build/.config --module RTW89 --module RTW89_8851BU --module RTW89_8852AU --module RTW89_8852BU --module RTW89_8852CU --module MT7601U --module MT76x0U --module MT76x2U --module MT7663U --module MT7921U --module MT7925U
+./scripts/config --file ../build/.config --module RT2X00 --module RT2800USB --module ATH9K_HTC --module CARL9170
 make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 ```
 
@@ -509,15 +514,18 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 - **PMIC clock divider** (`SPMI_PMIC_CLKDIV` = `y`, needs patch 0701): the USB controller and the UC120 take the PM8994 clock DIV_CLK3 through this driver. As a module it loads too late: USB waits for the clock and is missing until the root filesystem is mounted.
 - **Bluetooth voice** (`SND_SOC_BT_SCO` = `y`, needs patch 0803): stands for the Bluetooth chip at the end of the voice interface of the sound card ([12.7](#127-bluetooth)).
 - **ADSP loader as a module** (`QCOM_Q6V5_PAS` = `m`): built in, it asks for `qcadsp8994.mbn` before the root filesystem is mounted, fails (`-2`) and does not try again. As a module, udev loads it later ([12.13](#1213-audio)).
+- **Name of the kernel** (`LOCALVERSION`): becomes part of the release and of the directory in `/lib/modules`. Change it whenever you change the configuration but not the source: the release is otherwise the same as before, and the new modules overwrite those of the last working kernel ([8.6](#86-update-the-kernel-on-a-running-phone)).
+- **IPv6 rules** (`IPV6_MULTIPLE_TABLES`): `clatd` needs them for IPv4 over mobile data ([12.14](#1214-modem)).
+- **USB network adapters**: drivers for common Ethernet and Wi-Fi adapters, and for USB tethering, as modules; they load when an adapter is plugged in. ⚠️ Not tested with an adapter yet. Most Wi-Fi adapters also need a firmware package of Debian (`firmware-realtek`, `firmware-mediatek`, `firmware-misc-nonfree`).
 - **Legacy USB gadgets** (`USB_ETH`, `USB_MASS_STORAGE`, `USB_G_SERIAL`, `USB_G_ACM_MS`): built in, they take the USB controller at boot (the PC sees an "RNDIS/Ethernet Gadget"), and the configfs gadget of [10.5](#105-usb-networking-ncm-gadget-needs-the-usb-patches-01xx) cannot bind. Configfs functions (NCM, ACM, mass storage, …) stay available.
 
 Check:
 
 ```
-grep -E "CONFIG_SPMI_PMIC_CLKDIV=|CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_BT=|CONFIG_BT_HCIUART=|CONFIG_BT_RFCOMM=|CONFIG_BT_BNEP=|CONFIG_UHID=|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER|CONFIG_MODULE_COMPRESS_(GZIP|XZ)|CONFIG_DEVFREQ_THERMAL|CONFIG_EVENT_TRACING=|CONFIG_FUNCTION_TRACER=|CONFIG_INV_ICM20628|CONFIG_INV_MPU6050_SPI|CONFIG_QCOM_Q6V5_PAS=|CONFIG_SND_SOC_BT_SCO=" ../build/.config
+grep -E "CONFIG_SPMI_PMIC_CLKDIV=|CONFIG_QCOM_CLK_CPU_MSM8994|CONFIG_CPUFREQ_DT=|CONFIG_USB_ETH=|CONFIG_USB_MASS_STORAGE|CONFIG_USB_G_SERIAL|CONFIG_USB_G_ACM_MS|CONFIG_USB_CONFIGFS_NCM|CONFIG_NR_CPUS=|CONFIG_ATH10K_PCI|CONFIG_CFG80211=|CONFIG_MAC80211=|CONFIG_BT=|CONFIG_BT_HCIUART=|CONFIG_BT_RFCOMM=|CONFIG_BT_BNEP=|CONFIG_UHID=|CONFIG_DRM_MSM=|CONFIG_FW_LOADER_USER_HELPER|CONFIG_MODULE_COMPRESS_(GZIP|XZ)|CONFIG_DEVFREQ_THERMAL|CONFIG_EVENT_TRACING=|CONFIG_FUNCTION_TRACER=|CONFIG_INV_ICM20628|CONFIG_INV_MPU6050_SPI|CONFIG_QCOM_Q6V5_PAS=|CONFIG_SND_SOC_BT_SCO=|CONFIG_LOCALVERSION=|CONFIG_IPV6_MULTIPLE_TABLES|CONFIG_USB_RTL8152|CONFIG_MT7921U" ../build/.config
 ```
 
-Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM`, `SPMI_PMIC_CLKDIV` and `SND_SOC_BT_SCO`, `=m` for `ATH10K_PCI`, `CFG80211`, `MAC80211`, `BT`, `BT_HCIUART`, `BT_RFCOMM`, `BT_BNEP`, `UHID` and `DRM_MSM`, `CONFIG_NR_CPUS=8`, `=y` for `MODULE_COMPRESS_XZ`, `DEVFREQ_THERMAL` and `EVENT_TRACING`, `is not set` for `MODULE_COMPRESS_GZIP` and `FUNCTION_TRACER`, `=m` for `INV_ICM20628` and `QCOM_Q6V5_PAS`, `is not set` for `INV_MPU6050_SPI`.
+Expected: `is not set` for the six disabled options and both `FW_LOADER_USER_HELPER` options, `=y` for `USB_CONFIGFS_NCM`, `SPMI_PMIC_CLKDIV` and `SND_SOC_BT_SCO`, `=m` for `ATH10K_PCI`, `CFG80211`, `MAC80211`, `BT`, `BT_HCIUART`, `BT_RFCOMM`, `BT_BNEP`, `UHID` and `DRM_MSM`, `CONFIG_NR_CPUS=8`, `=y` for `MODULE_COMPRESS_XZ`, `DEVFREQ_THERMAL` and `EVENT_TRACING`, `is not set` for `MODULE_COMPRESS_GZIP` and `FUNCTION_TRACER`, `=m` for `INV_ICM20628` and `QCOM_Q6V5_PAS`, `is not set` for `INV_MPU6050_SPI`, `"-lumia"` for `LOCALVERSION`, `=y` for `IPV6_MULTIPLE_TABLES`, `=m` for `USB_RTL8152` and `MT7921U`.
 
 ### 8.5 Build
 
@@ -1570,7 +1578,7 @@ sudo journalctl -b -u lumia-apn -o cat
 sudo nmcli connection up mobile
 ```
 
-Mobile data is off after a start. `sudo nmcli connection modify mobile connection.autoconnect yes` switches it on for good. Wi-Fi stays the preferred way out while it is connected.
+The service only looks at the modem of the phone, not at USB sticks. Mobile data is off after a start. `sudo nmcli connection modify mobile connection.autoconnect yes` switches it on for good. Wi-Fi stays the preferred way out while it is connected.
 
 `lumia-apn` overwrites the access data in `mobile`. For an operator that is not in the table, or for other access data, make a connection of your own with another name.
 
@@ -1579,9 +1587,29 @@ Two things to know when doing that by hand:
 - LTE needs the access point twice: for the data, and already for the registration (`gsm.initial-eps-bearer-apn`). This modem has none stored for the registration. Without it the phone registers, but every connection fails (`apn-mismatch`).
 - `gsm.initial-eps-bearer-noauth` is on by default and has to be `no` when there is a user and a password, and the methods that the modem does not know have to be refused (`gsm.initial-eps-bearer-refuse-eap`, `-mschap`, `-mschapv2`). Otherwise ModemManager compares the settings with what the modem gives back, finds a difference and gives up; NetworkManager reports that the APN could not be selected.
 
-⚠️ Some operators give IPv6 only and translate to IPv4 in their network (Telekom Germany with `internet.v6.telekom`). Names work that way; programs that use IPv4 addresses directly need a translation on the phone as well (464XLAT), which is not set up yet.
+**IPv4 on networks that only give IPv6.** Some operators do that and translate to IPv4 in their network (Telekom Germany with `internet.v6.telekom`). Names work that way, IPv4 addresses do not. `clatd` adds the other half on the phone (464XLAT, Android has it built in): IPv4 packets go into the device `clat`, become IPv6 and leave over LTE. Needs `IPV6_MULTIPLE_TABLES` ([8.4](#84-configure)).
 
-Tested with a Telekom SIM without a PIN: the modem starts at boot and stops at shutdown, registers on LTE, and mobile data works after a start (IPv6, 7 MB/s down, 2.5 MB/s up, about 22 ms). The choice of the access point was tested for the other operators of the table with a simulated SIM only. Not yet: SMS, calls, GPS, a SIM with a PIN, suspend with the modem running, the second SIM of the RM-1116.
+```
+sudo apt install clatd libjson-perl
+sudo systemctl disable --now tayga.service
+printf 'clat-v6-addr=derived\nv4-conncheck-enable=no\nv4-defaultroute-metric=900\n' | sudo tee -a /etc/clatd.conf
+sudo mkdir -p /etc/systemd/system/clatd.service.d
+printf '[Service]\nExecStartPre=-/usr/sbin/ip link delete clat\nRestart=on-failure\nRestartSec=5\n' | sudo tee /etc/systemd/system/clatd.service.d/lumia.conf
+sudo systemctl daemon-reload
+sudo systemctl enable clatd.service
+sudo systemctl restart clatd.service
+```
+
+- `libjson-perl`: `clatd` needs it, but the package of Debian trixie (2.1.0-2+deb13u1) does not pull it in; without it `clatd` stops with `Can't locate JSON.pm`.
+- `tayga.service` is for the other end of the translation. `clatd` starts `tayga` by itself.
+- `clat-v6-addr=derived`: an address of its own from the network of the connection. The default shares the address of the phone and needs `NF_CONNTRACK_MARK`, which this kernel does not have.
+- `v4-conncheck-enable=no`: by default `clatd` does nothing when there is a default route for IPv4, and the one over `usb0` ([10.5](#105-usb-networking-ncm-gadget-needs-the-usb-patches-01xx)) is there even when the PC does not share its connection.
+- `v4-defaultroute-metric=900`: the way with the lowest number is used. USB Ethernet 100, Wi-Fi 600, LTE 900, USB cable to the PC 1024. With mobile data on and no Wi-Fi, LTE is used even with the cable plugged in.
+- `ExecStartPre`: when `clatd` is stopped while it starts, `clat` stays behind and the next start fails.
+
+NetworkManager restarts `clatd` whenever a connection comes or goes. Without a translation in the network it ends by itself (`No PLAT prefix could be discovered`).
+
+Tested with a Telekom SIM without a PIN: the modem starts at boot and stops at shutdown, registers on LTE, and mobile data works after a start: IPv6, and IPv4 through `clatd` with Wi-Fi off (8.8 MB/s down, 18 ms, no loss), then back to Wi-Fi. Upload 2.5 MB/s (IPv6). The choice of the access point was tested for the other operators of the table with a simulated SIM only. Not yet: LTE with the USB cable plugged in, SMS, calls, GPS, a SIM with a PIN, suspend with the modem running, the second SIM of the RM-1116.
 
 ## 13. Debugging without a keyboard
 
@@ -1669,7 +1697,7 @@ Both are back to normal after a reboot.
 | Touchscreen (Synaptics S3708, RMI4) | ✅ Works without changes ([12.8](#128-touchscreen)): reported range matches the panel (0-1439 x 0-2559), origin at the top left, multi-touch (separate slots per finger). Not yet tested in a graphical session. |
 | Sensors | ✅ IMU (accelerometer, gyroscope, temperature) with patch 0601, magnetometer (with mount matrix, 0601) and barometer, see [12.11](#1211-sensors). Axes checked on the phone. Not yet: buffered/interrupt-driven IMU readings, a test with `iio-sensor-proxy` (screen rotation), compass calibration. Proximity and ambient light sensor not looked at yet. |
 | Audio | ✅ Loudspeaker with patches 0801 and 0802 ([12.13](#1213-audio)): music and speech, clean up to the 15 dB gain of Windows, with a compressor to protect the speaker. ✅ Headphones with patch 0803: music plays, the jack is detected. ✅ Earpiece, all four microphones, headset microphone and its detection with patch 0803. ✅ Switching between loudspeaker and headphones by itself with PipeWire and `ucm2/`. ✅ Bluetooth headphones, voice and microphone of a Bluetooth headset ([12.7](#127-bluetooth)). ⚠️ Phone calls are not set up yet. |
-| Modem | ✅ With patch 0901 and `modem/` ([12.14](#1214-modem)): starts and stops, SIM, registered on LTE, ModemManager. Mobile data with patch 0902, the patched ModemManager and `lumia-apn`, which picks the access point for the SIM. ⚠️ IPv4 addresses are not reachable with operators that give IPv6 only. ⚠️ SMS and a SIM with a PIN are not tested. ⚠️ When the modem stops, the log shows `ipa_cmd_pipeline_clear_wait time out` and stopping takes a second longer; the modem still stops and starts again. Cause open. Not yet: calls, GPS. |
+| Modem | ✅ With patch 0901 and `modem/` ([12.14](#1214-modem)): starts and stops, SIM, registered on LTE, ModemManager. Mobile data with patch 0902, the patched ModemManager and `lumia-apn`, which picks the access point for the SIM. IPv4 on networks with IPv6 only through `clatd`. ⚠️ SMS and a SIM with a PIN are not tested. ⚠️ When the modem stops, the log shows `ipa_cmd_pipeline_clear_wait time out` and stopping takes a second longer; the modem still stops and starts again. Cause open. Not yet: calls, GPS. |
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
 | Temperature sensors | ✅ `/sys/class/thermal`: one sensor per CPU core (`cpu0-thermal` … `cpu7-thermal`), GPU, eMMC, PMIC, battery and others. `pa-therm1` and `quiet-therm` read -40 °C (not connected). |
 | Battery (fuel gauge) | ✅ `/sys/class/power_supply/battery`: capacity, `charge_now`, voltage, current, temperature, with the BV-T4D 3340 mAh profile (`microsoft_bvt4d_3340mah`). **Empty battery:** as in Windows, the phone shuts down by itself at 1 % when no charger is connected, and also at 3.2 V in case the percentage is wrong (patch 0502). Tested: at 1 % (3.31 V under load) it shut down cleanly. Microsoft's UEFI starts an operating system only from 7 %, so charge it first. Current is negative while discharging (about -0.6 A at idle with display and Wi-Fi on). The profile is byte for byte the one Microsoft stores on the phone (`PLAT` partition, `PROVISION/BATTERY.PROVISION`). Patch 0502 measures the real capacity while charging from at most 15 % up to full without interruption; the result is `charge_full`, and `sudo dmesg \| grep "capacity"` shows the measured value. One charge moves `charge_full` by at most +0.5 % or -10 %, so an aged battery needs several. Tested with one complete charge: the measurement starts, ends with status `Full` and the new value is stored. The measured value was not checked against an external meter; it depends on the individual battery and its age. `charge_now` uses the learned value; the percentage comes from the gauge and is not corrected by it. |
@@ -1711,6 +1739,7 @@ The list comes from the device trees of this kernel and of the [Android port](ht
 | Charging by cable | SMBCHG, UC120 | ✅ | limits for a cold battery, days on the charger | [12.12](#1212-usb-c-uc120) |
 | Wireless charging (Qi) | | ❌ | | |
 | USB to the PC, USB stick, keyboard | UC120 | ✅ | hubs, SuperSpeed | [12.12](#1212-usb-c-uc120) |
+| USB adapters for Ethernet and Wi-Fi | | 🟡 | not tested with an adapter | [8.4](#84-configure) |
 | Video out over USB-C | ANX7816 | ❌ | | |
 | Battery authentication (BIF) | PMI8994 | ❌ | Windows checks that the battery is genuine; not needed for charging | |
 | **Audio** | | | | |
@@ -1722,7 +1751,7 @@ The list comes from the device trees of this kernel and of the [Android port](ht
 | Wi-Fi | QCA6174 | ✅ | power saving | [12.5](#125-wi-fi) |
 | Bluetooth, with audio | QCA6174 | ✅ | | [12.7](#127-bluetooth) |
 | Modem: SIM, LTE registration | MSM8994 | ✅ | SIM with a PIN | [12.14](#1214-modem) |
-| Mobile data | IPA v2.0 | ✅ | IPv4 with operators that give IPv6 only | [12.14](#1214-modem) |
+| Mobile data | IPA v2.0 | ✅ | switched on by hand, other operators | [12.14](#1214-modem) |
 | SMS | | 🟡 | not tested | |
 | Calls | | ❌ | | |
 | GPS | | ❌ | | |

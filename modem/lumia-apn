@@ -16,8 +16,9 @@ of Android (TelephonyProvider and DataProfileManager):
 Not taken over: entries found only through Android's own carrier numbers.
 
 ModemManager tells when a SIM is there, so a changed SIM needs no restart. The
-connection is bound to the operator: with another SIM NetworkManager does not
-use it until the new values are in. Nothing that identifies the SIM is printed.
+connection is bound to the modem of the phone and to the operator: with another
+SIM NetworkManager does not use it until the new values are in. Nothing that
+identifies the SIM is printed.
 """
 import os
 import subprocess
@@ -29,6 +30,8 @@ from gi.repository import Gio, GLib
 CONNECTION = "mobile"
 TABLE = "/usr/local/share/lumia-modem/apns-conf.xml"
 MM = "org.freedesktop.ModemManager1"
+# The modem of the phone, others (USB sticks) are left alone
+DEVICE = "qcom-soc"
 # The marks of the SIM are read one after the other
 SETTLE_MS = 2000
 # Android's number for LTE in bearer_bitmask
@@ -109,6 +112,7 @@ def settings_for(sim, table):
     protocol = data.get("protocol", "IP").upper()
     eps = "gsm.initial-eps-bearer-"
     return {
+        "connection.interface-name": sim["port"],
         "gsm.sim-operator-id": sim["operator"],
         "gsm.apn": data.get("apn", ""),
         "gsm.username": data.get("user", ""),
@@ -138,7 +142,7 @@ def apply(settings):
                   "connection", "show", "id", CONNECTION)
     if shown.returncode == 10:
         done = nmcli("connection", "add", "type", "gsm", "con-name", CONNECTION,
-                     "ifname", "*", "connection.autoconnect", "no", *words)
+                     "ifname", settings["connection.interface-name"], "connection.autoconnect", "no", *words)
     elif shown.returncode:
         done = shown
     elif shown.stdout.split("\n")[:len(settings)] == list(settings.values()):
@@ -175,17 +179,20 @@ class Service:
 
         for obj in self.objects.get_objects():
             modem = obj.get_interface(MM + ".Modem")
-            path = modem and get(modem, "Sim", "/")
-            # A SIM object is not under the object manager
-            if not path or path == "/":
+            if modem is None or get(modem, "Device", "") != DEVICE:
                 continue
+            port, path = get(modem, "PrimaryPort", ""), get(modem, "Sim", "/")
+            if not port or path == "/":
+                continue
+            # A SIM object is not under the object manager
             proxy = Gio.DBusProxy.new_for_bus_sync(
                 Gio.BusType.SYSTEM, Gio.DBusProxyFlags.DO_NOT_AUTO_START, None,
                 MM, path, MM + ".Sim", None)
             operator = get(proxy, "OperatorIdentifier", "")
             # empty until the PIN is there
             if operator:
-                return {"operator": operator,
+                return {"port": port,
+                        "operator": operator,
                         "spn": get(proxy, "OperatorName", ""),
                         "imsi": get(proxy, "Imsi", ""),
                         "iccid": get(proxy, "SimIdentifier", ""),
