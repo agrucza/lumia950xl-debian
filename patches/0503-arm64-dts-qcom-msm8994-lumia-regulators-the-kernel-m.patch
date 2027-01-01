@@ -50,7 +50,7 @@ and the ACPI tables of the phone have no such chip.
  3 files changed, 7 insertions(+), 12 deletions(-)
 
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
-index 69883c97e..2c427f879 100644
+index e4a42d469..7107a0035 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
 +++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
 @@ -101,6 +101,9 @@ codec {
@@ -62,12 +62,12 @@ index 69883c97e..2c427f879 100644
 +
  &pmi8994_smbchg {
  	monitored-battery = <&battery>;
- };
+ 	/*
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
-index 807f91f00..7ecda2f38 100644
+index 608fc2540..0ea9a4049 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
 +++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
-@@ -1080,7 +1080,6 @@ vreg_l2a_1p25: l2 {
+@@ -1069,7 +1069,6 @@ vreg_l2a_1p25: l2 {
  		vreg_l3a_1p2: l3 {
  			regulator-min-microvolt = <1200000>;
  			regulator-max-microvolt = <1200000>;
@@ -75,7 +75,7 @@ index 807f91f00..7ecda2f38 100644
  			regulator-allow-set-load;
  			regulator-system-load = <80000>;
  		};
-@@ -1122,7 +1121,6 @@ vreg_l10a_1p8: l10 {
+@@ -1111,7 +1110,6 @@ vreg_l10a_1p8: l10 {
  		vreg_l11a_1p2: l11 {
  			regulator-min-microvolt = <1200000>;
  			regulator-max-microvolt = <1200000>;
@@ -83,7 +83,7 @@ index 807f91f00..7ecda2f38 100644
  			regulator-allow-set-load;
  			regulator-system-load = <35000>;
  		};
-@@ -1138,9 +1136,7 @@ vreg_l12a_1p8: l12 {
+@@ -1127,9 +1125,7 @@ vreg_l12a_1p8: l12 {
  		vreg_l13a_2p95: l13 {
  			regulator-min-microvolt = <1850000>;
  			regulator-max-microvolt = <2950000>;
@@ -93,7 +93,7 @@ index 807f91f00..7ecda2f38 100644
  		};
  
  		vreg_l14a_1p8: l14 {
-@@ -1164,7 +1160,6 @@ vreg_l16a_2p7: l16 {
+@@ -1153,7 +1149,6 @@ vreg_l16a_2p7: l16 {
  		vreg_l17a_2p7: l17 {
  			regulator-min-microvolt = <2800000>;
  			regulator-max-microvolt = <2800000>;
@@ -101,7 +101,7 @@ index 807f91f00..7ecda2f38 100644
  			regulator-allow-set-load;
  			regulator-system-load = <300000>;
  		};
-@@ -1172,7 +1167,6 @@ vreg_l17a_2p7: l17 {
+@@ -1161,7 +1156,6 @@ vreg_l17a_2p7: l17 {
  		vreg_l18a_2p85: l18 {
  			regulator-min-microvolt = <2850000>;
  			regulator-max-microvolt = <2850000>;
@@ -109,7 +109,7 @@ index 807f91f00..7ecda2f38 100644
  			regulator-allow-set-load;
  			regulator-system-load = <600000>;
  		};
-@@ -1197,15 +1191,12 @@ vreg_l20a_2p95: l20 {
+@@ -1186,15 +1180,12 @@ vreg_l20a_2p95: l20 {
  		vreg_l21a_2p95: l21 {
  			regulator-min-microvolt = <2950000>;
  			regulator-max-microvolt = <2950000>;
@@ -125,7 +125,7 @@ index 807f91f00..7ecda2f38 100644
  			regulator-allow-set-load;
  			regulator-system-load = <150000>;
  		};
-@@ -1213,7 +1204,6 @@ vreg_l22a_3p0: l22 {
+@@ -1202,7 +1193,6 @@ vreg_l22a_3p0: l22 {
  		vreg_l23a_2p8: l23 {
  			regulator-min-microvolt = <2850000>;
  			regulator-max-microvolt = <2850000>;
@@ -133,7 +133,7 @@ index 807f91f00..7ecda2f38 100644
  			regulator-allow-set-load;
  			regulator-system-load = <80000>;
  		};
-@@ -1231,7 +1221,6 @@ vreg_l24a_3p075: l24 {
+@@ -1220,7 +1210,6 @@ vreg_l24a_3p075: l24 {
  		vreg_l25a_1p1: l25 {
  			regulator-min-microvolt = <1150000>;
  			regulator-max-microvolt = <1150000>;
@@ -141,7 +141,7 @@ index 807f91f00..7ecda2f38 100644
  			regulator-allow-set-load;
  			regulator-system-load = <80000>;
  		};
-@@ -1260,7 +1249,6 @@ vreg_l28a_1p0: l28 {
+@@ -1249,7 +1238,6 @@ vreg_l28a_1p0: l28 {
  		vreg_l29a_2p8: l29 {
  			regulator-min-microvolt = <2850000>;
  			regulator-max-microvolt = <2850000>;

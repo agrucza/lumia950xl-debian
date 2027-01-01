@@ -1,7 +1,10 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: agrucza <a.grucza@gmx.net>
-Date: Mon, 28 Dec 2026 18:57:51 +0000
-Subject: [PATCH] usb: typec: uc120: clock, SPI framing, readback and autoload
+Date: Tue, 29 Dec 2026 21:17:58 +0000
+Subject: [PATCH] usb: typec: uc120: Lumia 950 XL: USB-C charging and host mode
+
+usb: typec: uc120: clock, SPI framing, readback and autoload
+------------------------------------------------------------
 
 Clock: the PHY logic runs from PM8994 DIV_CLK3. Windows switches it on
 in the D0 state of the SPI bus (PEP \_SB.SP10: PMICDIVCLK
@@ -72,11 +75,368 @@ Log every attach and detach.
 Autoload: an SPI device reports the modalias "spi:uc120", and the
 driver had only an OF table, so udev never loaded the module. Add an
 spi_device_id table.
----
- drivers/usb/typec/Kconfig |    1 +
- drivers/usb/typec/uc120.c | 1721 ++++++++++++++++++++++++++++++++-----
- 2 files changed, 1524 insertions(+), 198 deletions(-)
 
+arm64: dts: qcom: lumia-octagon: UC120 SPI pins, GPIO chip select, clock
+------------------------------------------------------------------------
+
+The UC120 sits on BLSP2 QUP4 with MOSI gpio53, MISO gpio54, CS gpio55
+and SCLK gpio56 (Lumia950XLPkg Platform.8994.json and
+LiCE40SpiConfigDxe, which uploads the FPGA bitstream over these pins).
+The SoC default state muxes only gpio53-55 and claims gpio67 as a
+second chip select, so the PHY never saw a clock. Ankit found the
+missing clock pin on the Lumia 950 (linux-talkman). Give the controller
+its own states with the clock pin.
+
+Through the QUP's own chip select the PHY still never answered, while
+the same transfers bit-banged on the four GPIOs returned the written
+register value. Drive the chip select as a GPIO (cs-gpios).
+
+Drive strength and pulls follow Windows (PEP, \_SB.SP10): 2 mA, only
+MISO pulled down.
+
+Run the bus at 4.8 MHz. Windows asks for 5 MHz (ACPI, \_SB.LICE), but the
+clock driver rounds up to 9.6 MHz, half the PHY's 19.2 MHz logic clock and
+twice the specified rate. On one boot every read then returned 0x00 until
+the controller was bound again. Qualcomm's own SPI driver rounds down.
+
+Also give the PHY its logic clock, PM8994 DIV_CLK3, which Windows
+enables for the SPI bus (\_SB.SP10) and the USB role switch (\_SB.URS0).
+RPM only switches it on; its divider lives in the PM8994 (0x5d00) and
+nothing set it, so the rate depended on what an earlier boot had left
+there. The Windows PEP requests divider 1. Describe the divider with the
+RPM vote as its parent, assign 19.2 MHz and let the USB controller and
+the UC120 both use it, so that neither turns the output off while the
+other needs it.
+
+Host mode: the 5 V boost of the PMI8994 supplies VCONN and, through
+PMI8994 GPIO 5 (TYPEC_VBUS_EN), VBUS. Windows waits 100 ms after each of
+them. Let the UC120 select the role of the USB controller and give the
+USB2 PHY the tuning value Windows writes in host mode.
+
+Needs SPMI_PMIC_CLKDIV=y, because the USB controller probes before
+modules are available, and the clk-spmi-pmic-div change that allows
+naming the outputs.
+
+clk: qcom: spmi-pmic-div: allow naming the outputs
+--------------------------------------------------
+
+The outputs are always registered as div_clk1, div_clk2, ... On MSM8994
+the RPM clock driver already registers div_clk1..3 for the same PMIC
+outputs (on/off votes), so the clock framework rejects the second
+registration and the divider cannot be configured at all.
+
+Take the names from clock-output-names when present and keep the old
+names as the default.
+
+regulator: qcom_smd: add the PMI8994 5 V boost
+----------------------------------------------
+
+The boost converter of the PMI8994 (RPM resource "bstb") supplies VBUS and
+VCONN for USB devices. It always gives 5 V while it is on, so it can only
+be switched.
+---
+ .../bindings/clock/qcom,spmi-clkdiv.yaml      |    7 +
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  |  134 +-
+ drivers/clk/qcom/clk-spmi-pmic-div.c          |   12 +-
+ drivers/regulator/qcom_smd-regulator.c        |    8 +
+ drivers/usb/typec/Kconfig                     |    1 +
+ drivers/usb/typec/uc120.c                     | 1721 +++++++++++++++--
+ include/linux/soc/qcom/smd-rpm.h              |    1 +
+ 7 files changed, 1682 insertions(+), 202 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/clock/qcom,spmi-clkdiv.yaml b/Documentation/devicetree/bindings/clock/qcom,spmi-clkdiv.yaml
+index 16c95ad6c..fc8613e56 100644
+--- a/Documentation/devicetree/bindings/clock/qcom,spmi-clkdiv.yaml
++++ b/Documentation/devicetree/bindings/clock/qcom,spmi-clkdiv.yaml
+@@ -33,6 +33,13 @@ properties:
+   "#clock-cells":
+     const: 1
+ 
++  clock-output-names:
++    description:
++      Names of the divider outputs, one per CLKDIV peripheral. Defaults to
++      div_clk1, div_clk2, ... when absent.
++    minItems: 1
++    maxItems: 8
++
+   qcom,num-clkdivs:
+     $ref: /schemas/types.yaml#/definitions/uint32
+     description: Number of CLKDIV peripherals.
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+index 570eb379a..7ca89039b 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+@@ -99,6 +99,21 @@ wcn_pmu: power-sequencer {
+ 	 * 3.10 bt_vreg / wlan_vreg share PM8994 GPIO 9
+ 	 * (WLAN_LDO_3V_CTRL). QCA6174 chip enable is TLMM 113.
+ 	 */
++	/*
++	 * Switches the 5 V boost of the PMI8994 to the USB-C connector.
++	 * Windows waits 100 ms after each of the two.
++	 */
++	typec_vbus: typec-vbus {
++		compatible = "regulator-fixed";
++		regulator-name = "typec-vbus";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++		gpio = <&pmi8994_gpios 5 GPIO_ACTIVE_HIGH>;
++		enable-active-high;
++		vin-supply = <&pmi8994_boost>;
++		startup-delay-us = <100000>;
++	};
++
+ 	wlan_vreg: wlan-vreg {
+ 		compatible = "regulator-fixed";
+ 		regulator-name = "wlan-vreg";
+@@ -681,6 +696,22 @@ vreg_lpddr_1p1: fan53526a@6c {
+ &blsp2_spi4 {
+ 	status = "okay";
+ 
++	/*
++	 * UC120 wiring (Lumia950XLPkg Platform.8994.json, LiCE40SpiConfigDxe):
++	 * MOSI gpio53, MISO gpio54, CS gpio55, SCLK gpio56. The SoC default
++	 * state muxes only gpio53-55 (and claims gpio67 as a second CS), so
++	 * the PHY got no SPI clock.
++	 */
++	pinctrl-0 = <&uc120_spi_default>;
++	pinctrl-1 = <&uc120_spi_sleep>;
++
++	/*
++	 * Through the QUP's own chip select the PHY never answered, while
++	 * the same transfers bit-banged on the four GPIOs worked. Drive CS
++	 * as a GPIO.
++	 */
++	cs-gpios = <&tlmm 55 GPIO_ACTIVE_LOW>;
++
+ 	/*
+ 	 * Lattice UC120 (iCE5LP2K, ACPI MSHW1006). Do not bind
+ 	 * lattice,ice40-fpga-mgr (holds CRESET_B) or ice40-hcd.
+@@ -688,13 +719,21 @@ &blsp2_spi4 {
+ 	uc120: typec@0 {
+ 		compatible = "lattice,uc120";
+ 		reg = <0>;
+-		spi-max-frequency = <5000000>;
++		/*
++		 * Windows uses 5 MHz. The clock driver rounds up, so 5 MHz
++		 * would become 9.6 MHz; the next lower rate is 4.8 MHz.
++		 */
++		spi-max-frequency = <4800000>;
+ 		interrupt-parent = <&tlmm>;
+ 		interrupts = <95 IRQ_TYPE_EDGE_FALLING>;
++		/* PHY logic clock: Windows enables DIV_CLK3 for SP10 and URS0 */
++		clocks = <&pm8994_div_clk3 1>;
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&uc120_int_default>;
+ 		usb-psy-name = "qcom-smbchg-usb";
+ 		orientation-gpios = <&pmi8994_gpios 8 GPIO_ACTIVE_HIGH>;
++		vbus-supply = <&typec_vbus>;
++		vconn-supply = <&pmi8994_boost>;
+ 
+ 		connector {
+ 			compatible = "usb-c-connector";
+@@ -703,6 +742,12 @@ connector {
+ 			try-power-role = "sink";
+ 			data-role = "dual";
+ 			typec-power-opmode = "default";
++
++			port {
++				typec_hs_out: endpoint {
++					remote-endpoint = <&usb3_role_switch_in>;
++				};
++			};
+ 		};
+ 	};
+ };
+@@ -719,6 +764,28 @@ qca6174_bt: bluetooth {
+ 	};
+ };
+ 
++&spmi_bus {
++	pmic@0 {
++		/*
++		 * Divider and output enable of DIV_CLK3 (0x5d00). RPM only
++		 * votes for the clock, so that vote is the parent here. RPM
++		 * already uses the name div_clk3.
++		 */
++		pm8994_div_clk3: clock-controller@5d00 {
++			compatible = "qcom,spmi-clkdiv";
++			reg = <0x5d00>;
++			clocks = <&rpmcc RPM_SMD_DIV_CLK3>;
++			clock-names = "xo";
++			#clock-cells = <1>;
++			qcom,num-clkdivs = <1>;
++			clock-output-names = "pm8994_div_clk3";
++
++			/* 19.2 MHz (divider 1), as the Windows PEP requests */
++			assigned-clocks = <&pm8994_div_clk3 1>;
++			assigned-clock-rates = <19200000>;
++		};
++	};
++};
+ 
+ &pm8994_gpios {
+ 	gpio-line-names =
+@@ -940,7 +1007,7 @@ &usb3 {
+ 		 <&gcc GCC_USB30_SLEEP_CLK>,
+ 		 <&gcc GCC_USB30_MOCK_UTMI_CLK>,
+ 		 <&rpmcc RPM_SMD_LN_BB_CLK>,
+-		 <&rpmcc RPM_SMD_DIV_CLK3>;
++		 <&pm8994_div_clk3 1>;
+ 	clock-names = "core", "iface", "sleep", "mock_utmi", "xo", "div3";
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&divclk3_usb_default>;
+@@ -950,6 +1017,12 @@ &usb3 {
+ 
+ 	/* Device-mode USB2 PHY tuning; also enables the PHY init in the glue */
+ 	qcom,hsphy-init = <0x00d1d9a4>;
++	/*
++	 * Host mode: the value Windows writes for it (QcXhciFilter8994.sys, not
++	 * overridden by the ACPI tables). With the device value above, hubs fail
++	 * with -EPROTO (found on the Lumia 950 by linux-talkman).
++	 */
++	qcom,hsphy-host-init = <0x00d191a7>;
+ 
+ 	/*
+ 	 * VBUS detection comes from the charger. Without it the glue keeps
+@@ -961,6 +1034,10 @@ &usb3 {
+ };
+ 
+ &usb3_dwc3 {
++	/* The Type-C controller selects the role; a phone without cable is a device */
++	dr_mode = "otg";
++	usb-role-switch;
++	role-switch-default-mode = "peripheral";
+ 	usb-psy-name = "qcom-smbchg-usb";
+ 
+ 	/*
+@@ -969,6 +1046,12 @@ &usb3_dwc3 {
+ 	 * e.g. on a TCP retransmit). Do not advertise LPM in gadget mode.
+ 	 */
+ 	snps,usb2-gadget-lpm-disable;
++
++	port {
++		usb3_role_switch_in: endpoint {
++			remote-endpoint = <&typec_hs_out>;
++		};
++	};
+ };
+ 
+ &pmi8994_gpios {
+@@ -1307,6 +1390,11 @@ vreg_s1b_1p0: s1 {
+ 
+ 		/* S2 & S3 - VDD_GFX */
+ 
++		/* 5 V for VBUS (through typec_vbus) and VCONN */
++		pmi8994_boost: boost {
++			regulator-enable-ramp-delay = <100000>;
++		};
++
+ 		vph_pwr_bbyp: boost-bypass {
+ 			regulator-min-microvolt = <3300000>;
+ 			regulator-max-microvolt = <3300000>;
+@@ -1529,6 +1617,48 @@ hall_back_default: hall-back-default-state {
+ 		bias-disable;
+ 	};
+ 
++	/* As Windows sets them (PEP, \_SB.SP10): 2 mA, only MISO pulled down */
++	uc120_spi_default: uc120-spi-default-state {
++		spi-pins {
++			pins = "gpio53", "gpio56";
++			function = "blsp_spi10";
++			drive-strength = <2>;
++			bias-disable;
++		};
++
++		miso-pins {
++			pins = "gpio54";
++			function = "blsp_spi10";
++			drive-strength = <2>;
++			bias-pull-down;
++		};
++
++		cs-pins {
++			pins = "gpio55";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++			output-high;
++		};
++	};
++
++	uc120_spi_sleep: uc120-spi-sleep-state {
++		spi-pins {
++			pins = "gpio53", "gpio54", "gpio56";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++		};
++
++		cs-pins {
++			pins = "gpio55";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++			output-high;
++		};
++	};
++
+ 	uc120_int_default: uc120-int-default-state {
+ 		pins = "gpio95";
+ 		function = "gpio";
+diff --git a/drivers/clk/qcom/clk-spmi-pmic-div.c b/drivers/clk/qcom/clk-spmi-pmic-div.c
+index 3e2ac6745..7036816e3 100644
+--- a/drivers/clk/qcom/clk-spmi-pmic-div.c
++++ b/drivers/clk/qcom/clk-spmi-pmic-div.c
+@@ -245,13 +245,21 @@ static int spmi_pmic_clkdiv_probe(struct platform_device *pdev)
+ 	cxo_hz = clk_get_rate(cxo);
+ 	clk_put(cxo);
+ 
+-	init.name = name;
+ 	init.parent_data = &parent_data;
+ 	init.num_parents = 1;
+ 	init.ops = &clk_spmi_pmic_div_ops;
+ 
+ 	for (i = 0, clkdiv = cc->clks; i < nclks; i++) {
+-		snprintf(name, sizeof(name), "div_clk%d", i + 1);
++		/*
++		 * The default names can clash with clocks of the same name
++		 * that RPM provides for these outputs, e.g. div_clk3 on
++		 * MSM8994. Allow the device tree to name the outputs.
++		 */
++		if (of_property_read_string_index(of_node, "clock-output-names",
++						  i, &init.name)) {
++			snprintf(name, sizeof(name), "div_clk%d", i + 1);
++			init.name = name;
++		}
+ 
+ 		spin_lock_init(&clkdiv[i].lock);
+ 		clkdiv[i].base = start + i * 0x100;
+diff --git a/drivers/regulator/qcom_smd-regulator.c b/drivers/regulator/qcom_smd-regulator.c
+index 23ed594b5..48f7d8f3d 100644
+--- a/drivers/regulator/qcom_smd-regulator.c
++++ b/drivers/regulator/qcom_smd-regulator.c
+@@ -545,6 +545,13 @@ static const struct regulator_desc pmi8994_bby = {
+ 	.ops = &rpm_bob_ops,
+ };
+ 
++/* Always 5 V, can only be switched on and off */
++static const struct regulator_desc pmi8994_boost = {
++	.fixed_uV = 5000000,
++	.n_voltages = 1,
++	.ops = &rpm_switch_ops,
++};
++
+ static const struct regulator_desc pm8998_ftsmps = {
+ 	.linear_ranges = (struct linear_range[]) {
+ 		REGULATOR_LINEAR_RANGE(320000, 0, 258, 4000),
+@@ -1361,6 +1368,7 @@ static const struct rpm_regulator_data rpm_pmi8994_regulators[] = {
+ 	{ "s1", QCOM_SMD_RPM_SMPB, 1, &pmi8994_ftsmps, "vdd_s1" },
+ 	{ "s2", QCOM_SMD_RPM_SMPB, 2, &pmi8994_hfsmps, "vdd_s2" },
+ 	{ "s3", QCOM_SMD_RPM_SMPB, 3, &pmi8994_hfsmps, "vdd_s3" },
++	{ "boost", QCOM_SMD_RPM_BSTB, 1, &pmi8994_boost },
+ 	{ "boost-bypass", QCOM_SMD_RPM_BBYB, 1, &pmi8994_bby, "vdd_bst_byp" },
+ 	{}
+ };
 diff --git a/drivers/usb/typec/Kconfig b/drivers/usb/typec/Kconfig
 index 0e04dab4d..63d07fb75 100644
 --- a/drivers/usb/typec/Kconfig
@@ -2125,6 +2485,18 @@ index dbeac5d05..037270385 100644
  	.driver = {
  		.name = "uc120",
  		.of_match_table = uc120_of_match,
+diff --git a/include/linux/soc/qcom/smd-rpm.h b/include/linux/soc/qcom/smd-rpm.h
+index 819087864..c27d2f4cc 100644
+--- a/include/linux/soc/qcom/smd-rpm.h
++++ b/include/linux/soc/qcom/smd-rpm.h
+@@ -16,6 +16,7 @@ struct qcom_smd_rpm;
+ #define QCOM_SMD_RPM_BBYB	0x62796262
+ #define QCOM_SMD_RPM_BOBB	0x62626f62
+ #define QCOM_SMD_RPM_BOOST	0x61747362
++#define QCOM_SMD_RPM_BSTB	0x62747362
+ #define QCOM_SMD_RPM_BUS_CLK	0x316b6c63
+ #define QCOM_SMD_RPM_BUS_MASTER	0x73616d62
+ #define QCOM_SMD_RPM_BUS_SLAVE	0x766c7362
 -- 
 2.43.0
 

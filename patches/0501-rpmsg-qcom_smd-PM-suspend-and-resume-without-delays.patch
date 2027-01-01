@@ -1,8 +1,32 @@
-From b01a83c37c1dfe8cc174d19d6a6a322247446bd9 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: agrucza <a.grucza@gmx.net>
 Date: Mon, 28 Dec 2026 19:14:57 +0000
-Subject: [PATCH 29/33] PM: sleep: log the talkman-pm suspend trace at debug
- level
+Subject: [PATCH] rpmsg: qcom_smd, PM: suspend and resume without delays
+
+rpmsg: qcom_smd: keep the edge interrupt enabled during noirq suspend/resume
+---------------------------------------------------------------------------
+
+Power domains (rpmpd), interconnects (icc_smd_rpm), regulators and
+clocks backed by the RPM send requests from their noirq suspend and
+resume callbacks. smd-rpm waits for the RPM's ack, which arrives
+through the SMD edge interrupt. That interrupt is requested without
+IRQF_NO_SUSPEND, so it is disabled in the noirq phases and every such
+request runs into the 5 s RPM_REQUEST_TIMEOUT.
+
+On MSM8994 (Lumia 950 XL) s2idle spends 5 s each in
+genpd_suspend_noirq of the GPU and of both modem power domains, and
+resume stalls in the PCIe controller's genpd_resume_noirq, whose
+resume path enables its interconnect paths and supplies through the
+RPM.
+
+Request the edge interrupt with IRQF_NO_SUSPEND, as qcom_glink_rpm and
+qcom_glink_smem already do for the same purpose. The vendor kernel
+solves it with polling *_noirq variants in rpm-smd instead. The edge
+interrupt is not used as a wakeup source, so this does not conflict
+with enable_irq_wake().
+
+PM: sleep: log the talkman-pm suspend trace at debug level
+----------------------------------------------------------
 
 The talkman-pm lines trace every device callback of a system suspend
 and resume at info level, about 2000 lines per suspend. Printed on the
@@ -16,8 +40,9 @@ them on at run time:
   echo 'format "talkman-pm" +p' > /sys/kernel/debug/dynamic_debug/control
 ---
  drivers/base/power/main.c | 32 ++++++++++++++++----------------
+ drivers/rpmsg/qcom_smd.c  | 10 +++++++++-
  kernel/power/suspend.c    | 28 ++++++++++++++--------------
- 2 files changed, 30 insertions(+), 30 deletions(-)
+ 3 files changed, 39 insertions(+), 31 deletions(-)
 
 diff --git a/drivers/base/power/main.c b/drivers/base/power/main.c
 index d7891731c..c5e4c7933 100644
@@ -130,6 +155,28 @@ index d7891731c..c5e4c7933 100644
  }
  EXPORT_SYMBOL_GPL(dpm_resume_end);
  
+diff --git a/drivers/rpmsg/qcom_smd.c b/drivers/rpmsg/qcom_smd.c
+index 89d21886c..fd257c693 100644
+--- a/drivers/rpmsg/qcom_smd.c
++++ b/drivers/rpmsg/qcom_smd.c
+@@ -1535,8 +1535,16 @@ static int qcom_smd_parse_edge(struct device *dev,
+ 		goto put_node;
+ 	}
+ 
++	/*
++	 * Keep the edge interrupt enabled through the noirq phases of system
++	 * suspend and resume, as qcom_glink_rpm and qcom_glink_smem do. Power
++	 * domains, interconnects, regulators and clocks talk to the RPM from
++	 * their noirq callbacks, and without the interrupt the RPM's ack is
++	 * never seen: every request runs into the 5 s timeout of smd-rpm.
++	 */
+ 	ret = devm_request_irq(dev, irq,
+-			       qcom_smd_edge_intr, IRQF_TRIGGER_RISING,
++			       qcom_smd_edge_intr,
++			       IRQF_TRIGGER_RISING | IRQF_NO_SUSPEND,
+ 			       node->name, edge);
+ 	if (ret) {
+ 		dev_err(dev, "failed to request smd irq\n");
 diff --git a/kernel/power/suspend.c b/kernel/power/suspend.c
 index ea8fa3aca..15d91f44c 100644
 --- a/kernel/power/suspend.c

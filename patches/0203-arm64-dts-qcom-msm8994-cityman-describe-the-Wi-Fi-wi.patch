@@ -1,8 +1,8 @@
-From 45e36e168d9d2677b08dac9196859022aad3754c Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: agrucza <a.grucza@gmx.net>
 Date: Mon, 21 Dec 2026 15:53:38 +0000
-Subject: [PATCH 09/33] arm64: dts: qcom: msm8994-cityman: describe the Wi-Fi
- with its board data variant
+Subject: [PATCH] arm64: dts: qcom: msm8994-cityman: describe the Wi-Fi with
+ its board data variant
 
 The QCA6174 hw3.2 on the Lumia 950 XL reports no PCI subsystem IDs
 (sub 0000:0000) and has no board ID in OTP (bmi_id N/A). ath10k

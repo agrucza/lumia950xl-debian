@@ -1,7 +1,79 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: agrucza <a.grucza@gmx.net>
 Date: Tue, 29 Dec 2026 21:17:57 +0000
-Subject: [PATCH] usb: dwc3: qcom-legacy: follow the USB role switch
+Subject: [PATCH] usb, arm64: dts: Lumia 950 XL: USB roles, VBUS detection,
+ suspend
+
+arm64: dts: qcom: lumia-octagon: USB device mode with charger VBUS detection
+---------------------------------------------------------------------------
+
+Combines these earlier patches of this series:
+
+* arm64: dts: qcom: lumia-octagon: enable USB device mode on cityman
+
+Lumia UEFI leaves the Synopsys USB2 PHY of MSM8994 uninitialised, so the
+UDC stays "not attached" although the charger detects an SDP port.
+
+Device tree side of the USB device-mode fix for the Lumia 950 XL (cityman):
+- keep PM8994 L6 (vdda18) and L24 (vdda33) of the USB HS PHY on
+- add the USB2 PHY CSR block and the TCSR primary USB port select as
+  second and third reg of the glue node
+- set the device-mode PHY tuning value (qcom,hsphy-init), which also
+  enables the PHY init in dwc3-qcom-legacy
+- enable the LN_BB_CLK and DIV_CLK3 clocks (PM8994 GPIO 17) that Windows
+  keeps on while USB is active. DIV_CLK3 is FUNC1 of GPIO 17, FUNC2 is
+  the 32 kHz sleep clock: Windows (DSDT, PMICGPIO) uses source 4 for
+  GPIO 15 and 17 and source 6 for GPIO 18
+
+Adapted from linux-talkman (Lumia 950 postmarketOS port) patches
+0008, 0009, 0011 and 0012 by Ankit <ankits@outlook.sg>:
+https://github.com/ankitsagwekar/linux-talkman
+
+* arm64: dts: qcom: lumia-octagon: disable USB2 LPM in gadget mode
+
+With USB2 Link Power Management advertised, the PC puts the idle
+link into L1 a few microseconds after each transfer. Data the phone
+queues afterwards (for example a reply that sshd writes after a short
+computation) is not sent until the host resumes the link, which in
+practice happens only when the PC sends something again, often a TCP
+retransmission seconds later. An SSH login took about 50-90 s.
+
+Packets the kernel sends straight from the receive path (ping replies,
+TCP ACKs) were not affected, because the link is still awake then.
+
+Disabling LPM on the PC for this device (usb2_hardware_lpm = n) brought
+the login down to a few seconds. Set snps,usb2-gadget-lpm-disable so
+the phone does not advertise LPM and every host behaves the same.
+
+* arm64: dts: qcom: lumia-octagon: take USB VBUS detection from the charger
+
+The PMI8994 charger (qcom-smbchg) detects VBUS and reports it as an
+extcon device. Point the USB glue at it so that dwc3-qcom switches the
+"VBUS valid" override off when the cable is unplugged and on again
+when it is plugged in, as the vendor kernel does from the charger's
+POWER_SUPPLY_PROP_PRESENT notification.
+
+Without it the override stays on: the controller never sees the cable
+go away, the USB network link stays up, and the USB PHY never enters
+its low-power state, so every system suspend is aborted ("USB is
+outside LPM").
+
+usb: dwc3: qcom-legacy: wait for L2 before system suspend only with VBUS
+------------------------------------------------------------------------
+
+On MSM8994 the glue aborts system suspend unless the HS PHY has
+reported L2 ("Abort PM suspend!! (USB is outside LPM)"), after the
+vendor kernel's dwc3_msm_pm_suspend(). The vendor kernel only needs L2
+while a cable is connected: dwc3_msm_prepare_suspend() waits for it on
+host or device bus suspend. After an unplug its OTG state machine moves
+to B_IDLE and dwc3_msm_suspend() enters low power without L2.
+
+Without a cable the PHY never reports L2, so suspend was always
+aborted. Check for L2 only while the charger extcon reports VBUS (or
+when there is no extcon, as before).
+
+usb: dwc3: qcom-legacy: follow the USB role switch
+--------------------------------------------------
 
 The glue driver only knew the role from the charger's extcon cables. With
 a Type-C controller the role comes through the role switch of the dwc3
@@ -22,11 +94,108 @@ in reset on the way to host mode, and switch the clock gating of the core
 off there. A USB stick, which pulls D+ up late, worked without that; a
 keyboard with its own battery was not noticed.
 ---
- drivers/usb/dwc3/core.c             |   6 +-
- drivers/usb/dwc3/core.h             |   2 +
- drivers/usb/dwc3/dwc3-qcom-legacy.c | 130 +++++++++++++++++++++++++---
- 3 files changed, 126 insertions(+), 12 deletions(-)
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  |  62 ++++++++
+ drivers/usb/dwc3/core.c                       |   6 +-
+ drivers/usb/dwc3/core.h                       |   2 +
+ drivers/usb/dwc3/dwc3-qcom-legacy.c           | 138 ++++++++++++++++--
+ 4 files changed, 196 insertions(+), 12 deletions(-)
 
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+index 61897084f..7b1dca62e 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+@@ -736,6 +736,21 @@ &pm8994_gpios {
+ 		"PMI_SPON", /* GPIO_20 */
+ 		"BUA_PMI8994"; /* GPIO_21 */
+ 
++	/*
++	 * PM8994 GPIO 17 = DIV_CLK3 output (FUNC1; FUNC2 is the 32 kHz sleep
++	 * clock), kept on by Windows while USB is active
++	 */
++	divclk3_usb_default: divclk3-usb-state {
++		pinconf {
++			pins = "gpio17";
++			function = PMIC_GPIO_FUNC_FUNC1;
++			power-source = <PM8994_GPIO_S4>;
++			qcom,drive-strength = <PMIC_GPIO_STRENGTH_MED>;
++			output-low;
++			bias-disable;
++		};
++	};
++
+ 	wlan_vreg_default: wlan-vreg-state {
+ 		pinconf {
+ 			pins = "gpio9";
+@@ -876,8 +891,49 @@ &pmi8994_smbchg {
+ 	status = "okay";
+ };
+ 
++&usb3 {
++	/*
++	 * Primary USB port in device mode on Lumia UEFI, which leaves the
++	 * Synopsys USB2 PHY uninitialised. Based on the Lumia 950 (talkman)
++	 * postmarketOS port, patches 0008/0009/0011/0012.
++	 *
++	 * Extra clocks: CXO buffer LN_BB_CLK and PMIC DIV_CLK3, kept on by
++	 * Windows while USB is active. The glue driver enables all listed clocks.
++	 */
++	clocks = <&gcc GCC_USB30_MASTER_CLK>,
++		 <&gcc GCC_SYS_NOC_USB3_AXI_CLK>,
++		 <&gcc GCC_USB30_SLEEP_CLK>,
++		 <&gcc GCC_USB30_MOCK_UTMI_CLK>,
++		 <&rpmcc RPM_SMD_LN_BB_CLK>,
++		 <&rpmcc RPM_SMD_DIV_CLK3>;
++	clock-names = "core", "iface", "sleep", "mock_utmi", "xo", "div3";
++	pinctrl-names = "default";
++	pinctrl-0 = <&divclk3_usb_default>;
++
++	/* QSCRATCH, USB2 PHY CSR block, TCSR primary USB port select */
++	reg = <0xf92f8800 0x400>, <0xf9b3a000 0x110>, <0xfd4ab000 0x4>;
++
++	/* Device-mode USB2 PHY tuning; also enables the PHY init in the glue */
++	qcom,hsphy-init = <0x00d1d9a4>;
++
++	/*
++	 * VBUS detection comes from the charger. Without it the glue keeps
++	 * forcing "VBUS valid", the controller never sees the cable go away
++	 * and the USB PHY never enters its low-power state, so every system
++	 * suspend is aborted.
++	 */
++	extcon = <&pmi8994_smbchg>;
++};
++
+ &usb3_dwc3 {
+ 	usb-psy-name = "qcom-smbchg-usb";
++
++	/*
++	 * With USB2 LPM the host puts the idle link into L1, and IN data queued
++	 * by the phone then waits until the host resumes the link (seconds,
++	 * e.g. on a TCP retransmit). Do not advertise LPM in gadget mode.
++	 */
++	snps,usb2-gadget-lpm-disable;
+ };
+ 
+ &pmi8994_gpios {
+@@ -1021,6 +1077,9 @@ vreg_l6a_1p8: l6 {
+ 			regulator-max-microvolt = <1800000>;
+ 			regulator-allow-set-load;
+ 			regulator-system-load = <1000>;
++			/* USB HS PHY vdda18 */
++			regulator-always-on;
++			regulator-boot-on;
+ 		};
+ 
+ 		/* L7 is inaccessible from RPM */
+@@ -1144,6 +1203,9 @@ vreg_l24a_3p075: l24 {
+ 			regulator-max-microvolt = <3150000>;
+ 			regulator-allow-set-load;
+ 			regulator-system-load = <5800>;
++			/* USB HS PHY vdda33 (D+ pull-up) */
++			regulator-always-on;
++			regulator-boot-on;
+ 		};
+ 
+ 		vreg_l25a_1p1: l25 {
 diff --git a/drivers/usb/dwc3/core.c b/drivers/usb/dwc3/core.c
 index 5a5031679..94685906a 100644
 --- a/drivers/usb/dwc3/core.c
@@ -69,7 +238,7 @@ index 608daeb7e..906698f9c 100644
  
  /**
 diff --git a/drivers/usb/dwc3/dwc3-qcom-legacy.c b/drivers/usb/dwc3/dwc3-qcom-legacy.c
-index 276d78e2a..b26406c52 100644
+index df9077718..b26406c52 100644
 --- a/drivers/usb/dwc3/dwc3-qcom-legacy.c
 +++ b/drivers/usb/dwc3/dwc3-qcom-legacy.c
 @@ -24,6 +24,7 @@
@@ -258,11 +427,19 @@ index 276d78e2a..b26406c52 100644
  
  			/*
  			 * Optional third reg: TCSR primary USB port select.
-@@ -1070,7 +1177,8 @@ static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
- 	 * without VBUS (charger extcon) there is nothing to wait for.
+@@ -1062,7 +1169,16 @@ static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
+ 	 * noirq masks the gadget IRQ, host drops the port.
+ 	 * SYSTEM_SLEEP only.
  	 */
- 	if (of_machine_is_compatible("qcom,msm8994") &&
--	    (!qcom->edev || extcon_get_state(qcom->edev, EXTCON_USB) != 0)) {
+-	if (of_machine_is_compatible("qcom,msm8994")) {
++	/*
++	 * 3.10 only asks for L2 while a cable is connected
++	 * (dwc3_msm_prepare_suspend, host or device bus suspend).
++	 * After an unplug its OTG state machine goes to B_IDLE and
++	 * dwc3_msm_suspend enters LPM without waiting for L2. So
++	 * without VBUS (charger extcon) there is nothing to wait for.
++	 */
++	if (of_machine_is_compatible("qcom,msm8994") &&
 +	    (!qcom->edev || qcom->host_role ||
 +	     extcon_get_state(qcom->edev, EXTCON_USB) != 0)) {
  		for (i = 0; i < qcom->num_ports; i++) {

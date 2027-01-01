@@ -23,7 +23,7 @@ file systems whenever the camera key was pressed.
  delete mode 100644 drivers/input/misc/talkman-camera-reboot.c
 
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
-index fb09f45f7..e7476eda3 100644
+index e719f1baa..570eb379a 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
 +++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
 @@ -135,6 +135,8 @@ wlan_en: wlan-en {
@@ -44,7 +44,7 @@ index fb09f45f7..e7476eda3 100644
  			wakeup-source;
  			debounce-interval = <15>;
  		};
-@@ -754,6 +756,21 @@ pinconf {
+@@ -757,6 +759,21 @@ pinconf {
  		};
  	};
  

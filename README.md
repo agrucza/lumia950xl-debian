@@ -3,7 +3,7 @@
 Step-by-step guide to boot mainline Linux (Debian trixie, arm64) on a Microsoft Lumia 950 XL.
 
 **Status:** Debian boots from microSD to a login prompt on the display (framebuffer console). Short-pressing the power key shuts the system down cleanly.
-USB networking works with the patches in `patches/`: the phone shows up on the PC as a USB network adapter (NCM) and you can log in over SSH. The display driver (`msm`, MDP5 + both DSI links + the Sergej panel) works with the display patches (03xx) and loads at boot ([12.6](#126-display-driver-msm)). See [Known issues](#14-known-issues) for what does not work yet.
+USB networking works with the patches in `patches/`: the phone shows up on the PC as a USB network adapter (NCM) and you can log in over SSH. The display driver (`msm`, MDP5 + both DSI links + the Sergej panel) works with the display patches (03xx) and loads at boot ([12.6](#126-display-driver-msm)). What works and what does not: [Hardware status](#15-hardware-status), details in [Known issues](#14-known-issues).
 Everything marked *(untested)* is planned but not yet verified on real hardware.
 
 ## Repository layout
@@ -14,9 +14,9 @@ Everything marked *(untested)* is planned but not yet verified on real hardware.
 | `patches/` | Kernel patches, applied with `git am` on top of the tested kernel commit (see [step 8](#8-build-the-kernel)) |
 | `ucm2/` | Description of the sound card for ALSA and PipeWire (see [12.13](#1213-audio)) |
 | `wireplumber/` | Settings and a script for sound and voice over Bluetooth (see [12.7](#127-bluetooth)) |
-| `modem/` | Services that start the modem and activate the SIM (see [12.14](#1214-modem)) |
+| `modem/` | Services that start the modem, activate the SIM and set the access point, patch for ModemManager (see [12.14](#1214-modem)) |
 
-The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They are grouped by area (01xx USB, 02xx PCIe and Wi-Fi, 03xx display and GPU, 04xx Bluetooth, 05xx power, 06xx sensors, 07xx USB-C, 08xx audio, 09xx modem, see [8.3](#83-apply-the-patches)) and keep their original authors in the `From:` header: 0101-0103 are by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0201 and 0202 are PCIe fixes from linux-talkman, the rest are from this repo. You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
+The kernel is [EpicLPer/linux](https://github.com/EpicLPer/linux) (branch `octagon-next`) plus the patches in `patches/`. They are grouped by area (01xx USB, 02xx PCIe and Wi-Fi, 03xx display and GPU, 04xx Bluetooth, 05xx power, 06xx sensors, 07xx USB-C, 08xx audio, 09xx modem, see [8.3](#83-apply-the-patches)) and keep their original authors in the `From:` header: 0101 is by Ankit (from the Lumia 950 postmarketOS port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman)), 0201 is from linux-talkman, 0902 is by EpicLPer, davigamer987 and Lorenzo Giannoccaro, the rest are from this repo. You do **not** need to download linux-talkman to follow this guide: everything needed is in `patches/`.
 
 Tested on: Lumia 950 XL **RM-1085** (single SIM). The dual-SIM RM-1116 should behave the same but has not been tested.
 
@@ -40,7 +40,7 @@ Tested on: Lumia 950 XL **RM-1085** (single SIM). The dual-SIM RM-1116 should be
 12. [First boot](#12-first-boot)
 13. [Debugging without a keyboard](#13-debugging-without-a-keyboard)
 14. [Known issues](#14-known-issues)
-15. [Hardware bring-up plan](#15-hardware-bring-up-plan)
+15. [Hardware status](#15-hardware-status)
 16. [Recovery](#16-recovery)
 17. [Credits](#17-credits)
 
@@ -413,70 +413,50 @@ make kernelversion
 git config user.name "<your name>"
 git config user.email "<your email>"
 git am <path-to-this-repo>/patches/*.patch
-git log --format='%h %an: %s' -34
+git log --format='%h %an: %s' -20
 ```
 
-Expected: 34 commits on top of the tested commit, the oldest three by Ankit.
+Expected: 20 commits on top of the tested commit, the oldest by Ankit.
 
-The patches are numbered by area: the first two digits are the area (01 USB, 02 PCIe and Wi-Fi, 03 display and GPU, 04 Bluetooth, 05 power, 06 sensors, 07 USB-C, 08 audio), the last two the order within it. A later fix to an existing patch is folded into that patch; new work gets the next number of its area.
+The patches are numbered by area: the first two digits are the area (01 USB, 02 PCIe and Wi-Fi, 03 display and GPU, 04 Bluetooth, 05 power, 06 sensors, 07 USB-C, 08 audio, 09 modem), the last two the order within it. A later fix to an existing patch is folded into that patch; new work gets the next number of its area.
 
 | Patch | Author | What it does |
 |---|---|---|
 | **01xx** | | **USB** |
-| 0101 | Ankit | dwc3-qcom-legacy: initialise the MSM8994/8992 Synopsys USB2 PHY through QSCRATCH and drive the D+ pull-up |
-| 0102 | Ankit | dwc3-qcom-legacy: wake the USB2 PHY via its CSR block (the firmware can leave it parked) |
-| 0103 | Ankit | dwc3-qcom-legacy: route the primary USB port to DWC3 via TCSR |
-| 0104 | this repo | Lumia 950 XL device tree: PHY rails, PHY CSR/TCSR regs, tuning value, extra clocks (DIV_CLK3 on PM8994 GPIO 17, function as in the Windows ACPI tables); no USB2 LPM in gadget mode (`snps,usb2-gadget-lpm-disable`, see [Known issues](#14-known-issues)); VBUS detection from the charger (`extcon = <&pmi8994_smbchg>`), as the vendor kernel does from the charger's notification, so the phone notices when the cable is unplugged. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
-| 0105 | this repo | USB (`dwc3-qcom-legacy`): before a system suspend, wait for the USB PHY's low-power state (L2) only while a cable is connected. The vendor kernel only needs L2 while connected; after an unplug it enters low power without it. Before, suspend was aborted every time (`Abort PM suspend!! (USB is outside LPM)`) |
-| 0106 | this repo | USB (`dwc3-qcom-legacy`): follow the role the Type-C controller sets. In host mode use the PHY tuning Windows uses there (`0x00d191a7`, from `QcXhciFilter8994.sys`) and no forced "VBUS valid", also when a hub charges the phone meanwhile; reset the PHYs and switch the clock gating off on the way to host mode, as Windows does |
+| 0101 | Ankit | USB2 PHY of the MSM8994: set it up, wake it, route the primary USB port to DWC3 |
+| 0102 | this repo | Lumia device tree for USB, cable detection through the charger, device and host mode as the Type-C controller asks, suspend without a cable |
 | **02xx** | | **PCIe, Wi-Fi** |
-| 0201 | linux-talkman (author line: Claude) | PCIe: keep the root port awake while the controller is brought up a second time (avoids a crash) |
-| 0202 | linux-talkman (author line: Claude) | PCIe: wait up to 10 s for the slow QCA6174 link |
-| 0203 | this repo | `gcc-msm8994`: keep the PCIe power domains (GDSCs) on through suspend (`PWRSTS_RET_ON`, as on sc7280/sm8450). The Wi-Fi link stays up over `s2idle`, but the power domain was switched off underneath the running PCIe controller; switching it back on at resume reset the phone |
-| 0204 | this repo | Lumia 950 XL device tree: describe the Wi-Fi chip with `qcom,calibration-variant = "MS_Lumia_950XL"`, so ath10k can load the phone's own board data ([12.5](#125-wi-fi)). **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
+| 0201 | linux-talkman (author line: Claude) | Keep the root port awake while the controller starts a second time, wait up to 10 s for the slow QCA6174 link |
+| 0202 | this repo | Keep the PCIe power domains on through suspend. Without it the phone resets at resume |
+| 0203 | this repo | Name of the phone's own Wi-Fi board data ([12.5](#125-wi-fi)) |
 | **03xx** | | **Display, GPU** |
-| 0301 | this repo | Export the MSM8994 display helpers of `qcom_iommu` and the Sergej panel, so `msm` can be built as a module (`DRM_MSM=m`, see [8.4](#84-configure)) |
-| 0302 | this repo | Display SMMU (`qcom_iommu`) and `mdp5`: restore the MDSS secure configuration (TrustZone call `restore_sec_cfg`) every time the MDSS power domain powers up, as the vendor kernel of the Nexus 6P (same SoC) does from its GDSC notifier and Windows does on every power-up of the display, then reprogram the context bank. Without it the SMMU stays in bypass, or its next access crashes the kernel. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
-| 0307 | this repo | DSI: keep the DSI interrupt sources masked while the host IRQ is still off. Link errors latched during the takeover otherwise caused an interrupt storm in the MDSS interrupt handler (about 1 in 4 takeovers: green stripes, system hang) |
-| 0308 | this repo | GPU SMMU (`qcom_iommu`): do not power the SMMU before the GPU rails are on (they are switched on when the GPU is first opened). Before, every resume at boot tried to start the GFX3D clock and logged `oxili_gfx3d_clk status stuck at 'off'` with a backtrace (6 times per boot) |
-| 0309 | this repo | Display (`msm`): do not touch the hardware for screens that are off (as `drm_atomic_helper_commit_tail_rpm()`). Before, every console update while the display was off powered the display hardware up and waited in vain for the panel (`pp done time out`, about eight times a second) |
-| 0310 | this repo | Display (`mdp5`): after a system resume, give the screen plane a fresh hardware pipe if the saved plane state still names one that was released at suspend. The suspend helpers save plane states but not mdp5's global state (which pipe and which SMP buffer blocks belong to which plane), so after resume the pipe ran without SMP blocks: striped noise on the panel and `pp done time out`. A second suspend would have hit a `WARN_ON`. Known in mainline since 2020 ([dri-devel thread](https://lore.kernel.org/dri-devel/20200625115746.13396-1-shawnguo@kernel.org/)); fixed in the driver, as the DRM maintainers suggested there |
-| 0311 | this repo | Clock controller (`mmcc-msm8994`): switch the display the UEFI left running off at boot, so `msm` starts it from scratch. Replaces the earlier patches 0303-0306, which tried to take the running display over. The display is dark from about 7 s after the kernel start until `msm` is loaded |
-| 0312 | this repo | Display supply (`qcom-labibb`): let the Sergej panel switch the OLED supplies LAB and IBB itself through its S-Wire output (`qcom,swire-control`), with the register values of Microsoft's UEFI (`DisplayDxe`, OLED branch). Before, the driver forced both on, before the panel was initialised, and forced IBB to 4.0 V. Fixes the green stripes that sometimes grew until the whole display glowed green, see [Known issues](#14-known-issues). **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
+| 0301 | this repo | SMMUs of display and GPU: restore the secure configuration at every power-up as Windows does, start the one of the GPU only with its supplies, export what `msm` needs as a module |
+| 0302 | this repo | Start the display from scratch, leave it alone while it is off, no interrupt storm at the start, clean picture after suspend |
+| 0303 | this repo | Let the panel switch the OLED supplies itself, as Microsoft's UEFI does. Fixes the green display ([Known issues](#14-known-issues)) |
 | **04xx** | | **Bluetooth** |
-| 0401 | this repo | Power sequencer (`pwrseq-qcom-wcn`): power the QCA6174 from its module LDO and sleep clock, and give the Bluetooth part its BT_EN (`bluetooth` target); WLAN_EN stays with the PCIe controller |
-| 0402 | this repo | Device tree binding: a `qcom,qca6174-bt` powered by the sequencer needs no `clocks`/`enable-gpios` of its own |
-| 0403 | this repo | `hci_qca`: power a ROME without `enable-gpios` through the power sequencer, as for the WCN chips |
-| 0404 | this repo | Lumia device tree (`octagon.dtsi`): Bluetooth power, sleep clock and BT_EN through `wcn_pmu`. Before, Bluetooth's first power-on always timed out because only the WLAN side switched the module LDO on. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
-| **05xx** | | **Power: RPM, charger, fuel gauge, regulators, suspend** |
-| 0501 | this repo | `qcom_smd`: keep the interrupt of the SMD link to the RPM enabled during the late (noirq) phases of suspend and resume, as Mainline's glink-rpm does. Power domains, regulators and interconnects talk to the RPM there; without the interrupt every request ran into the 5 s RPM timeout (three 5 s pauses per suspend) |
-| 0502 | this repo | Charger (`qcom-smbchg`): revert the Quick Charge (HVDCP) handshake. The Lumia 950 XL is not a Quick Charge phone (5 V / 3 A USB-C charger, Windows sets `HVDCP = 0`, the vendor kernel switches it off). With the handshake, some wall chargers dropped VBUS: the charger logged "USB present" / "USB gone" about once a second and the battery was not charged |
-| 0503 | this repo | Charger (`qcom-smbchg`): report only extcon cables whose state changed (as `extcon_set_state_sync()`). Before, every update re-sent all cables; on unplug the USB driver got "USB = 0", then an unchanged "USB host = 0", and the second message switched the forced "VBUS valid" back on. Charger (`qcom-smbchg`): do not restart charger detection (APSD) on every plug-in, only wait for the result the hardware detects by itself, as the vendor kernel does. The restart caused the same present/gone loop on some chargers. Charger (`qcom-smbchg`): report `Not charging` when a charger is connected but the battery is not charged (no charge cycle or hold-off), and `Full` on charge inhibit, as the vendor kernel does. Before, the battery always showed `Charging` while a charger was connected |
-| 0504 | this repo | Fuel gauge (`qcom-pmi8994-fg`): read voltage, current, temperature and charge together in the background, every 10 s and when the charger or the sleep state changes, and answer queries from the last sample, as the vendor kernel does. The gauge grants access only once per 1.47 s cycle, so reading on every query took seconds. Originally the driver gave up after 50 ms and `current_now` could stay at the same value for minutes. Fuel gauge: report `charge_now` (µAh) from the gauge's 24-bit battery SOC × nominal capacity, as the vendor kernel derives it. One step is about 0.2 µAh, so changes in consumption show within minutes instead of whole percent. Fuel gauge: learn the real capacity (`charge_full`) as the vendor kernel does, by measuring the charge from at most 15 % up to full, and use the resistance values for charging from the battery profile. Tested with one complete charge. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
-| 0505 | this repo | `pm8994.dtsi`: mark the CPU cluster rails `s8` (A53) and `s11` (A57) always-on. No driver enables them, so without `regulator_ignore_unused` the kernel switched them off under the running CPUs. Lumia device tree (`octagon.dtsi`): do not keep the LDOs `l3`, `l11`, `l13`, `l17`, `l18`, `l21`, `l22`, `l23`, `l25` and `l29` always on (and drop the fixed load on `l13`/`l21`); their consumers (SD card, touch, sensors, cameras) switch them as needed. Tested: Bluetooth, Wi-Fi, SD card, touch and suspend still work. Lumia 950 XL: drop the `fan53526` regulator, which does not exist on this phone. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
-| 0506 | this repo | PM core: log the `talkman-pm` suspend trace of EpicLPer's tree (about 2000 lines per suspend) at debug level instead of info. On the console it delayed every resume by about 9 s; it now stays out of the log unless the kernel is built with `CONFIG_DYNAMIC_DEBUG` and it is switched on |
-| 0507 | this repo | Charger (`qcom-smbchg`) and fuel gauge (`qcom-pmi8994-fg`), battery limits as in the Windows ACPI tables and the charger configuration in Microsoft's UEFI: no charging below 0 °C (was -10 °C), reduced current below 10 °C (900 mA), reduced current and voltage above 45 °C (900 mA, 4.18 V), a time limit for one charge. Added here, not from Microsoft: from 43 °C the current alone drops to 950 mA until the battery is back at 40 °C, because the charger has no hysteresis at 45 °C and the fuel gauge stops measuring the capacity there. Also added: an adjustable charge limit (`charge_control_end_threshold`, 100 % by default, see [Known issues](#14-known-issues)). End of charge recognised from 4340 mV (was 4378 mV, above the 4350 mV the charger reaches), 0 % at 3.2 V as Windows sets it (was 2.8 V), and a clean shutdown when the battery is empty; the charger watchdog, which Microsoft's UEFI leaves running after charging an empty battery, is stopped (without that, charging stopped soon after booting), recharge at 95 % (was 99 %). Input current as Microsoft's battery manager sets it: up to 3 A from a USB-C charger, 2 A from other wall chargers, 500 mA from a PC port, and 1 A until unplugged after a charger collapsed under load (that fallback and the PC port not yet tested). Tested: a charge from 72 % ends with 100 % and status `Full`. The effect with a cold battery is not tested. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)). Lets the UC120 driver take the charger offline while the phone supplies VBUS itself, so that it does not charge the battery from its own 5 V |
-| **06xx** | | **Sensors** |
-| 0601 | this repo | New IIO driver `inv_icm20628` for the phone's 6-axis IMU (accelerometer, gyroscope, temperature), see [12.11](#1211-sensors). The chip is not the MPU6500 the device tree named: it has the banked ICM-20628 register map and reports `WHO_AM_I` `0xab`. Polled raw readings, selectable full scale, runtime PM; no DMP firmware |
-| 0602 | this repo | Lumia device tree (`octagon.dtsi`): describe the IMU at `0x68` as `invensense,icm20628` instead of `invensense,mpu6500` (which `inv_mpu6050` rejected: `invalid whoami 0x00`). Lumia device tree (`octagon.dtsi`): mount matrix for the AK09912 magnetometer (X and Z inverted against the IMU, as the Windows ACPI table `SEN1.MROT` says; measured on the phone). **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
-| 0603 | this repo | Lumia device tree: pull-ups on the volume-up, camera and focus keys, as in the Windows ACPI tables; the focus position of the camera key reports `KEY_CAMERA_FOCUS` instead of `KEY_VOLUMEUP`. Without the pull-ups the console came back at once when the display was turned off (tested: it now stays off). Removes a debug driver of the EpicLPer tree that restarted the phone when the camera key was pressed. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
+| 0401 | this repo | Power and enable the Bluetooth part of the QCA6174 through its own sequencer. Before, its first start always timed out |
+| **05xx** | | **Power** |
+| 0501 | this repo | Suspend and resume without the 5 s pauses for the RPM and without 2000 lines of log on the console |
+| 0502 | this repo | Charger and fuel gauge as Windows: limits for temperature, voltage and time, no Quick Charge, right status, capacity learning, shutdown when empty, adjustable charge limit ([Known issues](#14-known-issues)) |
+| 0503 | this repo | Regulators: the supplies of the CPUs stay on, others only when something uses them |
+| **06xx** | | **Sensors, keys** |
+| 0601 | this repo | Driver for the ICM-20628 class IMU, its device tree, orientation of the magnetometer ([12.11](#1211-sensors)) |
+| 0602 | this repo | Pull-ups for the side keys, camera key is a key and no longer restarts the phone |
 | **07xx** | | **USB-C (UC120)**, see [12.12](#1212-usb-c-uc120) |
-| 0701 | this repo | UC120 driver: read registers in one full-duplex SPI transfer, as the Windows driver does (WOA-Project `Ice5Lp2k`, `IOCTL_SPB_FULL_DUPLEX`), instead of two transfers that sample one byte too late; split anything over 16 bytes into pieces under one chip select, because `spi-qup` uses block or DMA mode for it, and such transfers failed on the phone; read register 5 back after the start-up writes and fail the probe if the chip does not answer. Attach, detach and VBUS handling as in Microsoft's `ice5lp_2k.sys` (32-bit ARM build). USB PD as a sink, as Microsoft's Type-C controller driver does it: request the 5 V offer with the highest current (up to 3 A), hard reset when the charger does not answer, report the contract to the charger driver. No higher voltages. Host mode: supplies VBUS and VCONN, takes the USB host role, offers 5 V/900 mA over USB PD and accepts data, power and VCONN role swaps |
-| 0702 | this repo | Lumia device tree for the UC120: mux the SPI clock pin (gpio56; the SoC default state muxes only gpio53-55, so the chip never got a clock), chip select as a GPIO, 4.8 MHz bus clock (Windows: 5 MHz, which the clock driver would round up to 9.6 MHz), drive strength and pulls as Windows sets them, and the logic clock DIV_CLK3 with its divider in the PM8994 set to 19.2 MHz, as the Windows ACPI tables request. Before, nothing set the divider. Needs patch 0703 and `SPMI_PMIC_CLKDIV=y` ([8.4](#84-configure)). **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)). Host mode: 5 V boost and VBUS switch (PMI8994 GPIO 5), link between the UC120 and the USB controller, host tuning of the USB2 PHY. **Changes the device tree** |
-| 0703 | this repo | PMIC clock divider driver: allow the device tree to name the outputs. The RPM clock driver already uses the name `div_clk3`, so the divider could not be registered |
-| 0704 | this repo | RPM regulator driver: add the 5 V boost of the PMI8994 (`bstb`), which supplies VBUS and VCONN |
+| 0701 | this repo | Type-C controller UC120: charging with USB PD at 5 V, host mode with 5 V for the device, its clock and the 5 V boost |
 | **08xx** | | **Audio**, see [12.13](#1213-audio) |
-| 0801 | this repo | ADSP start (`qcom_q6v5_pas`): VDD_CX at turbo and the crypto engine clock on while TrustZone checks the firmware, as the 3.10 vendor kernel does. **Changes the device tree** |
-| 0802 | this repo | Loudspeaker amplifier TAS2553: right start-up value for the reserved register 0x0d, battery limiter, boost bypass and largest gain (15 dB) as in the Windows ACPI tables. The headset part is left out of the sound card here; patch 0804 adds it again, once the WCD9330 starts by itself. **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
-| 0803 | this repo | Compressor for the loudspeaker in the ADSP, with the values from the phone's own `Speaker_cal_8994.acdb` ([12.13](#1213-audio)). Without that file the amplifier is limited to 6 dB. **Changes the device tree** |
-| 0804 | this repo | Headphone codec WCD9330: its 9.6 MHz clock (divider and output of DIV_CLK1 in the PM8994, as in the Windows ACPI tables), start by itself when the ADSP is up, register values for revision 2.0 of the chip, order at start and stop as in Qualcomm's driver (the stream starts after the converters, otherwise its input overflows and the headphones stay silent), and requests refused by the ADSP are reported ([12.13](#1213-audio)). One request at a time on the SLIMbus: there is a single register for the answers, and when two came together one got lost and plugging in headphones went unnoticed until the next boot. **Changes the device tree** |
-| 0805 | this repo | Earpiece, recording, the digital microphones and the headset microphone, with a check whether a plug has a microphone. Own sound device for the loudspeaker, 16 bits only, and streams that can be paused and started again, as PipeWire needs. Clock, voltages and gains are those of Windows ([12.13](#1213-audio)). Voice over Bluetooth: the PCM interface between the ADSP and the QCA6174 at 8 and 16 kHz, with the same rate control as Qualcomm's kernel, and the setup of the voice link in the Bluetooth driver ([12.7](#127-bluetooth)). Needs `SND_SOC_BT_SCO` ([8.4](#84-configure)). **Changes the device tree**: install the new `cityman.dtb` and add the Bluetooth address again ([12.7](#127-bluetooth)) |
+| 0801 | this repo | Start of the audio DSP: supply and crypto clock while its firmware is checked |
+| 0802 | this repo | Loudspeaker amplifier as in the Windows tables, and the compressor of the ADSP that protects the loudspeaker |
+| 0803 | this repo | Codec WCD9330: headphones, earpiece, microphones, headset detection, voice over Bluetooth |
 | **09xx** | | **Modem**, see [12.14](#1214-modem) |
-| 0901 | this repo | Start the modem as Windows does: memory for its loader and its storage, supplies, halt registers and clocks as in the Windows ACPI tables and Qualcomm's 3.10 kernel. The clock of the modem registers was called by the name of another clock, so the kernel switched it off at boot, and starting the modem reset the phone. The same mix-ups were found by EpicLPer and by davigamer987 / Lorenzo Giannoccaro. **Changes the device tree**: add the Bluetooth address again ([12.7](#127-bluetooth)) |
+| 0901 | this repo | Start the modem as Windows does: memory, supplies, halt registers and clocks |
+| 0902 | Stefan Kern (EpicLPer), davigamer987, Lorenzo Giannoccaro | Driver for mobile data (IPA v2.0) in its finished version |
 
-0101-0103 are the driver parts of linux-talkman patches 0009, 0011 and 0012 ([linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port)). 0104 adapts the device tree parts of their patches 0008, 0009, 0011 and 0012 to the 950 XL. 0201 and 0202 are linux-talkman patches 0014 and 0015, ported to this kernel (they carry the author line of the original patches).
+What each patch does and why is in its commit message. Most of them change the device tree: after an update install the new `cityman.dtb` too and add the Bluetooth address again ([12.7](#127-bluetooth)).
 
-Background for 0302 and 0311: the Lumia950XLPkg UEFI leaves the panel running in DSI command mode with autorefresh from a framebuffer at `0x00400000`. The display SMMU stays in bypass until TrustZone restores its secure configuration. The Windows display driver (`qcdxkm8994.sys`) issues that call (`restore_sec_cfg`, device MDSS) only while the whole display component is powered; earlier, it resets the phone.
+Patches 0101 and 0201 come from [linux-talkman](https://github.com/ankitsagwekar/linux-talkman) (Lumia 950 postmarketOS port), and 0102 adapts its device tree.
+
+Background for 0301 and 0302: the Lumia950XLPkg UEFI leaves the panel running in DSI command mode with autorefresh from a framebuffer at `0x00400000`. The display SMMU stays in bypass until TrustZone restores its secure configuration. The Windows display driver (`qcdxkm8994.sys`) issues that call (`restore_sec_cfg`, device MDSS) only while the whole display component is powered; earlier, it resets the phone.
 
 The applied commits make the kernel version string change (git commit hash in `kernel.release`). Always install the modules of the kernel you copy to the SD card (step 10.1).
 
@@ -493,7 +473,7 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build mmo_defconfig
 | Option | Purpose |
 |---|---|
 | `PINCTRL_MSM8994`, `MSM_GCC_8994` | Pin control, clock controller |
-| `FB_SIMPLE` | Text console on the display that the UEFI already turned on, until `msm` takes over. Patch 0311 ends it about 7 s after the kernel start |
+| `FB_SIMPLE` | Text console on the display that the UEFI already turned on, until `msm` takes over. Patch 0302 ends it about 7 s after the kernel start |
 | `MMC_SDHCI_MSM` | eMMC and SD card |
 | `USB_DWC3`, `USB_CONFIGFS`, `USB_CONFIGFS_NCM` | USB gadget (networking to the PC) |
 | `PCIE_QCOM`, `PHY_QCOM_QMP_PCIE_8994`, `ATH10K_PCI` | PCIe and the QCA6174 Wi-Fi |
@@ -526,8 +506,8 @@ make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- O=../build olddefconfig
 - **GPU cooling device** (`DEVFREQ_THERMAL`): lets the GPU register as a cooling device (`devfreq-fdb00000.gpu` in `/sys/class/thermal`). Without it `msm` logs `Couldn't register GPU cooling device`. The device tree has no throttling rule for the GPU yet (only the critical trip at 115 °C).
 - **Trace events** (`FTRACE`, `ENABLE_DEFAULT_TRACERS`): tracepoints such as `clk:clk_disable` or the power events `powertop` uses, without the function tracer. They cost nothing while they are off. Used to check which clocks the kernel switches off at boot ([11](#11-grub-linux-boot-entries)).
 - **IMU driver** (`INV_ICM20628` = `m`, needs patch 0601; `INV_MPU6050_SPI` off): the phone's accelerometer/gyroscope is an ICM-20628 class chip on I2C ([12.11](#1211-sensors)). `mmo_defconfig` builds the MPU6050 driver for SPI only, where no such chip is connected; the MPU6050 driver can not drive this chip anyway.
-- **PMIC clock divider** (`SPMI_PMIC_CLKDIV` = `y`, needs patches 0702 and 0703): the USB controller and the UC120 take the PM8994 clock DIV_CLK3 through this driver. As a module it loads too late: USB waits for the clock and is missing until the root filesystem is mounted.
-- **Bluetooth voice** (`SND_SOC_BT_SCO` = `y`, needs patch 0805): stands for the Bluetooth chip at the end of the voice interface of the sound card ([12.7](#127-bluetooth)).
+- **PMIC clock divider** (`SPMI_PMIC_CLKDIV` = `y`, needs patch 0701): the USB controller and the UC120 take the PM8994 clock DIV_CLK3 through this driver. As a module it loads too late: USB waits for the clock and is missing until the root filesystem is mounted.
+- **Bluetooth voice** (`SND_SOC_BT_SCO` = `y`, needs patch 0803): stands for the Bluetooth chip at the end of the voice interface of the sound card ([12.7](#127-bluetooth)).
 - **ADSP loader as a module** (`QCOM_Q6V5_PAS` = `m`): built in, it asks for `qcadsp8994.mbn` before the root filesystem is mounted, fails (`-2`) and does not try again. As a module, udev loads it later ([12.13](#1213-audio)).
 - **Legacy USB gadgets** (`USB_ETH`, `USB_MASS_STORAGE`, `USB_G_SERIAL`, `USB_G_ACM_MS`): built in, they take the USB controller at boot (the PC sees an "RNDIS/Ethernet Gadget"), and the configfs gadget of [10.5](#105-usb-networking-ncm-gadget-needs-the-usb-patches-01xx) cannot bind. Configfs functions (NCM, ACM, mass storage, …) stay available.
 
@@ -553,7 +533,7 @@ Outputs: `Image` (about 29 MB) and `msm8994-msft-lumia-octagon-cityman.dtb`. A f
 
 - `sdhc1` (eMMC) is enabled and limited to HS200 on purpose: some batches have a Samsung eMMC (`BGND3R`) with an HS400 quirk.
 - `sdhc2` (microSD) is enabled. `vqmmc-supply` is `vreg_l13a_2p95`, so the card probably runs in High Speed mode (no 1.8 V switching for UHS-I). *(unverified)*
-- The USB controller (`usb3_dwc3`) is a device by default and becomes host when the UC120 reports a connected device (patches 0106, 0701, 0702). It is limited to high-speed and has **no PHY node**. Without patches 0101-0104 the Synopsys USB2 PHY stays uninitialised on Lumia UEFI. Patch 0104 also adds `snps,usb2-gadget-lpm-disable` (see [Known issues](#14-known-issues)).
+- The USB controller (`usb3_dwc3`) is a device by default and becomes host when the UC120 reports a connected device (patches 0102 and 0701). It is limited to high-speed and has **no PHY node**. Without patches 0101 and 0102 the Synopsys USB2 PHY stays uninitialised on Lumia UEFI. Patch 0102 also adds `snps,usb2-gadget-lpm-disable` (see [Known issues](#14-known-issues)).
 - PCIe controller `pcie1` with the QCA6174 Wi-Fi, display (MDSS, both DSI links) and GPU are enabled.
 
 ### 8.6 Update the kernel on a running phone
@@ -579,12 +559,20 @@ sudo tar --no-same-owner -C /lib/modules -xzf /tmp/modules-$R.tar.gz
 sudo depmod -a $R
 ls -l /lib/modules/$R/modules.dep
 sudo modinfo -n msm -k $R
-sudo cp /boot/Image /boot/Image.old
 sudo cp /tmp/Image /boot/Image
 sudo reboot
 ```
 
-Expected: `modules.dep` larger than 0 bytes, the path to `msm.ko.xz`. `--no-same-owner` makes the files belong to `root`; without it `tar` keeps the PC user as owner, and that user could then replace kernel modules. After the reboot `uname -r` shows the new release. Keep `/boot/Image.old` until the new kernel works; if it does not boot, put the SD card in the PC and copy `boot/Image.old` back to `boot/Image`. Then remove `/boot/Image.old` and the old `/lib/modules/` directory on the phone, and the `mktemp` directory and the archive on the PC.
+Expected: `modules.dep` larger than 0 bytes, the path to `msm.ko.xz`. `--no-same-owner` makes the files belong to `root`; without it `tar` keeps the PC user as owner, and that user could then replace kernel modules. After the reboot `uname -r` shows the new release.
+
+The boot menu has an entry for the last working kernel ([11](#11-grub-linux-boot-entries)). It starts `/boot/Image.good` and `/boot/cityman.dtb.good`, which an update never touches. Use it if the new kernel does not boot, and keep the modules of that kernel. Only once the new kernel has proven itself, make it the last working one:
+
+```
+sudo cp /boot/Image /boot/Image.good
+sudo cp /boot/cityman.dtb /boot/cityman.dtb.good
+```
+
+Afterwards remove the old `/lib/modules/` directory on the phone, and the `mktemp` directory and the archive on the PC.
 
 ---
 
@@ -818,6 +806,10 @@ menuentry "Debian (SD, debug)" {
 linux /boot/Image root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 loglevel=8 ignore_loglevel initcall_debug
 devicetree /boot/cityman.dtb
 }
+menuentry "Debian (SD, last working kernel)" {
+linux /boot/Image.good root=PARTLABEL=lumia-root rootwait rw acpi=no console=tty0 consoleblank=60 quiet
+devicetree /boot/cityman.dtb.good
+}
 menuentry "Reboot" {
 reboot
 }
@@ -825,6 +817,8 @@ menuentry "Back to UEFI menu" {
 fwsetup
 }
 ```
+
+The third entry needs `/boot/Image.good` and `/boot/cityman.dtb.good`: copy them from `/boot/Image` and `/boot/cityman.dtb` after the first successful start ([8.6](#86-update-the-kernel-on-a-running-phone)).
 
 Later changes to the boot entries: edit `/boot/grub/grub.cfg` on the phone, no GRUB rebuild needed.
 
@@ -840,8 +834,8 @@ Later changes to the boot entries: edit `/boot/grub/grub.cfg` on the phone, no G
 | `consoleblank=60` | Normal entry only: blank the text console after 60 s without input, so that it does not burn into the AMOLED display. |
 | `quiet` | Normal entry only: show only warnings and errors on the console (console loglevel 4); `dmesg` and the journal still have everything. The kernel tree logs about 2000 lines per suspend; printing them on the framebuffer console after a resume took about 9 s, with `quiet` the resume takes about 0.6 s. |
 | (no `clk_ignore_unused`) | Not needed: checked by booting once without it and with `trace_event=clk:clk_disable tp_printk`. At boot the kernel switches off PCIe0, the USB 3 PHY, the unused USB HS controller and clocks of hardware without a running driver yet (modem, audio DSP, codec master clock, video); display, Wi-Fi, Bluetooth, touch, USB networking and suspend keep working. The built-in fallback entry keeps it. |
-| (no `pd_ignore_unused`) | Not needed: the only power domains it kept on are `oxili_cx_gdsc` (always-on in the clock driver for this board) and the unused `pcie_0` (stays on anyway, see patch 0203). Tested with Wi-Fi, Bluetooth and suspend. The built-in fallback entry keeps it. |
-| (no `regulator_ignore_unused`) | Not needed since patch 0505: without it the kernel switched off the CPU rails `s8`/`s11` 30 s after boot, because no driver enables them. The built-in fallback entry keeps it. |
+| (no `pd_ignore_unused`) | Not needed: the only power domains it kept on are `oxili_cx_gdsc` (always-on in the clock driver for this board) and the unused `pcie_0` (stays on anyway, see patch 0202). Tested with Wi-Fi, Bluetooth and suspend. The built-in fallback entry keeps it. |
+| (no `regulator_ignore_unused`) | Not needed since patch 0503: without it the kernel switched off the CPU rails `s8`/`s11` 30 s after boot, because no driver enables them. The built-in fallback entry keeps it. |
 | (no `initcall_blacklist`) | Earlier versions of this guide blocked `qcom_iommu_init` (hard reset in the IOMMU probe) and `msm_drm_register` (hang in the display probe). With the display patches (03xx) both run; `msm` is a module and loads at boot once its firmware is installed ([12.6](#126-display-driver-msm)). Tested with both entries. |
 | `loglevel=8 ignore_loglevel initcall_debug` | Debug entry only: print every initcall with its return value. Shows exactly where a boot hangs. |
 
@@ -997,7 +991,7 @@ sudo update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstrea
 
 After the next boot, `sudo dmesg | grep regulatory` must not show `loaded regulatory.db is malformed or signature is missing/invalid`. Without it, only the restrictive world rules apply.
 
-**Board data.** The QCA6174 reports no PCI subsystem IDs and has no board ID in its OTP, so `board-2.bin` from `firmware-atheros` has no entry for it, and ath10k falls back to the generic `board.bin`. The board data the phone was designed with is `bdwlan30.bin` from the Windows driver (8124 bytes, customer field `RM1085…`). It is not in this repository, because it is part of Microsoft's/Qualcomm's driver: take it from your own phone's MainOS partition. Patch 0204 gives the chip the variant `MS_Lumia_950XL`; a small `board-2.bin` with one entry under that name goes to `/lib/firmware/updates/`, which the firmware loader searches before `/lib/firmware`, so the package's files stay untouched.
+**Board data.** The QCA6174 reports no PCI subsystem IDs and has no board ID in its OTP, so `board-2.bin` from `firmware-atheros` has no entry for it, and ath10k falls back to the generic `board.bin`. The board data the phone was designed with is `bdwlan30.bin` from the Windows driver (8124 bytes, customer field `RM1085…`). It is not in this repository, because it is part of Microsoft's/Qualcomm's driver: take it from your own phone's MainOS partition. Patch 0203 gives the chip the variant `MS_Lumia_950XL`; a small `board-2.bin` with one entry under that name goes to `/lib/firmware/updates/`, which the firmware loader searches before `/lib/firmware`, so the package's files stay untouched.
 
 On the PC, with the full eMMC image from [3.3](#33-full-emmc-backup-linux). Find the MainOS partition (`PARTLABEL` `MainOS`) and mount it read-only:
 
@@ -1098,7 +1092,7 @@ The USB cable can be unplugged now.
 
 *(needs the display patches 03xx and `DRM_MSM=m`, see [8.4](#84-configure))*
 
-`msm` drives the panel itself (1440x2560). It is a module. The kernel switches the UEFI's display off about 7 s after its start (patch 0311) and the display stays dark until `msm` is loaded. Load it early instead of waiting for udev; with this the console was there about 14 s after the kernel start:
+`msm` drives the panel itself (1440x2560). It is a module. The kernel switches the UEFI's display off about 7 s after its start (patch 0302) and the display stays dark until `msm` is loaded. Load it early instead of waiting for udev; with this the console was there about 14 s after the kernel start:
 
 ```
 echo msm | sudo tee /etc/modules-load.d/msm.conf
@@ -1126,7 +1120,7 @@ sudo dmesg | grep -i -E "context fault|unhandled"
 sudo dmesg | grep "fsr=" | grep -v "fsr=00000000"
 ```
 
-**Turning the display off and on** *(needs patches 0302 and 0309)*. `setterm --blank force` blanks the console until it is explicitly unblanked (key presses do not wake it):
+**Turning the display off and on** *(needs patches 0301 and 0302)*. `setterm --blank force` blanks the console until it is explicitly unblanked (key presses do not wake it):
 
 ```
 sudo sh -c 'TERM=linux setterm --blank force </dev/tty1 >/dev/tty1'
@@ -1135,9 +1129,9 @@ sudo sh -c 'TERM=linux setterm --blank poke </dev/tty1 >/dev/tty1'
 sudo dmesg | grep -c "pp done time out"
 ```
 
-Expected: the display stays black for 10 seconds and comes back with the console, and the count is `0`. While the display is off, the display hardware is powered down; it is powered up again, including the TrustZone restore of its secure configuration, only when the display is turned on. (`echo 1 > /sys/class/graphics/fb0/blank` works as well, but any key event turns the console back on. Without patch 0603 it came back at once although no key was pressed.)
+Expected: the display stays black for 10 seconds and comes back with the console, and the count is `0`. While the display is off, the display hardware is powered down; it is powered up again, including the TrustZone restore of its secure configuration, only when the display is turned on. (`echo 1 > /sys/class/graphics/fb0/blank` works as well, but any key event turns the console back on. Without patch 0602 it came back at once although no key was pressed.)
 
-**Display after suspend** *(needs patch 0310)*. The display is turned off before the system suspends and turned on again afterwards, with the console. See [12.10](#1210-suspend-s2idle).
+**Display after suspend** *(needs patch 0302)*. The display is turned off before the system suspends and turned on again afterwards, with the console. See [12.10](#1210-suspend-s2idle).
 
 ### 12.7 Bluetooth
 
@@ -1267,11 +1261,11 @@ sudo dmesg | tail -30
 
 Expected: renderer `FD430` (OpenGL 3.1, OpenGL ES 3.1; not `llvmpipe`), a spinning cube on the display for 15 seconds, and no new kernel messages (no `fault`, `hang`, `timeout`, `recover`). Tested: `kmscube` ran at about 30 fps in one run and about 50 fps in another (cause of the difference not examined).
 
-The GPU is powered only when it is first opened, so the GPU SMMU must not be started before that. With patch 0308 the boot log has no `oxili_gfx3d_clk status stuck at 'off'` warnings (`sudo dmesg | grep -c "stuck at 'off'"` prints `0`), and with `DEVFREQ_THERMAL` ([8.4](#84-configure)) no `Couldn't register GPU cooling device`.
+The GPU is powered only when it is first opened, so the GPU SMMU must not be started before that. With patch 0301 the boot log has no `oxili_gfx3d_clk status stuck at 'off'` warnings (`sudo dmesg | grep -c "stuck at 'off'"` prints `0`), and with `DEVFREQ_THERMAL` ([8.4](#84-configure)) no `Couldn't register GPU cooling device`.
 
 ### 12.10 Suspend (s2idle)
 
-*(needs patches 0104, 0105, 0203, 0310, 0501 and 0503; Wi-Fi, Bluetooth, display and touch as in 12.5-12.8)*
+*(needs patches 0102, 0202, 0302, 0501 and 0502; Wi-Fi, Bluetooth, display and touch as in 12.5-12.8)*
 
 Only `s2idle` ("freeze") is offered (`cat /sys/power/mem_sleep` shows `[s2idle]`). **Unplug the USB cable first**: while a cable is connected, the USB controller blocks suspend (`Abort PM suspend!! (USB is outside LPM)`), as in the vendor kernel. Test over Wi-Fi (`ssh <user>@<Wi-Fi address>`), with a wakeup by the RTC after 20 seconds:
 
@@ -1288,15 +1282,15 @@ cat /sys/power/suspend_stats/success
 ip -br link show wlP1p1s0
 ```
 
-Expected: `USB=0` before the test; the display goes off and comes back by itself after about 20 seconds, with the console; `dmesg` shows `suspend entry (s2idle)` and `suspend exit`, and no `Abort`, `WARNING` or `SError`; the success counter has gone up; `wlP1p1s0` is `UP` again. The kernel clock stops while the phone sleeps, so the timestamps in `dmesg` do not show the 20 seconds of sleep. The detailed `talkman-pm` trace of every suspend step is at debug level since patch 0506 (needs `CONFIG_DYNAMIC_DEBUG` to switch it on).
+Expected: `USB=0` before the test; the display goes off and comes back by itself after about 20 seconds, with the console; `dmesg` shows `suspend entry (s2idle)` and `suspend exit`, and no `Abort`, `WARNING` or `SError`; the success counter has gone up; `wlP1p1s0` is `UP` again. The kernel clock stops while the phone sleeps, so the timestamps in `dmesg` do not show the 20 seconds of sleep. The detailed `talkman-pm` trace of every suspend step is at debug level since patch 0501 (needs `CONFIG_DYNAMIC_DEBUG` to switch it on).
 
-What happens during the sleep: the display is off, the GPU stays powered (as before), the PCIe controller and the Wi-Fi link stay up with their power domain in retention (patch 0203), the USB clocks stay on (the controller only goes to its low-power state with a cable connected). The CPUs reach their deepest idle state (A53: power collapse, A57: retention), but the L2 caches, the clusters and the rest of the SoC do not go to sleep, so the RPM never switches off the crystal or lowers the voltages. Power in `s2idle` is not reliably measured yet. Runs of 30 minutes gave between about 74 and 420 mA by the gauge's `charge_now`, but the gauge loses charge much faster at a lower state of charge (for example 74 mA at 51 → 49 %, 525 mA at 34 → 29 %), so runs at different charge levels cannot be compared, and an earlier comparison with and without the `*_ignore_unused` parameters is not conclusive. Awake with display and Wi-Fi on the phone draws about 0.6 A (summed `current_now`).
+What happens during the sleep: the display is off, the GPU stays powered (as before), the PCIe controller and the Wi-Fi link stay up with their power domain in retention (patch 0202), the USB clocks stay on (the controller only goes to its low-power state with a cable connected). The CPUs reach their deepest idle state (A53: power collapse, A57: retention), but the L2 caches, the clusters and the rest of the SoC do not go to sleep, so the RPM never switches off the crystal or lowers the voltages. Power in `s2idle` is not reliably measured yet. Runs of 30 minutes gave between about 74 and 420 mA by the gauge's `charge_now`, but the gauge loses charge much faster at a lower state of charge (for example 74 mA at 51 → 49 %, 525 mA at 34 → 29 %), so runs at different charge levels cannot be compared, and an earlier comparison with and without the `*_ignore_unused` parameters is not conclusive. Awake with display and Wi-Fi on the phone draws about 0.6 A (summed `current_now`).
 
-Before patch 0506 the `talkman-pm` trace put about 2000 lines into the log for every suspend; without `quiet` in the boot entry ([11](#11-grub-linux-boot-entries)) the console printed them after the resume, which took about 9 s. With `quiet` the resume took about 0.6 s.
+Before patch 0501 the `talkman-pm` trace put about 2000 lines into the log for every suspend; without `quiet` in the boot entry ([11](#11-grub-linux-boot-entries)) the console printed them after the resume, which took about 9 s. With `quiet` the resume took about 0.6 s.
 
 ### 12.11 Sensors
 
-*(IMU needs patches 0601 and 0602 and `INV_ICM20628` ([8.4](#84-configure)); the magnetometer mount matrix is in 0602; the barometer needs nothing)*
+*(IMU needs patch 0601 and `INV_ICM20628` ([8.4](#84-configure)); the magnetometer mount matrix is in 0601; the barometer needs nothing)*
 
 | Sensor | Chip | Bus, address | IIO name | Driver |
 |---|---|---|---|---|
@@ -1322,13 +1316,13 @@ Expected: the names `icm20628`, `2-000c` and `zpa2326` in the list; with the pho
 
 **Axes** (Linux convention, looking at the display: X to the right, Y to the top edge, Z out of the display). Tested on the IMU: lying flat display up `z` 9.38 m/s², standing on the bottom edge `y` 9.87 m/s², standing on the left edge (right edge up) `x` 9.92 m/s², a counter-clockwise turn on the table gives positive `z` rotation (up to about 1.1 rad/s). So the IMU needs no mount matrix (Windows `SEN1.AROT`/`GROT` are identity too).
 
-For the magnetometer, the vertical part of the Earth field was read with each axis pointing up and then down (the difference cancels the phone's own magnetic offset): X +0.83 G, Y -1.07 G, Z +0.77 G. Pointing up should give a negative difference (the field points down in Europe), so X and Z are inverted; patch 0602 describes this as the mount matrix (as Windows `SEN1.MROT`). The matrix does not change the raw values: programs such as `iio-sensor-proxy` apply it. The large constant part of the readings (for example `y` about -1.4 G in every position) comes from magnets and steel in the phone and has to be calibrated by software.
+For the magnetometer, the vertical part of the Earth field was read with each axis pointing up and then down (the difference cancels the phone's own magnetic offset): X +0.83 G, Y -1.07 G, Z +0.77 G. Pointing up should give a negative difference (the field points down in Europe), so X and Z are inverted; patch 0601 describes this as the mount matrix (as Windows `SEN1.MROT`). The matrix does not change the raw values: programs such as `iio-sensor-proxy` apply it. The large constant part of the readings (for example `y` about -1.4 G in every position) comes from magnets and steel in the phone and has to be calibrated by software.
 
 Not yet done for the IMU: buffered reading (FIFO), the interrupt line and the sample rate setting; values are read on demand.
 
 ### 12.12 USB-C (UC120)
 
-*(needs patches 0701-0703 and `SPMI_PMIC_CLKDIV=y` ([8.4](#84-configure)); host mode also 0106, 0507 and 0704)*
+*(needs patch 0701 and `SPMI_PMIC_CLKDIV=y` ([8.4](#84-configure)); host mode also 0102 and 0502)*
 
 The USB-C port is handled by the UC120, a Lattice iCE5LP2K FPGA on `blsp2_spi4`. Microsoft's UEFI loads its logic at every boot; Linux only drives it. It detects the cable and its orientation, reads the current the charger offers on the CC pin and carries the USB PD messages. The phone only charges at 5 V, but it speaks USB PD: a PD charger that gets no answer resets the connection and switches VBUS off again and again.
 
@@ -1385,7 +1379,7 @@ Expected: `supplying VBUS` and `USB host`; `new high-speed USB device`; `[source
 
 ### 12.13 Audio
 
-*(needs patches 0801-0805 and `QCOM_Q6V5_PAS=m`, see [8.4](#84-configure).)*
+*(needs patches 0801-0803 and `QCOM_Q6V5_PAS=m`, see [8.4](#84-configure).)*
 
 The audio DSP (ADSP) feeds the loudspeaker amplifier (TAS2553) over I2S and the codec (WCD9330: headphones, earpiece, microphones) over SLIMbus. There is one loudspeaker; its amplifier plays the average of left and right.
 
@@ -1411,9 +1405,9 @@ aplay -D plughw:0,0 /usr/share/sounds/alsa/Front_Center.wav
 
 Both settings survive a reboot (`alsa-utils` stores them).
 
-**Compressor.** Windows gives the amplifier 15 dB. To allow that without overloading the small speaker, the kernel uses a compressor of the ADSP firmware (patch 0803): what is louder than -15 dBFS is compressed 20:1, separately for low, middle and high tones. The values come from Microsoft's calibration file, but the compressor is switched off in it; using it is our addition. If the file is missing or the ADSP refuses the compressor, the kernel limits the gain to 13 (6 dB; our own careful limit, not a value from a data sheet) and logs `speaker compressor off, volume limited`. Quiet passages stay as they are. Measured on the phone with a loud 900 Hz tone: 3.7 dB less; the same module of the firmware, run in an emulator on the PC, gives 3.6 dB (900 Hz lies between two bands), and about 7 dB at 150 Hz.
+**Compressor.** Windows gives the amplifier 15 dB. To allow that without overloading the small speaker, the kernel uses a compressor of the ADSP firmware (patch 0802): what is louder than -15 dBFS is compressed 20:1, separately for low, middle and high tones. The values come from Microsoft's calibration file, but the compressor is switched off in it; using it is our addition. If the file is missing or the ADSP refuses the compressor, the kernel limits the gain to 13 (6 dB; our own careful limit, not a value from a data sheet) and logs `speaker compressor off, volume limited`. Quiet passages stay as they are. Measured on the phone with a loud 900 Hz tone: 3.7 dB less; the same module of the firmware, run in an emulator on the PC, gives 3.6 dB (900 Hz lies between two bands), and about 7 dB at 150 Hz.
 
-**Headphones.** Music plays with patch 0804. The codec starts a moment after the ADSP, and the sound card waits for it. `sudo dmesg | grep "9.6 MHz"` shows whether it gets its clock (`9.6 MHz clock ok`). Connect the playback device to it:
+**Headphones.** Music plays with patch 0803. The codec starts a moment after the ADSP, and the sound card waits for it. `sudo dmesg | grep "9.6 MHz"` shows whether it gets its clock (`9.6 MHz clock ok`). Connect the playback device to it:
 
 ```
 amixer -c 0 cset name='SLIMBUS_0_RX Audio Mixer MultiMedia1' on
@@ -1429,7 +1423,7 @@ amixer -c 0 cset name='RX2 Digital Volume' 54
 
 `RX1` is left, `RX2` right; 54 is -30 dB, 84 is 0 dB. ⚠️ Start low, before you put the headphones on. Playback runs only with a plug in the jack. Tested: left and right are correct, music is clean up to 0 dB (very loud).
 
-**Earpiece and microphones.** Patch 0805 adds them. The headset works: a plug with a microphone is recognized (`sudo dmesg | grep jack:`) and records. The earpiece plays clean speech up to the highest level tested (74, -10 dB). It takes the place of the headphones, both together do not work:
+**Earpiece and microphones.** Patch 0803 adds them. The headset works: a plug with a microphone is recognized (`sudo dmesg | grep jack:`) and records. The earpiece plays clean speech up to the highest level tested (74, -10 dB). It takes the place of the headphones, both together do not work:
 
 ```
 amixer -c 0 cset name='HPHL DAC Switch' off
@@ -1487,7 +1481,7 @@ Loudspeaker tested: sine tones, speech and music, clean at every step up to 15 d
 
 ### 12.14 Modem
 
-*(needs patch 0901.)*
+*(needs patch 0901, mobile data also 0902.)*
 
 > ⚠️ The partitions `MODEM_FS1`, `MODEM_FS2`, `MODEM_FSG` and `MODEM_FSC` hold the IMEI and the calibration of the radio. **Never write to them**, and have the backup from [3.3](#33-full-emmc-backup-linux). The setup below only reads them, and what the modem changes is kept in memory until it stops.
 
@@ -1541,7 +1535,53 @@ What `lumia-modem` does, in the order of the LineageOS port for this phone:
 
 If the phone does not start any more because of the modem, put the SD card into the PC and mask the service there: `sudo ln -sf /dev/null /mnt/lumia-root/etc/systemd/system/rmtfs.service`.
 
-Tested with a Telekom SIM without a PIN: registered on LTE, ModemManager shows the network and the signal, the modem can be stopped and started again. Not yet: mobile data (ModemManager can not set up the data format), SMS, calls, GPS, a SIM with a PIN, suspend with the modem running, the second SIM of the RM-1116.
+**Mobile data.** ModemManager needs a small patch: it looks for a service on the control port that this modem only has elsewhere, and asks for bigger packets than the driver has room for. Rebuild Debian's package with it, on the phone, with `modem/` copied to `/tmp`:
+
+```
+V=$(dpkg-query -W -f '${source:Version}' modemmanager); echo $V
+echo "deb-src http://deb.debian.org/debian trixie main" | sudo tee /etc/apt/sources.list.d/mm-src.list
+sudo apt update
+sudo apt-get build-dep -y -o APT::Get::Build-Dep-Automatic=true modemmanager=$V
+mkdir -p ~/mm && cd ~/mm && apt-get source modemmanager=$V
+cd ~/mm/modemmanager-*/ && patch -p1 < /tmp/modem/modemmanager-ipa-v2.patch
+printf 'modemmanager (%s+lumia1) trixie; urgency=medium\n\n  * Mobile data over the IPA v2 of the MSM8994\n\n -- lumia <root@localhost>  %s\n\n' "$V" "$(date -R)" | cat - debian/changelog > /tmp/changelog && cp /tmp/changelog debian/changelog
+DEB_BUILD_OPTIONS=nocheck dpkg-buildpackage -B -uc -us
+sudo apt install ~/mm/modemmanager_*_arm64.deb ~/mm/libmm-glib0_*_arm64.deb
+sudo apt-mark hold modemmanager libmm-glib0
+```
+
+The patch is for version 1.24.0. `hold` keeps updates from replacing the package. Afterwards remove `~/mm` and `/etc/apt/sources.list.d/mm-src.list`, and the packages for the build with `sudo apt autoremove`.
+
+**Access point (APN).** It depends on the operator and is not on the SIM; Android looks it up in a table. `lumia-apn` does the same: it reads the operator of the SIM from ModemManager, picks the entry from the table of LineageOS (`apns-conf.xml`) by the rules of Android, and writes it to the connection `mobile`. With another SIM it does so again, without a restart. With `modem/` still in `/tmp`:
+
+```
+sudo apt install python3-gi
+sudo install -m 755 /tmp/modem/lumia-apn /usr/local/sbin/lumia-apn
+sudo install -D -m 644 /tmp/modem/apns-conf.xml /usr/local/share/lumia-modem/apns-conf.xml
+sudo install -m 644 /tmp/modem/systemd/system/lumia-apn.service /etc/systemd/system/lumia-apn.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now lumia-apn.service
+```
+
+It prints what it found, for example `SIM of 26201: internet.v6.telekom set`. Then switch mobile data on:
+
+```
+sudo journalctl -b -u lumia-apn -o cat
+sudo nmcli connection up mobile
+```
+
+Mobile data is off after a start. `sudo nmcli connection modify mobile connection.autoconnect yes` switches it on for good. Wi-Fi stays the preferred way out while it is connected.
+
+`lumia-apn` overwrites the access data in `mobile`. For an operator that is not in the table, or for other access data, make a connection of your own with another name.
+
+Two things to know when doing that by hand:
+
+- LTE needs the access point twice: for the data, and already for the registration (`gsm.initial-eps-bearer-apn`). This modem has none stored for the registration. Without it the phone registers, but every connection fails (`apn-mismatch`).
+- `gsm.initial-eps-bearer-noauth` is on by default and has to be `no` when there is a user and a password, and the methods that the modem does not know have to be refused (`gsm.initial-eps-bearer-refuse-eap`, `-mschap`, `-mschapv2`). Otherwise ModemManager compares the settings with what the modem gives back, finds a difference and gives up; NetworkManager reports that the APN could not be selected.
+
+⚠️ Some operators give IPv6 only and translate to IPv4 in their network (Telekom Germany with `internet.v6.telekom`). Names work that way; programs that use IPv4 addresses directly need a translation on the phone as well (464XLAT), which is not set up yet.
+
+Tested with a Telekom SIM without a PIN: the modem starts at boot and stops at shutdown, registers on LTE, and mobile data works after a start (IPv6, 7 MB/s down, 2.5 MB/s up, about 22 ms). The choice of the access point was tested for the other operators of the table with a simulated SIM only. Not yet: SMS, calls, GPS, a SIM with a PIN, suspend with the modem running, the second SIM of the RM-1116.
 
 ## 13. Debugging without a keyboard
 
@@ -1614,26 +1654,26 @@ Both are back to normal after a reboot.
 
 | Area | Status |
 |---|---|
-| USB gadget / networking | ✅ With the USB patches 01xx (see [8.3](#83-apply-the-patches)) and the gadget script in [10.5](#105-usb-networking-ncm-gadget-needs-the-usb-patches-01xx). Background: Lumia UEFI leaves the Synopsys USB2 PHY uninitialised (no D+ pull-up) and the primary USB port is not routed to DWC3, so without 0101-0104 the UDC stays `not attached` and the PC sees nothing. We diagnosed this independently; the fix comes from the Lumia 950 port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman). |
+| USB gadget / networking | ✅ With the USB patches 01xx (see [8.3](#83-apply-the-patches)) and the gadget script in [10.5](#105-usb-networking-ncm-gadget-needs-the-usb-patches-01xx). Background: Lumia UEFI leaves the Synopsys USB2 PHY uninitialised (no D+ pull-up) and the primary USB port is not routed to DWC3, so without 0101 and 0102 the UDC stays `not attached` and the PC sees nothing. We diagnosed this independently; the fix comes from the Lumia 950 port [linux-talkman](https://github.com/ankitsagwekar/linux-talkman). |
 | USB: controller does not start at boot | ⚠️ Workaround. After the gadget is bound at boot, the UDC stays `not attached` (`DCTL.RUN_STOP = 0`), although runtime PM is off for the controller. `echo disconnect`, then `echo connect` to `/sys/class/udc/f9200000.usb/soft_connect` starts it; the gadget script does this. Cause unknown. |
-| USB: SSH extremely slow (fixed) | ✅ Fixed by patch 0104. Symptom: an SSH login took 50 s to 3 min, while `ping` was fast. A capture (`tcpdump`) showed that packets written by programs (sshd) stuck on the phone until the PC sent something again, often a TCP retransmission seconds later. Cause: the phone advertised USB2 LPM (Link Power Management), the PC put the idle link to sleep, and the phone did not wake it up. Proof: `echo n \| sudo tee /sys/bus/usb/devices/<port>/power/usb2_hardware_lpm` on the PC made the login take seconds. Patch 0104 stops the phone from advertising LPM, so no setting on the PC is needed. |
+| USB: SSH extremely slow (fixed) | ✅ Fixed by patch 0102. Symptom: an SSH login took 50 s to 3 min, while `ping` was fast. A capture (`tcpdump`) showed that packets written by programs (sshd) stuck on the phone until the PC sent something again, often a TCP retransmission seconds later. Cause: the phone advertised USB2 LPM (Link Power Management), the PC put the idle link to sleep, and the phone did not wake it up. Proof: `echo n \| sudo tee /sys/bus/usb/devices/<port>/power/usb2_hardware_lpm` on the PC made the login take seconds. Patch 0102 stops the phone from advertising LPM, so no setting on the PC is needed. |
 | Flash mode via Volume Up | Phone shows up as `QUALCOMM MSM DEVICE` (`USB\VID_045E&PID_062A`) without a matching driver on Windows 11, WPinternals does not detect it. Keep Windows 10 Mobile as the default boot entry and use WPinternals from there. |
-| Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving is off** (`wifi.powersave = 2`): with it on, the firmware fetches buffered frames only about once a second (pings 150-800 ms); it would save about 100 mA. Cause open, see [12.5](#125-wi-fi). Notes: it uses the phone's own board data (patch 0204 and `board-2.bin`, see [12.5](#125-wi-fi)); the phone's own MAC address comes from the DPP partition (see [12.5](#125-wi-fi)). |
-| USB: cable unplug | ✅ Noticed with patches 0503 and 0104: the charger reports the cable as an extcon device (`/sys/class/extcon/extcon0/state`: `USB=1`/`USB=0`) and the USB driver then switches its forced "VBUS valid" off and on. After unplugging, `/sys/class/net/usb0/carrier` is `0`; after plugging in again it is `1` and USB networking works. Before, the forced "VBUS valid" stayed on, so `usb0` stayed up. ⚠️ If the phone boots **without** a cable, "VBUS valid" is still switched on at boot and only switched off at the first unplug (start-up logic of the USB driver). |
-| Suspend (`s2idle`) | ✅ With patches 0104, 0105, 0203, 0310, 0501 and 0503 and the USB cable unplugged ([12.10](#1210-suspend-s2idle)): tested once with a 20-second sleep and a wakeup by the RTC; display, console and Wi-Fi come back. With a cable connected, suspend is aborted (as in the vendor kernel). Not yet tested: wakeup by the power key, several suspends in a row, long sleeps, power consumption during sleep. Only `s2idle` is offered (`/sys/power/mem_sleep`). Planned: let the USB controller and the PCIe link go to their low-power states during sleep (vendor kernel behaviour). |
-| IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0302). The GPU SMMU starts only once the GPU is first used (patch 0308); before that it logged `oxili_gfx3d_clk status stuck at 'off'` warnings at every boot. |
-| Display (`msm`) | ✅ Works with the display patches 03xx ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults, turning the display off and on. **Green display:** on some boots green stripes appeared and grew until the whole display glowed green, because the kernel switched the OLED supplies on by itself, before the panel was initialised. Patch 0312 leaves that to the panel, as Microsoft's UEFI does. With it: seven boots and one cold start with the battery removed, no green. If it ever comes back, switch the display off at once. |
-| USB-C (UC120) | ✅ Charging with patches 0701-0703 ([12.12](#1212-usb-c-uc120)): plug orientation, Type-C current, USB PD at 5 V. Tested with a USB-C PD charger (cable both ways round, unplugging, booting with it connected), a USB-A-to-C cable, several reboots and a cold start with the battery removed. ✅ Host mode with 5 V for the device (patches 0106, 0507, 0701, 0702, 0704): a USB stick runs at high speed and reads 200 MiB without errors; unplugging, charging and USB networking to the PC work afterwards. ✅ A keyboard (Keychron K2 Pro) works through a USB-A-to-C adapter. ❌ The same keyboard connected directly to the phone, without the adapter, is not detected (no `attached` message); not known yet whether the cause is the keyboard, the cable or the phone. ⚠️ Not tested yet: hubs, role swaps with a hub that has its own charger, low battery cut-off. ❌ Not yet: DisplayPort, SuperSpeed. |
+| Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving is off** (`wifi.powersave = 2`): with it on, the firmware fetches buffered frames only about once a second (pings 150-800 ms); it would save about 100 mA. Cause open, see [12.5](#125-wi-fi). Notes: it uses the phone's own board data (patch 0203 and `board-2.bin`, see [12.5](#125-wi-fi)); the phone's own MAC address comes from the DPP partition (see [12.5](#125-wi-fi)). |
+| USB: cable unplug | ✅ Noticed with patches 0102 and 0502: the charger reports the cable as an extcon device (`/sys/class/extcon/extcon0/state`: `USB=1`/`USB=0`) and the USB driver then switches its forced "VBUS valid" off and on. After unplugging, `/sys/class/net/usb0/carrier` is `0`; after plugging in again it is `1` and USB networking works. Before, the forced "VBUS valid" stayed on, so `usb0` stayed up. ⚠️ If the phone boots **without** a cable, "VBUS valid" is still switched on at boot and only switched off at the first unplug (start-up logic of the USB driver). |
+| Suspend (`s2idle`) | ✅ With patches 0102, 0202, 0302, 0501 and 0502 and the USB cable unplugged ([12.10](#1210-suspend-s2idle)): tested once with a 20-second sleep and a wakeup by the RTC; display, console and Wi-Fi come back. With a cable connected, suspend is aborted (as in the vendor kernel). Not yet tested: wakeup by the power key, several suspends in a row, long sleeps, power consumption during sleep. Only `s2idle` is offered (`/sys/power/mem_sleep`). Planned: let the USB controller and the PCIe link go to their low-power states during sleep (vendor kernel behaviour). |
+| IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0301). The GPU SMMU starts only once the GPU is first used (patch 0301); before that it logged `oxili_gfx3d_clk status stuck at 'off'` warnings at every boot. |
+| Display (`msm`) | ✅ Works with the display patches 03xx ([12.6](#126-display-driver-msm)): MDP5, both DSI links and the Sergej panel, console at 1440x2560, no SMMU faults, turning the display off and on. **Green display:** on some boots green stripes appeared and grew until the whole display glowed green, because the kernel switched the OLED supplies on by itself, before the panel was initialised. Patch 0303 leaves that to the panel, as Microsoft's UEFI does. With it: seven boots and one cold start with the battery removed, no green. If it ever comes back, switch the display off at once. |
+| USB-C (UC120) | ✅ Charging with patch 0701 ([12.12](#1212-usb-c-uc120)): plug orientation, Type-C current, USB PD at 5 V. Tested with a USB-C PD charger (cable both ways round, unplugging, booting with it connected), a USB-A-to-C cable, several reboots and a cold start with the battery removed. ✅ Host mode with 5 V for the device (patches 0102, 0502 and 0701): a USB stick runs at high speed and reads 200 MiB without errors; unplugging, charging and USB networking to the PC work afterwards. ✅ A keyboard (Keychron K2 Pro) works through a USB-A-to-C adapter. ❌ The same keyboard connected directly to the phone, without the adapter, is not detected (no `attached` message); not known yet whether the cause is the keyboard, the cable or the phone. ⚠️ Not tested yet: hubs, role swaps with a hub that has its own charger, low battery cut-off. ❌ Not yet: DisplayPort, SuperSpeed. |
 | Bluetooth | ✅ With the Bluetooth patches 04xx: `hci0` comes up on the first try, loads its firmware and uses the phone's own address from the DPP; scanning (BR/EDR and LE) and pairing work ([12.7](#127-bluetooth)). Tested: pairing with a phone (Secure Simple Pairing). Headphones connect by themselves and play music, with `Client = false` in BlueZ's `main.conf` ([12.7](#127-bluetooth)). ⚠️ Seen once: after the firmware setup the controller did not answer the next `HCI_Reset` (`Bluetooth: hci0: Opcode 0x0c03 failed: -110`), so there was no controller (`btmgmt info`: `Index list with 0 items`); after a reboot it worked. Cause unknown. |
 | GPU (Adreno 430) | ✅ Works without changes ([12.9](#129-gpu-adreno-430)): freedreno `FD430` with OpenGL 3.1 / OpenGL ES 3.1, `kmscube` renders on the display without kernel errors. 30-50 fps in `kmscube` (not examined; CPU frequency scaling is off). Not yet tested: a graphical session, long runs, suspend. |
 | Touchscreen (Synaptics S3708, RMI4) | ✅ Works without changes ([12.8](#128-touchscreen)): reported range matches the panel (0-1439 x 0-2559), origin at the top left, multi-touch (separate slots per finger). Not yet tested in a graphical session. |
-| Sensors | ✅ IMU (accelerometer, gyroscope, temperature) with patches 0601-0602, magnetometer (with mount matrix, 0602) and barometer, see [12.11](#1211-sensors). Axes checked on the phone. Not yet: buffered/interrupt-driven IMU readings, a test with `iio-sensor-proxy` (screen rotation), compass calibration. Proximity and ambient light sensor not looked at yet. |
-| Audio | ✅ Loudspeaker with patches 0801-0803 ([12.13](#1213-audio)): music and speech, clean up to the 15 dB gain of Windows, with a compressor to protect the speaker. ✅ Headphones with patch 0804: music plays, the jack is detected. ✅ Earpiece, all four microphones, headset microphone and its detection with patch 0805. ✅ Switching between loudspeaker and headphones by itself with PipeWire and `ucm2/`. ✅ Bluetooth headphones, voice and microphone of a Bluetooth headset ([12.7](#127-bluetooth)). ⚠️ Phone calls are not set up yet. |
-| Modem | ✅ With patch 0901 and `modem/` ([12.14](#1214-modem)): starts and stops, SIM, registered on LTE, ModemManager. ⚠️ Not yet: mobile data, calls, GPS. SMS and a SIM with a PIN are not tested. |
+| Sensors | ✅ IMU (accelerometer, gyroscope, temperature) with patch 0601, magnetometer (with mount matrix, 0601) and barometer, see [12.11](#1211-sensors). Axes checked on the phone. Not yet: buffered/interrupt-driven IMU readings, a test with `iio-sensor-proxy` (screen rotation), compass calibration. Proximity and ambient light sensor not looked at yet. |
+| Audio | ✅ Loudspeaker with patches 0801 and 0802 ([12.13](#1213-audio)): music and speech, clean up to the 15 dB gain of Windows, with a compressor to protect the speaker. ✅ Headphones with patch 0803: music plays, the jack is detected. ✅ Earpiece, all four microphones, headset microphone and its detection with patch 0803. ✅ Switching between loudspeaker and headphones by itself with PipeWire and `ucm2/`. ✅ Bluetooth headphones, voice and microphone of a Bluetooth headset ([12.7](#127-bluetooth)). ⚠️ Phone calls are not set up yet. |
+| Modem | ✅ With patch 0901 and `modem/` ([12.14](#1214-modem)): starts and stops, SIM, registered on LTE, ModemManager. Mobile data with patch 0902, the patched ModemManager and `lumia-apn`, which picks the access point for the SIM. ⚠️ IPv4 addresses are not reachable with operators that give IPv6 only. ⚠️ SMS and a SIM with a PIN are not tested. ⚠️ When the modem stops, the log shows `ipa_cmd_pipeline_clear_wait time out` and stopping takes a second longer; the modem still stops and starts again. Cause open. Not yet: calls, GPS. |
 | CPU cores | ✅ All 8 cores online (`CONFIG_NR_CPUS=8` in `mmo_defconfig`). Load test (a shell loop on every core at once for 2.5 minutes, no hang; PMIC temperature 47 °C → 56 °C) was done with the previous Android4Lumia kernel. |
 | Temperature sensors | ✅ `/sys/class/thermal`: one sensor per CPU core (`cpu0-thermal` … `cpu7-thermal`), GPU, eMMC, PMIC, battery and others. `pa-therm1` and `quiet-therm` read -40 °C (not connected). |
-| Battery (fuel gauge) | ✅ `/sys/class/power_supply/battery`: capacity, `charge_now`, voltage, current, temperature, with the BV-T4D 3340 mAh profile (`microsoft_bvt4d_3340mah`). **Empty battery:** as in Windows, the phone shuts down by itself at 1 % when no charger is connected, and also at 3.2 V in case the percentage is wrong (patch 0507). Tested: at 1 % (3.31 V under load) it shut down cleanly. Microsoft's UEFI starts an operating system only from 7 %, so charge it first. Current is negative while discharging (about -0.6 A at idle with display and Wi-Fi on). The profile is byte for byte the one Microsoft stores on the phone (`PLAT` partition, `PROVISION/BATTERY.PROVISION`). Patch 0504 measures the real capacity while charging from at most 15 % up to full without interruption; the result is `charge_full`, and `sudo dmesg \| grep "capacity"` shows the measured value. One charge moves `charge_full` by at most +0.5 % or -10 %, so an aged battery needs several. Tested with one complete charge: the measurement starts, ends with status `Full` and the new value is stored. The measured value was not checked against an external meter; it depends on the individual battery and its age. `charge_now` uses the learned value; the percentage comes from the gauge and is not corrected by it. |
-| Charging (SMBCHG) | ✅ On wall chargers (tested with two that did not charge before 0502/0503, one of them a USB-C PD charger) and when booting with the charger connected: `qcom-smbchg-usb` `online=1`, `usb_type` DCP, `charge_type` Fast, battery `Charging` at about +1.2 to +1.35 A; plugging and unplugging are detected within seconds. 5 V only: no Quick Charge (the phone does not support it). From USB-C chargers the phone draws up to 3 A at 5 V, as agreed over USB PD or signalled on the CC pin ([12.12](#1212-usb-c-uc120); tested with a charger that offers 2.4 A). Charging ends by itself: from 72 % to 100 %, then status `Full`, about 0 A at 4.33 V, battery at 38.5 °C. Tested with a warm battery: at 43 °C the current drops from 2 A to 0.95 A, the battery cools down slowly, and at 40 °C the full current is back; it stayed below the 45 °C limit of the charger. Not yet tested: the limits for a cold battery, the time limit, charging from a PC port, recharging at 95 %. **Settings** (patch 0507): `echo 80 \| sudo tee /sys/class/power_supply/battery/charge_control_end_threshold` stops charging at 80 %; it goes on at `charge_control_start_threshold`, by default 5 % lower. `echo 1000000 \| sudo tee /sys/class/power_supply/qcom-smbchg-usb/constant_charge_current` limits the charge current to 1 A (0.3 to 2 A). Both are back to the defaults after a reboot; to keep them, put e.g. `w /sys/class/power_supply/battery/charge_control_end_threshold - - - - 80` into `/etc/tmpfiles.d/charging.conf`. With a limit below 100 % the capacity is not measured. Both tested; at the limit the status is `Not charging`, about 0 A into the battery. ⚠️ The limit works only while the system is awake: a charge that goes on during suspend stops only after the wake-up. |
+| Battery (fuel gauge) | ✅ `/sys/class/power_supply/battery`: capacity, `charge_now`, voltage, current, temperature, with the BV-T4D 3340 mAh profile (`microsoft_bvt4d_3340mah`). **Empty battery:** as in Windows, the phone shuts down by itself at 1 % when no charger is connected, and also at 3.2 V in case the percentage is wrong (patch 0502). Tested: at 1 % (3.31 V under load) it shut down cleanly. Microsoft's UEFI starts an operating system only from 7 %, so charge it first. Current is negative while discharging (about -0.6 A at idle with display and Wi-Fi on). The profile is byte for byte the one Microsoft stores on the phone (`PLAT` partition, `PROVISION/BATTERY.PROVISION`). Patch 0502 measures the real capacity while charging from at most 15 % up to full without interruption; the result is `charge_full`, and `sudo dmesg \| grep "capacity"` shows the measured value. One charge moves `charge_full` by at most +0.5 % or -10 %, so an aged battery needs several. Tested with one complete charge: the measurement starts, ends with status `Full` and the new value is stored. The measured value was not checked against an external meter; it depends on the individual battery and its age. `charge_now` uses the learned value; the percentage comes from the gauge and is not corrected by it. |
+| Charging (SMBCHG) | ✅ On wall chargers (tested with two that did not charge before 0502, one of them a USB-C PD charger) and when booting with the charger connected: `qcom-smbchg-usb` `online=1`, `usb_type` DCP, `charge_type` Fast, battery `Charging` at about +1.2 to +1.35 A; plugging and unplugging are detected within seconds. 5 V only: no Quick Charge (the phone does not support it). From USB-C chargers the phone draws up to 3 A at 5 V, as agreed over USB PD or signalled on the CC pin ([12.12](#1212-usb-c-uc120); tested with a charger that offers 2.4 A). Charging ends by itself: from 72 % to 100 %, then status `Full`, about 0 A at 4.33 V, battery at 38.5 °C. Tested with a warm battery: at 43 °C the current drops from 2 A to 0.95 A, the battery cools down slowly, and at 40 °C the full current is back; it stayed below the 45 °C limit of the charger. Not yet tested: the limits for a cold battery, the time limit, charging from a PC port, recharging at 95 %. **Settings** (patch 0502): `echo 80 \| sudo tee /sys/class/power_supply/battery/charge_control_end_threshold` stops charging at 80 %; it goes on at `charge_control_start_threshold`, by default 5 % lower. `echo 1000000 \| sudo tee /sys/class/power_supply/qcom-smbchg-usb/constant_charge_current` limits the charge current to 1 A (0.3 to 2 A). Both are back to the defaults after a reboot; to keep them, put e.g. `w /sys/class/power_supply/battery/charge_control_end_threshold - - - - 80` into `/etc/tmpfiles.d/charging.conf`. With a limit below 100 % the capacity is not measured. Both tested; at the limit the status is `Not charging`, about 0 A into the battery. ⚠️ The limit works only while the system is awake: a charge that goes on during suspend stops only after the wake-up. |
 | CPU frequency | ⚠️ No CPU frequency scaling: the cores run at the clocks the Lumia UEFI sets. A shell loop runs about 25 times slower than on a desktop PC. This kernel has a CPU clock driver (`QCOM_CLK_CPU_MSM8994`) with `cpufreq-dt`, but it is turned off in [8.4](#84-configure): linux-talkman used the same kind of driver on the Lumia 950 and dropped it (changing the A57 clock hangs the phone, A53-only scaling froze under load, small gain). Not tested on the 950 XL. |
 | Clock (RTC) | ⚠️ The PM8994 RTC is detected (`rtc-pm8xxx`) but counts from 1970, so the kernel cannot take the time from it. The Windows-on-Qualcomm offset in the UEFI variable `RTCInfo` (`qcom,uefi-rtc-info`) does not work: the variable does not exist, and Lumia UEFI does not keep UEFI variables across reboots (the counter variable `MTC` reads 1 after every boot). Setting the RTC directly is **not possible**: with `allow-set-time` in the device tree, `hwclock -w` reset the phone instantly, and the RTC was unchanged. Do not add `allow-set-time`. Without it the driver refuses writes before they reach the hardware. Workaround: `systemd-timesyncd`, see [12.3](#123-time-systemd-timesyncd). |
 | Power key | ✅ Clean shutdown. |
@@ -1641,17 +1681,66 @@ Both are back to normal after a reboot.
 
 ---
 
-## 15. Hardware bring-up plan
+## 15. Hardware status
 
-1. Debug channel: framebuffer console ✅, USB networking/SSH ✅
-2. Basics: eMMC/SD ✅, 8 cores ✅, thermal sensors ✅, battery gauge ✅, charging ✅ (wall charger, USB-C PD), CPU frequency ❌
-3. Display (MDSS/DSI panel) ✅, IOMMUs ✅ (display SMMU), touch (RMI4) ✅, GPU (Adreno 430, freedreno) ✅
-4. Wi-Fi ✅, Bluetooth ✅
-5. Suspend ✅ (s2idle, basic), charge limit (built in, not during suspend), battery capacity learning ✅, USB-C (UC120): charging ✅, host mode ✅ (USB stick)
-6. Audio: loudspeaker ✅ (TAS2553), headphones ✅ (WCD9330), earpiece ✅, microphones ✅, headset microphone ✅, automatic switching ✅ (cable, Bluetooth), Bluetooth headphones ✅, Bluetooth headset microphone ✅, phone calls
-7. Modem: start ✅, SIM and LTE registration ✅ (ModemManager), mobile data, SMS, calls, SIM PIN
-8. Camera (CAMSS, IMX230)
-9. GPS, NFC, vibrator, sensors (IMU ✅, magnetometer ✅, barometer ✅, proximity/ambient light)
+✅ works on the phone · 🟡 works in part or is not tested · ❌ not started
+
+The list comes from the device trees of this kernel and of the [Android port](https://github.com/giannoccarol/linux) for this phone, checked against the ACPI tables of the phone (`PLAT` partition, `ACPI/dsdt.aml` and `ssdt.aml`), where Windows finds its hardware, and against Microsoft's drivers. Details are in [Known issues](#14-known-issues).
+
+| Hardware | Chip | Status | Missing | More |
+|---|---|---|---|---|
+| **System** | | | | |
+| CPU, 8 cores | MSM8994 | 🟡 | frequency scaling, the cores run at a fixed clock | [8.4](#84-configure) |
+| eMMC, microSD | | ✅ | | |
+| Clock (RTC) | PM8994 | 🟡 | counts from 1970, the time comes from the network | [12.3](#123-time-systemd-timesyncd) |
+| Temperature sensors | | ✅ | | |
+| Suspend (s2idle) | | 🟡 | long sleeps, sleep with the modem running | [12.10](#1210-suspend-s2idle) |
+| Power key | PM8994 | ✅ | | |
+| TPM 2.0 | firmware in TrustZone | ❌ | | |
+| Status LED | PMI8994 | ❌ | the ACPI tables list an LED controller; not known whether an LED is connected | |
+| Volume and camera keys | | 🟡 | in the device tree, no test recorded | |
+| **Display and input** | | | | |
+| AMOLED 1440x2560 | "Sergej" panel | ✅ | | [12.6](#126-display-driver-msm) |
+| Touch | Synaptics S3708 | ✅ | test in a graphical session | [12.8](#128-touchscreen) |
+| GPU | Adreno 430 | ✅ | test in a graphical session, long load | [12.9](#129-gpu-adreno-430) |
+| Glance (always-on clock), double tap to wake | panel, touch | ❌ | | |
+| Video codec | Venus | ❌ | | |
+| Vibration | PMI8994 | ❌ | | |
+| **Power and USB** | | | | |
+| Battery gauge | PMI8994 | ✅ | | |
+| Charging by cable | SMBCHG, UC120 | ✅ | limits for a cold battery, days on the charger | [12.12](#1212-usb-c-uc120) |
+| Wireless charging (Qi) | | ❌ | | |
+| USB to the PC, USB stick, keyboard | UC120 | ✅ | hubs, SuperSpeed | [12.12](#1212-usb-c-uc120) |
+| Video out over USB-C | ANX7816 | ❌ | | |
+| Battery authentication (BIF) | PMI8994 | ❌ | Windows checks that the battery is genuine; not needed for charging | |
+| **Audio** | | | | |
+| Loudspeaker | TAS2553 | ✅ | | [12.13](#1213-audio) |
+| Headphones, earpiece, 4 microphones, headset | WCD9330 | ✅ | | [12.13](#1213-audio) |
+| Sound in calls | | ❌ | | |
+| FM radio | Si4705 | ❌ | Linux needs another driver: the one in the device tree (`si470x`) is for chips that are controlled differently | |
+| **Radio** | | | | |
+| Wi-Fi | QCA6174 | ✅ | power saving | [12.5](#125-wi-fi) |
+| Bluetooth, with audio | QCA6174 | ✅ | | [12.7](#127-bluetooth) |
+| Modem: SIM, LTE registration | MSM8994 | ✅ | SIM with a PIN | [12.14](#1214-modem) |
+| Mobile data | IPA v2.0 | ✅ | IPv4 with operators that give IPv6 only | [12.14](#1214-modem) |
+| SMS | | 🟡 | not tested | |
+| Calls | | ❌ | | |
+| GPS | | ❌ | | |
+| NFC | PN547 | ❌ | | |
+| **Sensors** | | | | |
+| Accelerometer, gyroscope | ICM-20628 | ✅ | screen rotation in a graphical session | [12.11](#1211-sensors) |
+| Magnetometer | AK09912 | ✅ | calibration | [12.11](#1211-sensors) |
+| Barometer | ZPA2326 | ✅ | | [12.11](#1211-sensors) |
+| Proximity, ambient light | QPDS-T900, like the APDS-9930 | ❌ | Linux has a driver (`tsl2772`), it is switched off | |
+| Step counter, activity, gestures | audio DSP | ❌ | Windows computes them in the DSP | |
+| Hall sensors, front and back (flip cover) | GPIO 42, 75 | 🟡 | in the device tree (`gpio-keys`), not tested | |
+| Grip sensor in the sides | AD7147 | ❌ | Microsoft has a driver, but the ACPI tables of this phone do not list the chip; not known whether it is fitted | |
+| **Cameras** | | | | |
+| Rear camera | IMX230 | ❌ | | |
+| Front camera | VS6955 | ❌ | | |
+| Iris camera, infrared light | Toshiba CK71 | ❌ | needs the other cameras first | |
+| Camera flash, three LEDs | | ❌ | | |
+| JPEG encoder | MSM8994 | ❌ | | |
 
 ---
 
@@ -1674,7 +1763,7 @@ Both are back to normal after a reboot.
 - Konrad Dybcio, Gustave Monce: mainline device trees and USB support for MSM8994 / Lumia 950 (XL)
 - EpicLPer ([EpicLPer/linux](https://github.com/EpicLPer/linux)): the kernel this guide builds on (`octagon-next`), with PCIe and QCA6174 Wi-Fi, charger, fuel gauge and audio for the Lumia 950 XL
 - [Android4Lumia950](https://github.com/Android4Lumia950): mainline kernel work, UC120 driver (kernel base of earlier versions of this guide)
-- Ankit ([linux-talkman](https://github.com/ankitsagwekar/linux-talkman), postmarketOS port for the Lumia 950): USB2 PHY init, D+ pull-up, PHY CSR wake and TCSR port routing (patches 0101-0103 in this repo), the device tree changes that patch 0104 adapts, and the PCIe fixes in patches 0201-0202
+- Ankit ([linux-talkman](https://github.com/ankitsagwekar/linux-talkman), postmarketOS port for the Lumia 950): USB2 PHY init, D+ pull-up, PHY CSR wake and TCSR port routing (patch 0101 in this repo), the device tree changes that patch 0102 adapts, and the PCIe fixes in patch 0201
 - Lorenzo Giannoccaro ([LineageOS port for the Lumia 950 XL](https://github.com/giannoccarol/linux/tree/lineage-24-cityman)) and davigamer987 (msm8994-mainline): the clock of the modem registers, and the messages and their order in `modem/lumia-modem`
 - René Lergner (HeathCliff74): [WPinternals](https://github.com/ReneLergner/WPinternals)
 
@@ -1683,4 +1772,4 @@ Both are back to normal after a reboot.
 This repository is licensed under the **GNU General Public License v2.0** (see `LICENSE`), the same license as the Linux kernel.
 
 - `patches/`: changes to the Linux kernel, licensed under GPL-2.0 like the files they modify. Each patch keeps its original author.
-- `modem/`, guide, scripts and configuration snippets: GPL-2.0.
+- `modem/`, guide, scripts and configuration snippets: GPL-2.0. Except `modem/apns-conf.xml`: the table of [LineageOS](https://github.com/LineageOS/android_vendor_apn) (Google, The LineageOS Project), Apache-2.0, see `modem/apns-conf.LICENSE`.

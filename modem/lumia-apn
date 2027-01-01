@@ -1,0 +1,221 @@
+#!/usr/bin/python3 -u
+# SPDX-License-Identifier: GPL-2.0-only
+"""Give the connection "mobile" of NetworkManager the access point of the SIM.
+
+The name of the access point (APN) depends on the operator and is not on the
+SIM. Android has a table of all operators and picks the entry for the SIM. This
+does the same with the table of LineageOS (apns-conf.xml), and with the rules
+of Android (TelephonyProvider and DataProfileManager):
+
+- Entries with the operator of the SIM and a further mark of it (group, name or
+  start of the IMSI, for brands in the network of someone else) come first,
+  then those with the operator alone.
+- Data uses the first entry for "default". The registration in LTE uses the
+  first one for "ia" (initial attach), and if there is none that for "default".
+
+Not taken over: entries found only through Android's own carrier numbers.
+
+ModemManager tells when a SIM is there, so a changed SIM needs no restart. The
+connection is bound to the operator: with another SIM NetworkManager does not
+use it until the new values are in. Nothing that identifies the SIM is printed.
+"""
+import os
+import subprocess
+import sys
+import xml.etree.ElementTree as ElementTree
+
+from gi.repository import Gio, GLib
+
+CONNECTION = "mobile"
+TABLE = "/usr/local/share/lumia-modem/apns-conf.xml"
+MM = "org.freedesktop.ModemManager1"
+# The marks of the SIM are read one after the other
+SETTLE_MS = 2000
+# Android's number for LTE in bearer_bitmask
+LTE = "14"
+# authtype in the table: 0 none, 1 PAP, 2 CHAP, 3 PAP or CHAP
+METHODS = {"0": (), "1": ("pap",), "2": ("chap",), "3": ("pap", "chap")}
+ALL_METHODS = ("eap", "pap", "chap", "mschap", "mschapv2")
+
+
+def starts_with(text, pattern):
+    """Like Android: an x in the pattern is any digit."""
+    return len(text) >= len(pattern) > 0 and all(
+        p in "xX" or p == t for p, t in zip(pattern, text))
+
+
+def has_mark(entry, sim):
+    kind, data = entry.get("mvno_type"), entry.get("mvno_match_data", "")
+    if kind == "spn":
+        return bool(data) and sim["spn"].lower() == data.lower()
+    if kind == "gid":
+        return bool(data) and sim["gid1"].lower().startswith(data.lower())
+    if kind == "imsi":
+        return starts_with(sim["imsi"], data)
+    if kind == "iccid":
+        return starts_with(sim["iccid"], data)
+    return False
+
+
+def entries_for(sim, table):
+    own = [e for e in table if e.get("mcc", "") + e.get("mnc", "") == sim["operator"]]
+    # 0 and -1 are for every set of access points
+    own = [e for e in own if e.get("apn_set_id", "0") in ("0", "-1")]
+    return ([e for e in own if has_mark(e, sim)]
+            or [e for e in own if not e.get("mvno_type")])
+
+
+def first_for(entries, kind):
+    def fits(entry):
+        # no type at all means everything but "ia"
+        kinds = entry.get("type", "").replace(" ", "").split(",")
+        return kind in kinds or (kind != "ia" and ("" in kinds or "*" in kinds))
+
+    def has_lte(entry):
+        mask = entry.get("bearer_bitmask", "0")
+        return mask == "0" or LTE in mask.split("|")
+
+    fitting = [e for e in entries if fits(e)]
+    return next(filter(has_lte, fitting), fitting[0] if fitting else None)
+
+
+def authentication(entry, prefix):
+    user = entry.get("user", "")
+    # without authtype Android goes by whether there is a user
+    methods = METHODS.get(entry.get("authtype"), METHODS["3" if user else "0"])
+    # "noauth" would be added to the methods, not replace them, and
+    # ModemManager fails when the modem does not give back just the same
+    values = {prefix + "noauth": "no" if methods else "yes"}
+    for method in ALL_METHODS:
+        values[prefix + "refuse-" + method] = "no" if method in methods else "yes"
+    return values
+
+
+def password(entry, name):
+    # 4: not required. With an empty one alone NetworkManager keeps the old one
+    value = entry.get("password", "")
+    return {name: value, name + "-flags": "0" if value else "4"}
+
+
+def settings_for(sim, table):
+    """The properties of the connection, or None without an entry."""
+    entries = entries_for(sim, table)
+    data = first_for(entries, "default")
+    if data is None:
+        return None
+    attach = first_for(entries, "ia")
+    if attach is None:
+        attach = data
+    protocol = data.get("protocol", "IP").upper()
+    eps = "gsm.initial-eps-bearer-"
+    return {
+        "gsm.sim-operator-id": sim["operator"],
+        "gsm.apn": data.get("apn", ""),
+        "gsm.username": data.get("user", ""),
+        **password(data, "gsm.password"),
+        "gsm.mtu": data.get("mtu", "auto"),
+        # also without a name, the network then takes its default
+        eps + "configure": "yes",
+        eps + "apn": attach.get("apn", ""),
+        eps + "username": attach.get("user", ""),
+        **password(attach, eps + "password"),
+        "ipv4.method": "disabled" if protocol == "IPV6" else "auto",
+        "ipv6.method": "disabled" if protocol == "IP" else "auto",
+        **authentication(data, "ppp."),
+        **authentication(attach, eps),
+    }
+
+
+def nmcli(*args):
+    return subprocess.run(("nmcli", *args), text=True, capture_output=True,
+                          env={**os.environ, "LC_ALL": "C"}, check=False)
+
+
+def apply(settings):
+    """Returns whether something had to be changed."""
+    words = [word for pair in settings.items() for word in pair]
+    shown = nmcli("-s", "-e", "no", "-g", ",".join(settings),
+                  "connection", "show", "id", CONNECTION)
+    if shown.returncode == 10:
+        done = nmcli("connection", "add", "type", "gsm", "con-name", CONNECTION,
+                     "ifname", "*", "connection.autoconnect", "no", *words)
+    elif shown.returncode:
+        done = shown
+    elif shown.stdout.split("\n")[:len(settings)] == list(settings.values()):
+        return False
+    else:
+        done = nmcli("connection", "modify", "id", CONNECTION, *words)
+    if done.returncode:
+        raise RuntimeError(done.stderr.strip())
+    return True
+
+
+class Service:
+    def __init__(self, table):
+        self.table = table
+        self.timer = 0
+        self.last = None
+        self.objects = Gio.DBusObjectManagerClient.new_for_bus_sync(
+            Gio.BusType.SYSTEM, Gio.DBusObjectManagerClientFlags.DO_NOT_AUTO_START,
+            MM, "/org/freedesktop/ModemManager1", None, None, None)
+        for signal in ("object-added", "object-removed", "interface-added",
+                       "interface-proxy-properties-changed"):
+            self.objects.connect(signal, self.changed)
+        self.changed()
+
+    def changed(self, *_):
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(SETTLE_MS, self.check)
+
+    def sim(self):
+        def get(proxy, name, default):
+            value = proxy.get_cached_property(name)
+            return default if value is None else value.unpack()
+
+        for obj in self.objects.get_objects():
+            modem = obj.get_interface(MM + ".Modem")
+            path = modem and get(modem, "Sim", "/")
+            # A SIM object is not under the object manager
+            if not path or path == "/":
+                continue
+            proxy = Gio.DBusProxy.new_for_bus_sync(
+                Gio.BusType.SYSTEM, Gio.DBusProxyFlags.DO_NOT_AUTO_START, None,
+                MM, path, MM + ".Sim", None)
+            operator = get(proxy, "OperatorIdentifier", "")
+            # empty until the PIN is there
+            if operator:
+                return {"operator": operator,
+                        "spn": get(proxy, "OperatorName", ""),
+                        "imsi": get(proxy, "Imsi", ""),
+                        "iccid": get(proxy, "SimIdentifier", ""),
+                        "gid1": bytes(get(proxy, "Gid1", [])).hex()}
+        return None
+
+    def check(self):
+        self.timer = 0
+        try:
+            sim = self.sim()
+            if sim is None or sim == self.last:
+                return GLib.SOURCE_REMOVE
+            settings = settings_for(sim, self.table)
+            if settings is None:
+                print(f"SIM of {sim['operator']}: not in the table, "
+                      "set the access point by hand")
+            else:
+                what = "set" if apply(settings) else "already set"
+                print(f"SIM of {sim['operator']}: {settings['gsm.apn']} {what}")
+            self.last = sim
+        except (GLib.Error, RuntimeError) as err:
+            print(f"failed: {err}", file=sys.stderr)
+        return GLib.SOURCE_REMOVE
+
+
+def main():
+    table = list(ElementTree.parse(TABLE).getroot().iter("apn"))
+    service = Service(table)  # noqa: F841, keeps the signals connected
+    GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,8 +1,26 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: agrucza <a.grucza@gmx.net>
 Date: Wed, 30 Dec 2026 16:24:06 +0000
-Subject: [PATCH] ASoC: qdsp6, apq8096: Lumia 950 XL: compressor for the
- loudspeaker
+Subject: [PATCH] ASoC: Lumia 950 XL: loudspeaker with its compressor
+
+ASoC: tas2552, arm64: dts: lumia: set the TAS2553 up as Windows does
+--------------------------------------------------------------------
+
+The loudspeaker amplifier is a TAS2553, but was driven as a TAS2552. The
+reserved register 0x0d needs another value on it (0xa9, not 0xc0), as the
+data sheet and Windows have it. Add a compatible for it.
+
+Let the board set the battery limiter, the bypass of the boost converter
+and the largest gain. Take them for the Lumia 950 XL from its ACPI tables
+(method HPAM of the audio device). The gain is limited to the 15 dB
+Windows uses; it still starts at -7 dB.
+
+Leave the headset link out of the sound card for now. The card waits for
+all its codecs, and the WCD9330 has to be started by hand, so there was no
+sound card at all without that.
+
+ASoC: qdsp6, apq8096: Lumia 950 XL: compressor for the loudspeaker
+------------------------------------------------------------------
 
 Windows gives the loudspeaker amplifier 15 dB. The kernel always opened an
 empty chain of modules (COPP topology) for its outputs, so nothing holds
@@ -20,7 +38,11 @@ Without that file, or when the ADSP refuses the compressor, limit the
 gain of the amplifier to 6 dB.
 ---
  .../bindings/sound/qcom,sm8250.yaml           |  12 ++
- .../msm8994-msft-lumia-octagon-cityman.dts    |   7 +
+ .../devicetree/bindings/sound/ti,tas2552.yaml |  27 ++-
+ .../msm8994-msft-lumia-octagon-cityman.dts    |  24 ++-
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  |   7 +-
+ sound/soc/codecs/tas2552.c                    |  61 +++++-
+ sound/soc/codecs/tas2552.h                    |   1 +
  sound/soc/qcom/Kconfig                        |   4 +
  sound/soc/qcom/apq8096.c                      | 159 ++++++++++++++
  sound/soc/qcom/qdsp6/Makefile                 |   1 +
@@ -30,7 +52,7 @@ gain of the amplifier to 6 dB.
  sound/soc/qcom/qdsp6/q6adm.h                  |  10 +
  sound/soc/qcom/qdsp6/q6routing.c              |  61 +++++-
  sound/soc/qcom/qdsp6/q6routing.h              |  23 ++
- 11 files changed, 550 insertions(+), 1 deletion(-)
+ 15 files changed, 645 insertions(+), 19 deletions(-)
  create mode 100644 sound/soc/qcom/qdsp6/q6acdb.c
  create mode 100644 sound/soc/qcom/qdsp6/q6acdb.h
 
@@ -57,8 +79,60 @@ index 1536fcd96..8f048a951 100644
    model:
      $ref: /schemas/types.yaml#/definitions/string
      description: User visible long sound card name
+diff --git a/Documentation/devicetree/bindings/sound/ti,tas2552.yaml b/Documentation/devicetree/bindings/sound/ti,tas2552.yaml
+index 85e3ebd2a..41f794837 100644
+--- a/Documentation/devicetree/bindings/sound/ti,tas2552.yaml
++++ b/Documentation/devicetree/bindings/sound/ti,tas2552.yaml
+@@ -4,7 +4,7 @@
+ $id: http://devicetree.org/schemas/sound/ti,tas2552.yaml#
+ $schema: http://devicetree.org/meta-schemas/core.yaml#
+ 
+-title: Texas Instruments TAS2552 Codec
++title: Texas Instruments TAS2552 and TAS2553 Codec
+ 
+ maintainers:
+   - Shenghao Ding <shenghao-ding@ti.com>
+@@ -21,7 +21,9 @@ description: >
+ 
+ properties:
+   compatible:
+-    const: ti,tas2552
++    enum:
++      - ti,tas2552
++      - ti,tas2553
+ 
+   reg:
+     maxItems: 1
+@@ -34,6 +36,27 @@ properties:
+     maxItems: 1
+     description: gpio pin to enable/disable the device
+ 
++  ti,battery-limiter:
++    $ref: /schemas/types.yaml#/definitions/uint8-array
++    minItems: 4
++    maxItems: 4
++    description:
++      Limiter that lowers the output when the battery is weak, as the values
++      of the registers 0x0b (inflection point), 0x0c (slope), 0x0e (attack
++      rate and hysteresis) and 0x0f (release rate).
++
++  ti,boost-auto-pass-through:
++    $ref: /schemas/types.yaml#/definitions/uint32
++    maximum: 15
++    description:
++      Threshold and delay for bypassing the boost converter, as the value of
++      register 0x14.
++
++  ti,max-gain-db:
++    minimum: -6
++    maximum: 24
++    description: Largest gain the speaker can take.
++
+   '#sound-dai-cells':
+     const: 0
+ 
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
-index ee79fd857..7e3148896 100644
+index 9a92ef69b..7e3148896 100644
 --- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
 +++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
 @@ -42,6 +42,13 @@ sound {
@@ -75,6 +149,200 @@ index ee79fd857..7e3148896 100644
  		/* lpaif_quat_mode_muxsel: machine selects I2S vs PCM. */
  		reg = <0x0 0xfe037000 0x0 0x4>;
  		reg-names = "lpaif_quat_mode_muxsel";
+@@ -49,11 +56,6 @@ sound {
+ 		pinctrl-names = "default";
+ 		pinctrl-0 = <&quat_mi2s_default>;
+ 
+-		/* 3.10 audio.dtsi RX_BIAS/MCLK; jack widget is qcom common */
+-		audio-routing =
+-			"RX_BIAS", "MCLK",
+-			"Headphone Jack", "HEADPHONE";
+-
+ 		mm1-dai-link {
+ 			link-name = "MultiMedia1";
+ 
+@@ -82,8 +84,13 @@ codec {
+ 		 * 3.10 LPASS_BE_SLIMBUS_0_RX → tomtom_rx1. The
+ 		 * machine driver sets slim chmap + 9.6 MHz on
+ 		 * non-QUAT BE links. Jack is not on QUAT MI2S.
++		 *
++		 * Off for now: the card waits for all its codecs, and the
++		 * WCD9330 needs manual steps to start. Needs this routing:
++		 * "RX_BIAS", "MCLK", "Headphone Jack", "HEADPHONE".
+ 		 */
+ 		headset-dai-link {
++			status = "disabled";
+ 			link-name = "Slimbus Playback";
+ 
+ 			cpu {
+@@ -764,8 +771,15 @@ tomtom: codec@1,0 {
+ 	};
+ };
+ 
++/*
++ * Values Windows writes (ACPI \_SB.ADSP.SLM1.ADCM.AUDD.HPAM): the limiter
++ * starts at 3.33 V, 15 dB is the gain it uses.
++ */
+ &tas2553 {
+ 	#sound-dai-cells = <0>;
++	ti,battery-limiter = /bits/ 8 <0x80 0x81 0x38 0x08>;
++	ti,boost-auto-pass-through = <0x07>;
++	ti,max-gain-db = <15>;
+ };
+ 
+ &tlmm {
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+index 7ca89039b..d94a78544 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+@@ -549,13 +549,8 @@ rmi4-f12@12 {
+ &blsp1_i2c2 {
+ 	status = "okay";
+ 
+-	/*
+-	 * This device uses the Texas Instruments TAS2553, however the TAS2552 driver
+-	 * seems to work here. In the future a proper driver might need to
+-	 * be written for this device.
+-	 */
+ 	tas2553: tas2553@40 {
+-		compatible = "ti,tas2552";
++		compatible = "ti,tas2553";
+ 		reg = <0x40>;
+ 
+ 		vbat-supply = <&vph_pwr>;
+diff --git a/sound/soc/codecs/tas2552.c b/sound/soc/codecs/tas2552.c
+index 36d7be419..6a56eee3b 100644
+--- a/sound/soc/codecs/tas2552.c
++++ b/sound/soc/codecs/tas2552.c
+@@ -75,6 +75,9 @@ struct tas2552_data {
+ 
+ 	unsigned int dai_fmt;
+ 	unsigned int tdm_delay;
++
++	/* Value for the reserved register 0x0d, it differs between the chips */
++	unsigned int reserved_0d_init;
+ };
+ 
+ /*
+@@ -94,11 +97,12 @@ static int tas2552_post_event(struct snd_soc_dapm_widget *w,
+ 			      struct snd_kcontrol *kcontrol, int event)
+ {
+ 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
++	struct tas2552_data *tas2552 = snd_soc_component_get_drvdata(component);
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_POST_PMU:
+ 		snd_soc_component_write(component, TAS2552_RESERVED_0D,
+-				      TAS2552_RESERVED_0D_INIT);
++				      tas2552->reserved_0d_init);
+ 		snd_soc_component_update_bits(component, TAS2552_LIMIT_RATE_HYS,
+ 				    (1 << 5), (1 << 5));
+ 		snd_soc_component_update_bits(component, TAS2552_CFG_2,
+@@ -603,12 +607,50 @@ static SOC_ENUM_SINGLE_DECL(tas2552_din_source_enum,
+ 			    TAS2552_CFG_3, 3,
+ 			    tas2552_din_source_select);
+ 
+-static const struct snd_kcontrol_new tas2552_snd_controls[] = {
++/* Added in tas2552_component_probe(), so that it can be limited there */
++static const struct snd_kcontrol_new tas2552_volume_control =
+ 	SOC_SINGLE_TLV("Speaker Driver Playback Volume",
+-			 TAS2552_PGA_GAIN, 0, 0x1f, 0, dac_tlv),
++			 TAS2552_PGA_GAIN, 0, 0x1f, 0, dac_tlv);
++
++static const struct snd_kcontrol_new tas2552_snd_controls[] = {
+ 	SOC_ENUM("DIN source", tas2552_din_source_enum),
+ };
+ 
++/* What fits the speaker and the battery of the board */
++static int tas2552_apply_board_settings(struct snd_soc_component *component)
++{
++	struct device *dev = component->dev;
++	u8 lim[4];
++	s32 gain;
++	u32 val;
++	int ret;
++
++	if (!device_property_read_u8_array(dev, "ti,battery-limiter", lim,
++					   ARRAY_SIZE(lim))) {
++		snd_soc_component_write(component, TAS2552_BTIP, lim[0]);
++		snd_soc_component_write(component, TAS2552_BTS_CTRL, lim[1]);
++		/* Bit 5 follows in tas2552_post_event() */
++		snd_soc_component_write(component, TAS2552_LIMIT_RATE_HYS,
++					lim[2] & ~BIT(5));
++		snd_soc_component_write(component, TAS2552_LIMIT_RELEASE,
++					lim[3]);
++	}
++
++	if (!device_property_read_u32(dev, "ti,boost-auto-pass-through", &val))
++		snd_soc_component_write(component, TAS2552_BOOST_APT_CTRL, val);
++
++	ret = snd_soc_add_component_controls(component,
++					     &tas2552_volume_control, 1);
++	if (ret)
++		return ret;
++
++	if (device_property_read_u32(dev, "ti,max-gain-db", (u32 *)&gain))
++		return 0;
++
++	return snd_soc_limit_volume(component->card,
++				    tas2552_volume_control.name, gain + 7);
++}
++
+ static int tas2552_component_probe(struct snd_soc_component *component)
+ {
+ 	struct tas2552_data *tas2552 = snd_soc_component_get_drvdata(component);
+@@ -644,6 +686,12 @@ static int tas2552_component_probe(struct snd_soc_component *component)
+ 	snd_soc_component_write(component, TAS2552_BOOST_APT_CTRL, TAS2552_APT_DELAY_200 |
+ 						     TAS2552_APT_THRESH_20_17);
+ 
++	ret = tas2552_apply_board_settings(component);
++	if (ret) {
++		dev_err(component->dev, "Board settings failed: %d\n", ret);
++		goto probe_fail;
++	}
++
+ 	snd_soc_component_write(component, TAS2552_CFG_2, TAS2552_BOOST_EN |
+ 					    TAS2552_APT_EN | TAS2552_LIM_EN);
+ 
+@@ -757,6 +805,7 @@ static int tas2552_probe(struct i2c_client *client)
+ 		return PTR_ERR(data->enable_gpio);
+ 
+ 	data->tas2552_client = client;
++	data->reserved_0d_init = (uintptr_t)i2c_get_match_data(client);
+ 	data->regmap = devm_regmap_init_i2c(client, &tas2552_regmap_config);
+ 	if (IS_ERR(data->regmap)) {
+ 		ret = PTR_ERR(data->regmap);
+@@ -803,14 +852,16 @@ static void tas2552_i2c_remove(struct i2c_client *client)
+ }
+ 
+ static const struct i2c_device_id tas2552_id[] = {
+-	{ .name = "tas2552" },
++	{ .name = "tas2552", .driver_data = TAS2552_RESERVED_0D_INIT },
++	{ .name = "tas2553", .driver_data = TAS2553_RESERVED_0D_INIT },
+ 	{ }
+ };
+ MODULE_DEVICE_TABLE(i2c, tas2552_id);
+ 
+ #if IS_ENABLED(CONFIG_OF)
+ static const struct of_device_id tas2552_of_match[] = {
+-	{ .compatible = "ti,tas2552", },
++	{ .compatible = "ti,tas2552", .data = (void *)TAS2552_RESERVED_0D_INIT },
++	{ .compatible = "ti,tas2553", .data = (void *)TAS2553_RESERVED_0D_INIT },
+ 	{},
+ };
+ MODULE_DEVICE_TABLE(of, tas2552_of_match);
+diff --git a/sound/soc/codecs/tas2552.h b/sound/soc/codecs/tas2552.h
+index 8ce985c85..c240c8619 100644
+--- a/sound/soc/codecs/tas2552.h
++++ b/sound/soc/codecs/tas2552.h
+@@ -26,6 +26,7 @@
+ #define TAS2552_BTS_CTRL		0x0c
+ #define TAS2552_RESERVED_0D		0x0d
+ #define TAS2552_RESERVED_0D_INIT	0xc0
++#define TAS2553_RESERVED_0D_INIT	0xa9
+ #define TAS2552_RESERVED_0D_IDLE	0xbe
+ #define TAS2552_LIMIT_RATE_HYS		0x0e
+ #define TAS2552_LIMIT_RELEASE		0x0f
 diff --git a/sound/soc/qcom/Kconfig b/sound/soc/qcom/Kconfig
 index e6e24f3b9..1313a669f 100644
 --- a/sound/soc/qcom/Kconfig

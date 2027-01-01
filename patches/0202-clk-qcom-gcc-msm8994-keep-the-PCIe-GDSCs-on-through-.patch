@@ -1,8 +1,8 @@
-From 8df982e6688f263013d89f38d9f438aa249774c7 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: agrucza <a.grucza@gmx.net>
 Date: Tue, 22 Dec 2026 08:51:38 +0000
-Subject: [PATCH 08/33] clk: qcom: gcc-msm8994: keep the PCIe GDSCs on through
- system suspend
+Subject: [PATCH] clk: qcom: gcc-msm8994: keep the PCIe GDSCs on through system
+ suspend
 
 When the PCIe link has to stay up over s2idle, e.g. because an endpoint
 cannot go to D3cold, dw_pcie_suspend_noirq() keeps the root complex

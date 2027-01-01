@@ -1,8 +1,23 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: agrucza <a.grucza@gmx.net>
-Date: Mon, 28 Dec 2026 19:14:21 +0000
-Subject: [PATCH] drm/msm/mdp5, iommu/qcom: msm8994: restore the MDSS secure
- configuration
+Date: Mon, 21 Dec 2026 19:02:15 +0000
+Subject: [PATCH] iommu/qcom, drm/msm: secure configuration and power of the
+ MSM8994 SMMUs
+
+drm/msm, iommu/qcom: export MSM8994 display helpers for DRM_MSM=m
+-----------------------------------------------------------------
+
+msm.ko calls the MSM8994 MDP SMMU helpers in qcom_iommu.c and
+sergej_reset_before_phy() in the Sergej panel driver. Neither is
+exported, so DRM_MSM can only be built in. Built in, the Adreno
+probe asks for qcom/a420_pm4.fw before the root filesystem is
+mounted, and the boot stalls.
+
+Export the six helpers so DRM_MSM can be a module that loads after
+the root filesystem, with the firmware from /lib/firmware.
+
+drm/msm/mdp5, iommu/qcom: msm8994: restore the MDSS secure configuration
+------------------------------------------------------------------------
 
 Combines these earlier patches of this series:
 
@@ -48,12 +63,32 @@ GENPD_NOTIFY_ON enable the AHB, AXI and core clocks, issue
 restore_sec_cfg(MDSS) and drop the clocks again. mdp5_dsi_link_up()
 now only restores it for the display the firmware left running, whose
 GDSC has not cycled since boot.
+
+iommu: qcom: do not power the MSM8994 GPU SMMU before the GPU rails
+-------------------------------------------------------------------
+
+The MSM8994 GPU SMMU uses the GPU's GFX3D clock as its TBU clock, and
+that clock only runs once the GX rail is on. The rail is switched on
+when the GPU is first opened (msm8994_oxili_pre_gpu_power() from
+adreno_load_gpu()), but probe, the default domain and the msm VM
+creation resume the SMMU long before that. Each of these resumes
+enabled the clocks, timed out with a "oxili_gfx3d_clk status stuck at
+'off'" warning and backtrace, failed with -EBUSY, and init_domain then
+programmed the context bank of the unpowered block anyway.
+
+Refuse the resume with -EAGAIN until the rails are voted (no runtime PM
+error, the device stays suspended as before), and keep the context bank
+configuration in the context until then: the first resume after the
+vote programs it through ctx_restore, as it already did.
+
+No change once the GPU is in use.
 ---
- .../msm8994-msft-lumia-octagon-cityman.dts    |  6 ++
- drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c      |  6 +-
- drivers/gpu/drm/msm/msm_kms.h                 |  1 +
- drivers/iommu/arm/arm-smmu/qcom_iommu.c       | 83 ++++++++++++++++++-
- 4 files changed, 93 insertions(+), 3 deletions(-)
+ .../msm8994-msft-lumia-octagon-cityman.dts    |   6 +
+ drivers/gpu/drm/msm/disp/mdp5/mdp5_kms.c      |   6 +-
+ drivers/gpu/drm/msm/msm_kms.h                 |   1 +
+ .../gpu/drm/panel/panel-microsoft-sergej.c    |   1 +
+ drivers/iommu/arm/arm-smmu/qcom_iommu.c       | 119 +++++++++++++++++-
+ 5 files changed, 129 insertions(+), 4 deletions(-)
 
 diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
 index c36cc6ea6..8e967cf33 100644
@@ -115,8 +150,20 @@ index f25b31e50..7427e23e2 100644
  	/* cleanup: */
  	void (*destroy)(struct msm_kms *kms);
  
+diff --git a/drivers/gpu/drm/panel/panel-microsoft-sergej.c b/drivers/gpu/drm/panel/panel-microsoft-sergej.c
+index dc5162dd6..0f5743737 100644
+--- a/drivers/gpu/drm/panel/panel-microsoft-sergej.c
++++ b/drivers/gpu/drm/panel/panel-microsoft-sergej.c
+@@ -116,6 +116,7 @@ void sergej_reset_before_phy(void)
+ 	sergej_singleton->reset_before_phy_done = true;
+ 	pr_info("talkman-mdss: sergej reset before phy\n");
+ }
++EXPORT_SYMBOL_GPL(sergej_reset_before_phy);
+ 
+ static int sergej_prepare(struct drm_panel *panel)
+ {
 diff --git a/drivers/iommu/arm/arm-smmu/qcom_iommu.c b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
-index 604d23f48..3999db24e 100644
+index c52b695f8..72cbae106 100644
 --- a/drivers/iommu/arm/arm-smmu/qcom_iommu.c
 +++ b/drivers/iommu/arm/arm-smmu/qcom_iommu.c
 @@ -25,12 +25,14 @@
@@ -142,7 +189,7 @@ index 604d23f48..3999db24e 100644
  	void __iomem		*local_base;
  	void __iomem		*global_base;
  	u32			 sec_id;
-@@ -286,6 +289,19 @@ static bool qcom_iommu_is_gpu(const struct device *dev)
+@@ -286,12 +289,37 @@ static bool qcom_iommu_is_gpu(const struct device *dev)
  					"qcom,msm8994-gpu-iommu"));
  }
  
@@ -162,7 +209,25 @@ index 604d23f48..3999db24e 100644
  static bool qcom_iommu_is_msm8994_gpu(const struct device *dev)
  {
  	return dev && dev->of_node &&
-@@ -520,6 +536,10 @@ static int qcom_iommu_init_domain(struct iommu_domain *domain,
+ 	       of_device_is_compatible(dev->of_node, "qcom,msm8994-gpu-iommu");
+ }
+ 
++/*
++ * The MSM8994 GPU SMMU sits behind the GPU's GX rail, which is switched on
++ * only when the GPU is first opened (msm8994_oxili_pre_gpu_power() from
++ * adreno_load_gpu()). Until then its TBU clock (GFX3D) cannot run and its
++ * registers are not reachable.
++ */
++static bool qcom_iommu_hw_powered(struct qcom_iommu_dev *qcom_iommu)
++{
++	return !qcom_iommu_is_msm8994_gpu(qcom_iommu->dev) ||
++	       msm8994_oxili_pre_gpu_voted();
++}
++
+ static irqreturn_t qcom_iommu_fault(int irq, void *dev)
+ {
+ 	struct qcom_iommu_ctx *ctx = dev;
+@@ -520,6 +548,10 @@ static int qcom_iommu_init_domain(struct iommu_domain *domain,
  	for (i = 0; i < fwspec->num_ids; i++) {
  		struct qcom_iommu_ctx *ctx = to_ctx(qcom_domain, fwspec->ids[i]);
  
@@ -173,7 +238,22 @@ index 604d23f48..3999db24e 100644
  		if (!qcom_iommu->non_secure && !ctx->secure_init) {
  			ret = qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, ctx->asid);
  			if (ret) {
-@@ -1113,6 +1133,39 @@ static bool qcom_iommu_has_secure_context(struct qcom_iommu_dev *qcom_iommu)
+@@ -568,7 +600,13 @@ static int qcom_iommu_init_domain(struct iommu_domain *domain,
+ 
+ 		ctx->sctlr = reg;
+ 
+-		qcom_iommu_program_ctx(qcom_iommu, ctx);
++		/*
++		 * Before the GPU rails are up the context bank cannot be
++		 * written; resume programs it from ctx (ctx_restore) once
++		 * the SMMU can be powered.
++		 */
++		if (qcom_iommu_hw_powered(qcom_iommu))
++			qcom_iommu_program_ctx(qcom_iommu, ctx);
+ 
+ 		ctx->domain = domain;
+ 	}
+@@ -1113,6 +1151,39 @@ static bool qcom_iommu_has_secure_context(struct qcom_iommu_dev *qcom_iommu)
  	return false;
  }
  
@@ -213,7 +293,7 @@ index 604d23f48..3999db24e 100644
  static int qcom_iommu_device_probe(struct platform_device *pdev)
  {
  	struct device_node *child;
-@@ -1197,6 +1250,18 @@ static int qcom_iommu_device_probe(struct platform_device *pdev)
+@@ -1197,6 +1268,18 @@ static int qcom_iommu_device_probe(struct platform_device *pdev)
  
  	platform_set_drvdata(pdev, qcom_iommu);
  
@@ -232,7 +312,7 @@ index 604d23f48..3999db24e 100644
  	ret = devm_pm_runtime_enable(dev);
  	if (ret)
  		return ret;
-@@ -1259,7 +1324,8 @@ static void qcom_iommu_mdp_reprogram(struct qcom_iommu_dev *qcom_iommu)
+@@ -1259,7 +1342,8 @@ static void qcom_iommu_mdp_reprogram(struct qcom_iommu_dev *qcom_iommu)
  	unsigned int i;
  	int ret;
  
@@ -242,10 +322,12 @@ index 604d23f48..3999db24e 100644
  		ret = qcom_scm_restore_sec_cfg(qcom_iommu->sec_id, 0);
  		pr_info("talkman-iommu: mdp restore_sec_cfg ret=%d\n", ret);
  	}
-@@ -1310,6 +1376,19 @@ void qcom_iommu_restore_ctx_after_pc(struct device *master)
+@@ -1308,6 +1392,20 @@ void qcom_iommu_restore_ctx_after_pc(struct device *master)
+ 	qcom_iommu_mdp_reprogram(qcom_iommu);
+ 	pm_runtime_put(qcom_iommu->dev);
  }
- EXPORT_SYMBOL_GPL(qcom_iommu_restore_ctx_after_pc);
- 
++EXPORT_SYMBOL_GPL(qcom_iommu_restore_ctx_after_pc);
++
 +/*
 + * True if the display driver, not this SMMU, has to issue
 + * restore_sec_cfg for the MDSS (MSM8994 MDP SMMU, see
@@ -258,11 +340,60 @@ index 604d23f48..3999db24e 100644
 +	return qcom_iommu && qcom_iommu_sec_cfg_by_master(qcom_iommu->dev);
 +}
 +EXPORT_SYMBOL_GPL(qcom_iommu_mdp_sec_cfg_by_master);
-+
+ 
  static int qcom_iommu_mdp_hold_count;
  
+@@ -1334,6 +1432,7 @@ void qcom_iommu_mdp_hold(struct device *master)
+ 	pr_info("talkman-iommu: mdp hold rpm=%d refs=%d\n",
+ 		ret, qcom_iommu_mdp_hold_count);
+ }
++EXPORT_SYMBOL_GPL(qcom_iommu_mdp_hold);
+ 
+ void qcom_iommu_mdp_release(struct device *master)
+ {
+@@ -1349,6 +1448,7 @@ void qcom_iommu_mdp_release(struct device *master)
+ 	pr_info("talkman-iommu: mdp release refs=%d\n",
+ 		qcom_iommu_mdp_hold_count);
+ }
++EXPORT_SYMBOL_GPL(qcom_iommu_mdp_release);
+ 
  /*
-@@ -1465,7 +1544,7 @@ static int __maybe_unused qcom_iommu_resume(struct device *dev)
+  * 3.10 overlay_kickoff: mdss_iommu_ctrl(1) attaches again after
+@@ -1378,6 +1478,7 @@ void qcom_iommu_mdp_kickoff_attach(struct device *master)
+ 	 */
+ 	qcom_iommu_mdp_kickoff_gets++;
+ }
++EXPORT_SYMBOL_GPL(qcom_iommu_mdp_kickoff_attach);
+ 
+ void qcom_iommu_mdp_kickoff_done(struct device *master)
+ {
+@@ -1391,6 +1492,7 @@ void qcom_iommu_mdp_kickoff_done(struct device *master)
+ 	qcom_iommu_mdp_kickoff_gets--;
+ 	pm_runtime_put(qcom_iommu->dev);
+ }
++EXPORT_SYMBOL_GPL(qcom_iommu_mdp_kickoff_done);
+ 
+ void qcom_iommu_dump_mdp_hang(struct device *master)
+ {
+@@ -1441,6 +1543,17 @@ static int __maybe_unused qcom_iommu_resume(struct device *dev)
+ 			return ret;
+ 	}
+ 
++	/*
++	 * Bind (iommu group, default domain, msm VM creation) resumes the
++	 * GPU SMMU before the GPU rails are up; enabling the GFX3D clock
++	 * then only times out ("status stuck at 'off'"). Refuse the resume
++	 * for now: -EAGAIN leaves the device suspended without a runtime PM
++	 * error, so the first resume after the rails are voted does the
++	 * full setup below.
++	 */
++	if (!qcom_iommu_hw_powered(qcom_iommu))
++		return -EAGAIN;
++
+ 	ret = clk_bulk_prepare_enable(CLK_NUM, qcom_iommu->clks);
+ 	if (ret < 0)
+ 		return ret;
+@@ -1460,7 +1573,7 @@ static int __maybe_unused qcom_iommu_resume(struct device *dev)
  		ret = qcom_iommu_reset_ns(qcom_iommu);
  		if (ret)
  			return ret;

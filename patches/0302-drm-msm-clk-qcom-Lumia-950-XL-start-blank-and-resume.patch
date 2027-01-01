@@ -1,0 +1,474 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Mon, 28 Dec 2026 23:38:53 +0000
+Subject: [PATCH] drm/msm, clk: qcom: Lumia 950 XL: start, blank and resume the
+ display cleanly
+
+drm/msm/dsi: keep interrupt sources masked while the host IRQ is off
+--------------------------------------------------------------------
+
+The DSI host IRQ is requested with IRQF_NO_AUTOEN and only enabled in
+dsi_mgr_bridge_power_on() after both hosts are powered on. But
+dsi_ctrl_enable() unmasks the DSI error interrupt in INTR_CTRL before
+that, and the firmware may have left other sources unmasked.
+
+The DSI interrupt is a level-triggered child of the MDSS chained
+handler, whose irq_chip mask only updates a software bitmap. While the
+child IRQ is disabled, msm_mdss_irq() dispatches to handle_level_irq(),
+which skips the handler, so the source is never cleared and the MDSS
+interrupt fires again at once: the CPU that takes it never leaves
+interrupt context.
+
+On the Lumia 950 XL (MSM8994, bonded DSI command mode, display taken
+over from the UEFI) the links routinely latch PHY contention and FIFO
+errors while they come up. When such an error asserts inside the window
+between dsi_ctrl_enable() and enable_irq(), CPU0 locks up in this storm
+right after the DSI1 link clocks are enabled: RCU stalls, SD card and
+ADC timeouts, green stripes on the panel. About one in four takeovers
+hit it.
+
+Mask all sources and ack their status in dsi_ctrl_enable(). Unmask the
+error interrupt in msm_dsi_host_enable_irq(), after acking the errors
+latched while nobody listened. Mask everything again before disabling
+the IRQ, and once more after cancelling the error worker, which
+re-enables the error interrupt.
+
+drm/msm: leave the hardware alone for CRTCs that are off
+--------------------------------------------------------
+
+msm_atomic_commit_tail() powered the display up, wrote the planes,
+flushed and waited for every CRTC in a commit, active or not. With the
+display blanked, every fbdev damage or cursor commit therefore powered
+the MDSS up (on MSM8994 including a TZ restore of its secure
+configuration), programmed planes on the stopped pipe and waited 60 ms
+for a ping-pong done that never comes on a command mode panel:
+
+  msm_mdp fd901000.mdp: pp done time out, lm=0/1 seen=00000000 mask=00000300 status=00000000
+
+about eight times a second. The commit that turns a CRTC on or off
+also waited for a ping-pong done of the CRTC that is off.
+
+Do what drm_atomic_helper_commit_tail_rpm() does for runtime PM
+hardware: write planes only on CRTCs that are active after the commit
+(DRM_PLANE_COMMIT_ACTIVE_ONLY), and skip the hardware entirely when no
+CRTC of the commit is active before or after it. Such commits carry no
+event, since drm_atomic_crtc_check() rejects events on inactive CRTCs;
+a CRTC that is turned off sends its event from its atomic_disable.
+Wait for earlier flushes only on CRTCs that were active, and flush and
+wait only on CRTCs that are active after the commit.
+
+drm/msm/mdp5: drop stale hwpipes after atomic resume
+----------------------------------------------------
+
+The hwpipe and SMP reservations of a plane live in the mdp5 global
+state, a drm_private_obj, while the plane state only points at the
+hwpipes. drm_atomic_helper_suspend() saves crtc, plane and connector
+states but no private objects. Its disable-all commit then releases
+every hwpipe and its SMP blocks in the global state.
+
+On resume the saved plane states come back still naming those
+hwpipes. mdp5_plane_atomic_check() keeps them because nothing about
+the plane changed, so no SMP blocks are requested again. On MSM8994
+the pipe then scans out with no SMP blocks and zero FIFO watermarks:
+the panel shows garbage and every frame times out on ping-pong done.
+A second suspend would also hit the WARN_ON in mdp5_pipe_release()
+for a pipe the global state no longer hands to the plane.
+
+Check in the plane atomic_check whether the global state still hands
+the hwpipe(s) to the plane, and drop the pointers if it does not. The
+plane then gets a fresh hwpipe with SMP blocks, and nothing releases
+a pipe it does not own. This keeps the fix in the driver, where the
+derived state is recomputed, instead of making the core helpers
+duplicate private objects.
+
+Link: https://lore.kernel.org/dri-devel/20200625115746.13396-1-shawnguo@kernel.org/
+
+clk: qcom: mmcc-msm8994: power the firmware display down at boot
+----------------------------------------------------------------
+
+The Lumia 950 XL UEFI leaves the display scanning out of its own
+framebuffer (DSI command mode with autorefresh). Until now the drivers
+took that running pipeline over. That needed the clocks, the GDSC and the
+DSI PLL to be held across several drivers, and still caught the pipeline
+at a random point of a frame, with a green panel after some boots.
+
+Do not take it over. Power the MDSS down in the MMCC probe, before the
+MMPLLs are reconfigured and before the MDP SMMU and msm touch its clocks:
+stop the DSI link so that the MDP stalls and has no fetch pending, then
+gate the core clocks and collapse the GDSC. msm then starts from the same
+state as after a display power-off, a path it uses anyway. The panel is in
+command mode and keeps its last image until msm resets it, so ask the DSI
+manager for that reset (before the PHY comes up) on the first power-on
+as well.
+
+This replaces the boot framebuffer description, the display takeover in
+mdp5, the firmware display hold in this driver and the DSI PLL handoff.
+---
+ drivers/clk/qcom/mmcc-msm8994.c            | 58 ++++++++++++++++++++++
+ drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c  | 27 ++++++++++
+ drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.h  |  2 +
+ drivers/gpu/drm/msm/disp/mdp5/mdp5_plane.c | 18 +++++++
+ drivers/gpu/drm/msm/dsi/dsi_host.c         | 47 +++++++++++++++++-
+ drivers/gpu/drm/msm/dsi/dsi_manager.c      |  2 +-
+ drivers/gpu/drm/msm/msm_atomic.c           | 53 +++++++++++++++++---
+ 7 files changed, 199 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/clk/qcom/mmcc-msm8994.c b/drivers/clk/qcom/mmcc-msm8994.c
+index 7b165f348..800e64e41 100644
+--- a/drivers/clk/qcom/mmcc-msm8994.c
++++ b/drivers/clk/qcom/mmcc-msm8994.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2021, Konrad Dybcio <konrad.dybcio@somainline.org>
+  */
+ 
++#include <linux/delay.h>
+ #include <linux/kernel.h>
+ #include <linux/bitops.h>
+ #include <linux/err.h>
+@@ -2713,6 +2714,60 @@ int msm8994_oxili_pre_gpu_power_if_live(void)
+ EXPORT_SYMBOL_GPL(msm8994_oxili_pre_gpu_power_if_live);
+ 
+ 
++#define GDSCR_SW_COLLAPSE	BIT(0)
++#define GDSCR_HW_CONTROL	BIT(1)
++#define GDSCR_PWR_ON		BIT(31)
++
++/*
++ * The UEFI leaves the display running from its own framebuffer (Lumia
++ * 950 XL: DSI command mode with autorefresh). Power it down before
++ * anything here or any MDSS driver changes its clocks, so that the
++ * drivers start with a powered off display instead of taking over one
++ * that is in the middle of a frame. The panel keeps showing its last
++ * image from its own memory.
++ *
++ * Stop the DSI link first: the MDP then fills its FIFOs, stalls and stops
++ * fetching, so no bus access is pending when the rest goes off.
++ */
++static void mmcc_msm8994_stop_fw_display(struct device *dev,
++					 struct regmap *regmap)
++{
++	static struct clk_branch * const link_clks[] = {
++		&mdss_byte0_clk, &mdss_byte1_clk,
++		&mdss_pclk0_clk, &mdss_pclk1_clk,
++		&mdss_esc0_clk, &mdss_esc1_clk,
++	};
++	static struct clk_branch * const core_clks[] = {
++		&mdss_vsync_clk, &mdss_mdp_clk, &mdss_axi_clk, &mdss_ahb_clk,
++	};
++	u32 val;
++	int i, ret;
++
++	ret = regmap_read(regmap, mdss_gdsc_8994.gdscr, &val);
++	if (ret || !(val & GDSCR_PWR_ON))
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(link_clks); i++)
++		regmap_clear_bits(regmap, link_clks[i]->clkr.enable_reg,
++				  link_clks[i]->clkr.enable_mask);
++	/* more than one frame at 60 Hz */
++	msleep(20);
++
++	for (i = 0; i < ARRAY_SIZE(core_clks); i++)
++		regmap_clear_bits(regmap, core_clks[i]->clkr.enable_reg,
++				  core_clks[i]->clkr.enable_mask);
++
++	regmap_update_bits(regmap, mdss_gdsc_8994.gdscr,
++			   GDSCR_HW_CONTROL | GDSCR_SW_COLLAPSE,
++			   GDSCR_SW_COLLAPSE);
++	ret = regmap_read_poll_timeout(regmap, mdss_gdsc_8994.gdscr, val,
++				       !(val & GDSCR_PWR_ON), 10, 2000);
++	if (ret)
++		dev_err(dev, "firmware display did not power down: %d\n", ret);
++	else
++		dev_info(dev, "firmware display powered down\n");
++}
++
+ static int mmcc_msm8994_probe(struct platform_device *pdev)
+ {
+ 	struct regmap *regmap;
+@@ -2767,6 +2822,9 @@ static int mmcc_msm8994_probe(struct platform_device *pdev)
+ 	if (IS_ERR(regmap))
+ 		return PTR_ERR(regmap);
+ 
++	if (of_device_is_compatible(pdev->dev.of_node, "qcom,mmcc-msm8994"))
++		mmcc_msm8994_stop_fw_display(&pdev->dev, regmap);
++
+ 	clk_alpha_pll_configure(&mmpll0_early, regmap, &mmpll_p_config);
+ 	clk_alpha_pll_configure(&mmpll1_early, regmap, &mmpll_p_config);
+ 	clk_alpha_pll_configure(&mmpll3_early, regmap, &mmpll_p_config);
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c
+index 606e18973..9ea1c6a7b 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.c
+@@ -151,6 +151,33 @@ int mdp5_pipe_release(struct drm_atomic_commit *s, struct mdp5_hw_pipe *hwpipe)
+ 	return 0;
+ }
+ 
++/*
++ * Does the global atomic state hand @hwpipe to @plane?
++ *
++ * The plane state carries its hwpipe pointers, but the pipe and SMP
++ * reservations live in the global state, a drm_private_obj. The atomic
++ * suspend/resume helpers save and restore plane states but not private
++ * objects, so after resume a plane state can name a hwpipe that the
++ * disable-all commit at suspend already gave back. Such a pointer is
++ * stale and must not be kept or released.
++ *
++ * Returns 1 if @plane owns @hwpipe, 0 if not, or a negative errno.
++ */
++int mdp5_pipe_owned(struct drm_atomic_commit *s, struct drm_plane *plane,
++		    struct mdp5_hw_pipe *hwpipe)
++{
++	struct mdp5_global_state *state;
++
++	if (!hwpipe)
++		return 0;
++
++	state = mdp5_get_global_state(s);
++	if (IS_ERR(state))
++		return PTR_ERR(state);
++
++	return state->hwpipe.hwpipe_to_plane[hwpipe->idx] == plane;
++}
++
+ struct mdp5_hw_pipe *mdp5_pipe_init(struct drm_device *dev,
+ 		enum mdp5_pipe pipe,
+ 		uint32_t reg_offset, uint32_t caps)
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.h b/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.h
+index 37485d2fd..0eab00b49 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.h
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_pipe.h
+@@ -38,6 +38,8 @@ int mdp5_pipe_assign(struct drm_atomic_commit *s, struct drm_plane *plane,
+ 		     struct mdp5_hw_pipe **hwpipe,
+ 		     struct mdp5_hw_pipe **r_hwpipe);
+ int mdp5_pipe_release(struct drm_atomic_commit *s, struct mdp5_hw_pipe *hwpipe);
++int mdp5_pipe_owned(struct drm_atomic_commit *s, struct drm_plane *plane,
++		    struct mdp5_hw_pipe *hwpipe);
+ 
+ struct mdp5_hw_pipe *mdp5_pipe_init(struct drm_device *dev,
+ 		enum mdp5_pipe pipe,
+diff --git a/drivers/gpu/drm/msm/disp/mdp5/mdp5_plane.c b/drivers/gpu/drm/msm/disp/mdp5/mdp5_plane.c
+index 1edf4d38f..1b944cecf 100644
+--- a/drivers/gpu/drm/msm/disp/mdp5/mdp5_plane.c
++++ b/drivers/gpu/drm/msm/disp/mdp5/mdp5_plane.c
+@@ -212,6 +212,24 @@ static int mdp5_plane_atomic_check_with_state(struct drm_crtc_state *crtc_state,
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Drop hwpipe pointers that the global state no longer hands to
++	 * this plane (see mdp5_pipe_owned()), so the plane gets a fresh
++	 * hwpipe with SMP blocks and nothing releases a pipe it does not
++	 * own.
++	 */
++	ret = mdp5_pipe_owned(state->state, plane, mdp5_state->hwpipe);
++	if (ret < 0)
++		return ret;
++	if (!ret)
++		mdp5_state->hwpipe = NULL;
++
++	ret = mdp5_pipe_owned(state->state, plane, mdp5_state->r_hwpipe);
++	if (ret < 0)
++		return ret;
++	if (!ret)
++		mdp5_state->r_hwpipe = NULL;
++
+ 	if (plane_enabled(state)) {
+ 		unsigned int rotation;
+ 		const struct msm_format *format;
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_host.c b/drivers/gpu/drm/msm/dsi/dsi_host.c
+index 73b27a285..f90e53fed 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_host.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_host.c
+@@ -767,6 +767,18 @@ static void dsi_intr_ctrl(struct msm_dsi_host *msm_host, u32 mask, int enable)
+ 	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
+ }
+ 
++static void dsi_intr_mask_all(struct msm_dsi_host *msm_host)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&msm_host->intr_lock, flags);
++	/* the status bits are write-1-to-clear, the mask bits end up 0 */
++	dsi_write(msm_host, REG_DSI_INTR_CTRL,
++		  DSI_IRQ_CMD_DMA_DONE | DSI_IRQ_CMD_MDP_DONE |
++		  DSI_IRQ_VIDEO_DONE | DSI_IRQ_BTA_DONE | DSI_IRQ_ERROR);
++	spin_unlock_irqrestore(&msm_host->intr_lock, flags);
++}
++
+ static inline enum dsi_traffic_mode dsi_get_traffic_mode(const u32 mode_flags)
+ {
+ 	if (mode_flags & MIPI_DSI_MODE_VIDEO_BURST)
+@@ -1207,7 +1219,14 @@ static void dsi_ctrl_enable(struct msm_dsi_host *msm_host,
+ 	/* allow only ack-err-status to generate interrupt */
+ 	dsi_write(msm_host, REG_DSI_ERR_INT_MASK0, 0x13ff3fe0);
+ 
+-	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
++	/*
++	 * Mask every interrupt source and ack what is latched. The host IRQ
++	 * is still disabled here (IRQF_NO_AUTOEN), and the MDSS chained
++	 * handler cannot mask a source in hardware: a source asserted now
++	 * would re-raise the MDSS interrupt forever. The error interrupt is
++	 * unmasked in msm_dsi_host_enable_irq().
++	 */
++	dsi_intr_mask_all(msm_host);
+ 
+ 	dsi_write(msm_host, REG_DSI_CLK_CTRL, DSI_CLK_CTRL_ENABLE_CLKS);
+ 
+@@ -2859,6 +2878,24 @@ void msm_dsi_host_enable_irq(struct mipi_dsi_host *host)
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
++	/*
++	 * Errors latched while the link came up (PHY contention, FIFO) had
++	 * no handler; ack them so the error interrupt starts from a clean
++	 * state, then unmask it.
++	 */
++	dsi_clk_status(msm_host);
++	dsi_fifo_status(msm_host);
++	dsi_ack_err_status(msm_host);
++	dsi_timeout_status(msm_host);
++	dsi_status(msm_host);
++	dsi_dln0_phy_err(msm_host);
++	if (msm_host->err_work_state)
++		dev_dbg(&msm_host->pdev->dev,
++			"acked errors latched before irq enable: %x\n",
++			msm_host->err_work_state);
++	msm_host->err_work_state = 0;
++
++	dsi_intr_ctrl(msm_host, DSI_IRQ_MASK_ERROR, 1);
+ 	enable_irq(msm_host->irq);
+ }
+ 
+@@ -2866,7 +2903,15 @@ void msm_dsi_host_disable_irq(struct mipi_dsi_host *host)
+ {
+ 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+ 
++	/*
++	 * Mask the sources before the host IRQ goes off (see
++	 * dsi_ctrl_enable()). The error worker re-enables the error
++	 * interrupt, so mask again once it can no longer run.
++	 */
++	dsi_intr_mask_all(msm_host);
+ 	disable_irq(msm_host->irq);
++	cancel_work_sync(&msm_host->err_work);
++	dsi_intr_mask_all(msm_host);
+ }
+ 
+ int msm_dsi_host_enable(struct mipi_dsi_host *host)
+diff --git a/drivers/gpu/drm/msm/dsi/dsi_manager.c b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+index 35b8b2cf8..176c38bfe 100644
+--- a/drivers/gpu/drm/msm/dsi/dsi_manager.c
++++ b/drivers/gpu/drm/msm/dsi/dsi_manager.c
+@@ -24,7 +24,7 @@
+ #define DSI_ENCODER_SLAVE	DSI_0
+ 
+ /* 3.10 !lp11_init reset-before-phy after POWER_OFF. */
+-static bool sergej_need_reset_before_phy;
++static bool sergej_need_reset_before_phy = true;
+ 
+ struct msm_dsi_manager {
+ 	struct msm_dsi *dsi[DSI_MAX];
+diff --git a/drivers/gpu/drm/msm/msm_atomic.c b/drivers/gpu/drm/msm/msm_atomic.c
+index a8babf1db..24022f126 100644
+--- a/drivers/gpu/drm/msm/msm_atomic.c
++++ b/drivers/gpu/drm/msm/msm_atomic.c
+@@ -181,6 +181,25 @@ static unsigned get_crtc_mask(struct drm_atomic_commit *state)
+ 	return mask;
+ }
+ 
++/*
++ * CRTCs that are active before (@old) or after (!@old) this commit. Only
++ * those have anything in the hardware to wait for or to flush.
++ */
++static unsigned get_active_crtc_mask(struct drm_atomic_commit *state, bool old)
++{
++	struct drm_crtc_state *old_crtc_state, *new_crtc_state;
++	struct drm_crtc *crtc;
++	unsigned i, mask = 0;
++
++	for_each_oldnew_crtc_in_state(state, crtc, old_crtc_state,
++				      new_crtc_state, i) {
++		if (old ? old_crtc_state->active : new_crtc_state->active)
++			mask |= drm_crtc_mask(crtc);
++	}
++
++	return mask;
++}
++
+ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_commit *state)
+ {
+ 	struct msm_drm_private *priv = dev->dev_private;
+@@ -217,19 +236,34 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	struct msm_kms *kms = priv->kms;
+ 	struct drm_crtc *async_crtc = NULL;
+ 	unsigned crtc_mask = get_crtc_mask(state);
++	unsigned old_active_mask = get_active_crtc_mask(state, true);
++	unsigned new_active_mask = get_active_crtc_mask(state, false);
+ 	bool async = can_do_async(state, &async_crtc);
+ 
+ 	trace_msm_atomic_commit_tail_start(async, crtc_mask);
+ 
++	/*
++	 * No CRTC of this commit is active before or after it, e.g. fbdev
++	 * damage while the display is blanked: nothing reaches the
++	 * hardware, so do not power it up for it. Such commits carry no
++	 * event (drm_atomic_crtc_check() rejects events on inactive CRTCs).
++	 */
++	if (!(old_active_mask | new_active_mask)) {
++		drm_atomic_helper_commit_hw_done(state);
++		drm_atomic_helper_cleanup_planes(dev, state);
++		trace_msm_atomic_commit_tail_finish(async, crtc_mask);
++		return;
++	}
++
+ 	kms->funcs->enable_commit(kms);
+ 
+ 	/*
+ 	 * Ensure any previous (potentially async) commit has
+-	 * completed:
++	 * completed; only a CRTC that was active can have one:
+ 	 */
+ 	lock_crtcs(kms, crtc_mask);
+ 	trace_msm_atomic_wait_flush_start(crtc_mask);
+-	kms->funcs->wait_flush(kms, crtc_mask);
++	kms->funcs->wait_flush(kms, crtc_mask & old_active_mask);
+ 	trace_msm_atomic_wait_flush_finish(crtc_mask);
+ 
+ 	atomic_set(&kms->fault_snapshot_capture, 0);
+@@ -245,7 +279,13 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	 * Push atomic updates down to hardware:
+ 	 */
+ 	drm_atomic_helper_commit_modeset_disables(dev, state);
+-	drm_atomic_helper_commit_planes(dev, state, 0);
++	/*
++	 * Planes of CRTCs that are off after this commit are not written:
++	 * the CRTC is powered down, and its disable has stopped the pipe
++	 * (same as drm_atomic_helper_commit_tail_rpm()).
++	 */
++	drm_atomic_helper_commit_planes(dev, state,
++					DRM_PLANE_COMMIT_ACTIVE_ONLY);
+ 	drm_atomic_helper_commit_modeset_enables(dev, state);
+ 
+ 	if (async) {
+@@ -301,13 +341,14 @@ void msm_atomic_commit_tail(struct drm_atomic_commit *state)
+ 	 * Flush hardware updates:
+ 	 */
+ 	trace_msm_atomic_flush_commit(crtc_mask);
+-	kms->funcs->flush_commit(kms, crtc_mask);
++	kms->funcs->flush_commit(kms, crtc_mask & new_active_mask);
+ 	unlock_crtcs(kms, crtc_mask);
+ 	/*
+-	 * Wait for flush to complete:
++	 * Wait for flush to complete (nothing was flushed on a CRTC that
++	 * is off now):
+ 	 */
+ 	trace_msm_atomic_wait_flush_start(crtc_mask);
+-	kms->funcs->wait_flush(kms, crtc_mask);
++	kms->funcs->wait_flush(kms, crtc_mask & new_active_mask);
+ 	trace_msm_atomic_wait_flush_finish(crtc_mask);
+ 
+ 	vblank_put(kms, crtc_mask);
+-- 
+2.43.0
+

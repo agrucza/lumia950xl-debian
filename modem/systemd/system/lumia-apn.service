@@ -1,0 +1,11 @@
+[Unit]
+Description=Set the access point for mobile data from the SIM
+After=NetworkManager.service ModemManager.service
+
+[Service]
+ExecStart=/usr/local/sbin/lumia-apn
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

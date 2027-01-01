@@ -1,0 +1,93 @@
+Mobile data over the IPA v2 of the MSM8994 (Lumia 950 XL)
+
+The control port of this modem, a SMD channel, does not have the DPM service:
+the modem has it on QRTR and opens the port only when asked there. That is
+done by lumia-modem, which also opens the data port. ModemManager wanted to
+open the data port over the control port and gave up. Go on without it.
+
+This IPA has no checksum offload in Linux, so only plain QMAP can be used, and
+the modem must not put several packets together: the IPA does that itself,
+into buffers of 8 KiB. The values are those of the LineageOS port for this
+phone (Lorenzo Giannoccaro).
+
+For ModemManager 1.24.0.
+
+diff --git a/src/mm-port-qmi.c b/src/mm-port-qmi.c
+index 80bde14..cc7eb85 100644
+--- a/src/mm-port-qmi.c
++++ b/src/mm-port-qmi.c
+@@ -1230,6 +1230,9 @@ load_supported_kernel_data_modes (MMPortQmi *self,
+ #define DEFAULT_DOWNLINK_DATA_AGGREGATION_MAX_SIZE                32768
+ #define DEFAULT_DOWNLINK_DATA_AGGREGATION_MAX_SIZE_QMI_WWAN_RMNET 16384
+ #define DEFAULT_DOWNLINK_DATA_AGGREGATION_MAX_DATAGRAMS           32
++/* The IPA v2 aggregates by itself, into buffers of 8 KiB */
++#define DEFAULT_DOWNLINK_DATA_AGGREGATION_MAX_SIZE_IPA_V2         2048
++#define DEFAULT_DOWNLINK_DATA_AGGREGATION_MAX_DATAGRAMS_IPA_V2    1
+ 
+ typedef struct {
+     MMPortQmiKernelDataMode       kernel_data_mode;
+@@ -1290,6 +1293,10 @@ typedef struct {
+     guint32                        wda_dl_dap_max_datagrams_current;
+     guint32                        wda_dl_dap_max_size_current;
+     gboolean                       wda_dap_supported;
++
++    /* IPA v2: the DPM service is not on this port, the data port is already
++     * open, and there is no checksum offload */
++    gboolean                       ipa_v2;
+ } InternalSetupDataFormatContext;
+ 
+ static void
+@@ -1581,8 +1588,12 @@ sync_wda_data_format (GTask *task)
+             (ctx->kernel_data_modes_supported & MM_PORT_QMI_KERNEL_DATA_MODE_MUX_RMNET))
+             qmi_message_wda_set_data_format_input_set_downlink_data_aggregation_max_size (input, DEFAULT_DOWNLINK_DATA_AGGREGATION_MAX_SIZE_QMI_WWAN_RMNET, NULL);
+         else
+-            qmi_message_wda_set_data_format_input_set_downlink_data_aggregation_max_size (input, DEFAULT_DOWNLINK_DATA_AGGREGATION_MAX_SIZE, NULL);
+-        qmi_message_wda_set_data_format_input_set_downlink_data_aggregation_max_datagrams (input, DEFAULT_DOWNLINK_DATA_AGGREGATION_MAX_DATAGRAMS, NULL);
++            qmi_message_wda_set_data_format_input_set_downlink_data_aggregation_max_size (input,
++                                                                                          ctx->ipa_v2 ? DEFAULT_DOWNLINK_DATA_AGGREGATION_MAX_SIZE_IPA_V2 : DEFAULT_DOWNLINK_DATA_AGGREGATION_MAX_SIZE,
++                                                                                          NULL);
++        qmi_message_wda_set_data_format_input_set_downlink_data_aggregation_max_datagrams (input,
++                                                                                           ctx->ipa_v2 ? DEFAULT_DOWNLINK_DATA_AGGREGATION_MAX_DATAGRAMS_IPA_V2 : DEFAULT_DOWNLINK_DATA_AGGREGATION_MAX_DATAGRAMS,
++                                                                                           NULL);
+     }
+     if (ctx->use_endpoint)
+         qmi_message_wda_set_data_format_input_set_endpoint_info (input, self->priv->endpoint_type, self->priv->endpoint_interface_number, NULL);
+@@ -1656,6 +1667,11 @@ check_data_format_combination (GTask *task)
+              (ctx->action != MM_PORT_QMI_SETUP_DATA_FORMAT_ACTION_SET_MULTIPLEX)))
+             continue;
+ 
++        if (ctx->ipa_v2 &&
++            ((combination->wda_dap == QMI_WDA_DATA_AGGREGATION_PROTOCOL_QMAPV5) ||
++             (combination->wda_dap == QMI_WDA_DATA_AGGREGATION_PROTOCOL_QMAPV4)))
++            continue;
++
+         kernel_data_mode_str = mm_port_qmi_kernel_data_mode_build_string_from_mask (combination->kernel_data_mode);
+         mm_obj_dbg (self, "selected data format setup:");
+         mm_obj_dbg (self, "    kernel data mode: %s", kernel_data_mode_str);
+@@ -1846,7 +1862,16 @@ allocate_client_dpm_ready (QmiDevice    *device,
+     ctx = g_task_get_task_data (task);
+ 
+     ctx->dpm = qmi_device_allocate_client_finish (device, res, &error);
+-    if (!ctx->dpm) {
++    if (!ctx->dpm && g_error_matches (error, QMI_CORE_ERROR, QMI_CORE_ERROR_UNSUPPORTED)) {
++        /* In SoCs with an IPA v2 (e.g. MSM8994) this port is a SMD channel
++         * without the DPM service. The modem has the service on QRTR, and opens
++         * this very port only when asked there, along with the data port. */
++        mm_obj_dbg (g_task_get_source_object (task), "no DPM service: assuming the data port is open");
++        g_clear_error (&error);
++        ctx->ipa_v2 = TRUE;
++        ctx->use_endpoint = TRUE;
++    }
++    if (error) {
+         g_task_return_error (task, error);
+         g_object_unref (task);
+         return;
+@@ -1940,7 +1965,7 @@ internal_setup_data_format_context_step (GTask *task)
+ 
+         case INTERNAL_SETUP_DATA_FORMAT_STEP_DPM_OPEN:
+             /* Only for IPA based setups, open dpm port */
+-            if (g_strcmp0 (self->priv->net_driver, "ipa") == 0) {
++            if (ctx->dpm) {
+                 dpm_open_port (task);
+                 return;
+             }

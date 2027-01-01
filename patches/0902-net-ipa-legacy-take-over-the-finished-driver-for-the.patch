@@ -1,0 +1,2085 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Stefan Kern <EpicLPer@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:05:18 +0000
+Subject: [PATCH] net: ipa-legacy: take over the finished driver for the IPA
+ v2.0
+
+The driver of this branch was still in bring-up: no mobile data could pass.
+Take it as it is in the Lumia 950 XL kernel of Lorenzo Giannoccaro, together
+with the parts of bam_dma it needs. That is the same driver by Stefan Kern
+(EpicLPer) in its cleaned up version, with fixes by davigamer987 and Lorenzo
+Giannoccaro.
+
+- Packets from the network go to the endpoint of the modem netdev. They went
+  to the one of the LAN, which has no netdev, and were dropped.
+- The status of a packet is read in the layout of the IPA v2.0, checked
+  against struct ipa_hw_v2_0_pkt_status in the 3.10 kernel.
+- The filter rules are numbered for IPv4 and IPv6 separately, as the hardware
+  does it, and can no longer run over the end of their buffer.
+- After the modem stops, its pipes are reset through the microcontroller, and
+  the endpoints can be stopped and started again.
+- Interrupts of the IPA v2.0 are translated to the numbers of the driver.
+- Errors while the channels are set up are handled, and nothing leaks.
+- The code for the bring-up is gone: stop points, register dumps and the dump
+  of unknown QMI messages.
+
+The registers, the memory map and the setup of the endpoints were compared
+with the 3.10 kernel (drivers/platform/msm/ipa).
+
+Not taken: setting the rate of the core clock to 0 while the IPA sleeps
+("drop the rate of the core clock when suspended"). The clock keeps running,
+as it did before.
+
+rmnet: also take "restore skb->dev on deaggregated frames" by Xiang Mei from
+the mainline kernel, a flow control command crashed the kernel without it.
+---
+ arch/arm64/boot/dts/qcom/msm8994.dtsi         |   2 -
+ drivers/dma/qcom/bam_dma.c                    |  83 +++----
+ .../ethernet/qualcomm/rmnet/rmnet_map_data.c  |   1 +
+ drivers/net/ipa-legacy/Kconfig                |   2 -
+ drivers/net/ipa-legacy/Makefile               |   2 +-
+ drivers/net/ipa-legacy/bam.c                  | 227 ++++++++----------
+ drivers/net/ipa-legacy/data/ipa_data-v2.0.c   |  12 -
+ drivers/net/ipa-legacy/ipa.h                  |   7 +-
+ drivers/net/ipa-legacy/ipa_cmd.c              |   3 +-
+ drivers/net/ipa-legacy/ipa_cmd.h              |   3 +-
+ drivers/net/ipa-legacy/ipa_dma_private.h      |   2 +-
+ drivers/net/ipa-legacy/ipa_dma_trans.c        |   3 +-
+ drivers/net/ipa-legacy/ipa_endpoint.c         | 138 +++++------
+ drivers/net/ipa-legacy/ipa_endpoint.h         |   2 +
+ drivers/net/ipa-legacy/ipa_interrupt.c        |  56 ++---
+ drivers/net/ipa-legacy/ipa_interrupt.h        |   2 +-
+ drivers/net/ipa-legacy/ipa_main.c             |  91 +------
+ drivers/net/ipa-legacy/ipa_mem.c              |   8 -
+ drivers/net/ipa-legacy/ipa_modem.c            |  21 ++
+ drivers/net/ipa-legacy/ipa_qmi.c              | 120 ++++-----
+ drivers/net/ipa-legacy/ipa_reg.c              |   2 +-
+ drivers/net/ipa-legacy/ipa_reg.h              |   8 +-
+ drivers/net/ipa-legacy/ipa_table.c            |   4 +-
+ drivers/net/ipa-legacy/ipa_table.h            |   4 -
+ drivers/net/ipa-legacy/ipa_uc.c               |  93 +++++--
+ drivers/net/ipa-legacy/ipa_uc.h               |   2 +
+ drivers/net/ipa-legacy/reg/ipa_reg-v2.0.c     |  18 +-
+ drivers/soc/qcom/qmi_interface.c              |  10 +-
+ include/linux/dmaengine.h                     |   4 +
+ 29 files changed, 413 insertions(+), 517 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994.dtsi b/arch/arm64/boot/dts/qcom/msm8994.dtsi
+index 9ca6ea472..d0a125495 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994.dtsi
+@@ -946,8 +946,6 @@ ipa: ipa@fd4e0000 {
+ 			       <&ipa_bam 5>;
+ 			dma-names = "ap_lan_rx", "cmd_tx", "ap_modem_tx",
+ 				    "ap_modem_rx";
+-			/* Bring-up bisect stop point; see ipa_probe(). */
+-			ipa,bisect = <5>;
+ 			status = "disabled";
+ 		};
+ 
+diff --git a/drivers/dma/qcom/bam_dma.c b/drivers/dma/qcom/bam_dma.c
+index df11e63ee..4f67adb35 100644
+--- a/drivers/dma/qcom/bam_dma.c
++++ b/drivers/dma/qcom/bam_dma.c
+@@ -58,11 +58,8 @@ struct bam_desc_hw {
+ #define DESC_FLAG_EOT BIT(14)
+ #define DESC_FLAG_EOB BIT(13)
+ #define DESC_FLAG_NWD BIT(12)
+-/* The descriptor carries an immediate command; the size field holds the
+- * command opcode rather than a buffer size (the address field still
+- * points at the command parameters).
+- */
+-#define DESC_FLAG_IMME BIT(8)
++#define DESC_FLAG_CMD BIT(11)
++#define DESC_FLAG_IMM BIT(8)
+ 
+ struct bam_async_desc {
+ 	struct virt_dma_desc vd;
+@@ -80,10 +77,9 @@ struct bam_async_desc {
+ 	enum dma_transfer_direction dir;
+ 	size_t length;
+ 
+-	/* receive metadata buffer attached by the client */
++	/* client buffer receiving the number of bytes received */
+ 	void *metadata;
+-	size_t metadata_len;
+-	u32 actual_len;
++	u32 rx_len;
+ 
+ 	struct bam_desc_hw desc[] __counted_by(num_desc);
+ };
+@@ -94,13 +90,15 @@ static int bam_attach_metadata(struct dma_async_tx_descriptor *desc,
+ 	struct bam_async_desc *async_desc =
+ 		container_of(desc, struct bam_async_desc, vd.tx);
+ 
++	if (len < sizeof(u32))
++		return -EINVAL;
++
+ 	async_desc->metadata = data;
+-	async_desc->metadata_len = len;
+ 
+ 	return 0;
+ }
+ 
+-static const struct dma_descriptor_metadata_ops bam_dma_metadata_ops = {
++static const struct dma_descriptor_metadata_ops bam_metadata_ops = {
+ 	.attach = bam_attach_metadata,
+ };
+ 
+@@ -441,11 +439,10 @@ struct bam_device {
+ 	u32 num_channels;
+ 	u32 num_ees;
+ 
+-	/* BAM configuration bits, from DT or the driver default */
+-	u32 cnfg_bits;
+-
+ 	/* execution environment ID, from DT */
+ 	u32 ee;
++	/* value programmed into BAM_CNFG_BITS on reset */
++	u32 cnfg_bits;
+ 	bool controlled_remotely;
+ 	bool powered_remotely;
+ 	u32 active_channels;
+@@ -503,8 +500,9 @@ static void bam_reset(struct bam_device *bdev)
+ 	writel_relaxed(DEFAULT_CNT_THRSHLD,
+ 			bam_addr(bdev, 0, BAM_DESC_CNT_TRSHLD));
+ 
+-	/* Enable the set of h/w workarounds (platform-provided value if one
+-	 * was given, otherwise the driver's default)
++	/*
++	 * Enable the h/w workarounds: by default all except BAM_FULL_PIPE,
++	 * unless DT asks for a different set
+ 	 */
+ 	writel_relaxed(bdev->cnfg_bits, bam_addr(bdev, 0, BAM_CNFG_BITS));
+ 
+@@ -736,7 +734,7 @@ static struct dma_async_tx_descriptor *bam_prep_slave_sg(struct dma_chan *chan,
+ 	async_desc->curr_desc = async_desc->desc;
+ 	async_desc->dir = direction;
+ 	if (direction == DMA_DEV_TO_MEM)
+-		async_desc->vd.tx.metadata_ops = &bam_dma_metadata_ops;
++		async_desc->vd.tx.metadata_ops = &bam_metadata_ops;
+ 
+ 	/* fill in temporary descriptors */
+ 	desc = async_desc->desc;
+@@ -746,7 +744,9 @@ static struct dma_async_tx_descriptor *bam_prep_slave_sg(struct dma_chan *chan,
+ 
+ 		do {
+ 			if (flags & DMA_PREP_CMD)
+-				desc->flags |= cpu_to_le16(DESC_FLAG_IMME);
++				desc->flags |= cpu_to_le16(DESC_FLAG_CMD);
++			if (flags & DMA_PREP_IMM_CMD)
++				desc->flags |= cpu_to_le16(DESC_FLAG_IMM);
+ 
+ 			desc->addr = cpu_to_le32(sg_dma_address(sg) +
+ 						 curr_offset);
+@@ -867,6 +867,27 @@ static int bam_resume(struct dma_chan *chan)
+ 	return 0;
+ }
+ 
++/*
++ * On a receive pipe the BAM writes the number of bytes it actually placed in
++ * each buffer back into the size field of the descriptor.  Add those up for
++ * the descriptors just completed and hand the total to the client.
++ */
++static void bam_record_rx_len(struct bam_chan *bchan,
++			      struct bam_async_desc *async_desc)
++{
++	struct bam_desc_hw *fifo = PTR_ALIGN(bchan->fifo_virt,
++					     sizeof(struct bam_desc_hw));
++	u32 i;
++
++	for (i = 0; i < async_desc->xfer_len; i++) {
++		u32 index = (bchan->head + i) % MAX_DESCRIPTORS;
++
++		async_desc->rx_len += le16_to_cpu(fifo[index].size);
++	}
++
++	*(u32 *)async_desc->metadata = async_desc->rx_len;
++}
++
+ /**
+  * process_channel_irqs - processes the channel interrupts
+  * @bdev: bam controller
+@@ -887,13 +908,10 @@ static u32 process_channel_irqs(struct bam_device *bdev)
+ 
+ 	for (i = 0; i < bdev->num_channels; i++) {
+ 		struct bam_chan *bchan = &bdev->channels[i];
+-		struct bam_desc_hw *fifo;
+ 
+ 		if (!(srcs & BIT(i)))
+ 			continue;
+ 
+-		fifo = PTR_ALIGN(bchan->fifo_virt, sizeof(*fifo));
+-
+ 		/* clear pipe irq */
+ 		pipe_stts = readl_relaxed(bam_addr(bdev, i, BAM_P_IRQ_STTS));
+ 
+@@ -917,25 +935,8 @@ static u32 process_channel_irqs(struct bam_device *bdev)
+ 			if (avail < async_desc->xfer_len)
+ 				break;
+ 
+-			if (async_desc->dir == DMA_DEV_TO_MEM) {
+-				/* On receive, the hardware writes the number of
+-				 * bytes it transferred into the FIFO descriptor.
+-				 * Sum those up and report the total to a client
+-				 * that attached a metadata buffer.
+-				 */
+-				u32 len = 0;
+-				u32 k;
+-			
+-				for (k = 0; k < async_desc->xfer_len; k++)
+-					len += le16_to_cpu(
+-						fifo[(bchan->head + k) % MAX_DESCRIPTORS].size);
+-			
+-				async_desc->actual_len += len;
+-				if (async_desc->metadata &&
+-				    async_desc->metadata_len >= sizeof(u32))
+-					*(u32 *)async_desc->metadata =
+-						async_desc->actual_len;
+-			}
++			if (async_desc->metadata)
++				bam_record_rx_len(bchan, async_desc);
+ 
+ 			/* manage FIFO */
+ 			bchan->head += async_desc->xfer_len;
+@@ -1333,9 +1334,6 @@ static int bam_dma_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
+-	/* The standard hardware workarounds are not right for every BAM; the
+-	 * platform may provide the value its firmware expects.
+-	 */
+ 	bdev->cnfg_bits = BAM_CNFG_BITS_DEFAULT;
+ 	of_property_read_u32(pdev->dev.of_node, "qcom,config-bits",
+ 			     &bdev->cnfg_bits);
+@@ -1413,7 +1411,6 @@ static int bam_dma_probe(struct platform_device *pdev)
+ 	/* initialize dmaengine apis */
+ 	bdev->common.directions = BIT(DMA_DEV_TO_MEM) | BIT(DMA_MEM_TO_DEV);
+ 	bdev->common.residue_granularity = DMA_RESIDUE_GRANULARITY_SEGMENT;
+-	/* Received lengths are reported through a client metadata buffer */
+ 	bdev->common.desc_metadata_modes = DESC_METADATA_CLIENT;
+ 	bdev->common.src_addr_widths = DMA_SLAVE_BUSWIDTH_4_BYTES;
+ 	bdev->common.dst_addr_widths = DMA_SLAVE_BUSWIDTH_4_BYTES;
+diff --git a/drivers/net/ethernet/qualcomm/rmnet/rmnet_map_data.c b/drivers/net/ethernet/qualcomm/rmnet/rmnet_map_data.c
+index 305ae15ae..e6f48dc9f 100644
+--- a/drivers/net/ethernet/qualcomm/rmnet/rmnet_map_data.c
++++ b/drivers/net/ethernet/qualcomm/rmnet/rmnet_map_data.c
+@@ -394,6 +394,7 @@ struct sk_buff *rmnet_map_deaggregate(struct sk_buff *skb,
+ 	if (!skbn)
+ 		return NULL;
+ 
++	skbn->dev = skb->dev;
+ 	skb_reserve(skbn, RMNET_MAP_DEAGGR_HEADROOM);
+ 	skb_put(skbn, packet_len);
+ 	memcpy(skbn->data, skb->data, packet_len);
+diff --git a/drivers/net/ipa-legacy/Kconfig b/drivers/net/ipa-legacy/Kconfig
+index 4e0d7b546..c6d7c53ea 100644
+--- a/drivers/net/ipa-legacy/Kconfig
++++ b/drivers/net/ipa-legacy/Kconfig
+@@ -6,8 +6,6 @@ config QCOM_IPA_LEGACY
+ 	depends on INTERCONNECT
+ 	depends on QCOM_RPROC_COMMON || (QCOM_RPROC_COMMON=n && COMPILE_TEST)
+ 	depends on QCOM_AOSS_QMP || QCOM_AOSS_QMP=n
+-	select QCOM_MDT_LOADER if ARCH_QCOM
+-	select QCOM_SCM
+ 	select QCOM_QMI_HELPERS
+ 	help
+ 	  Choose Y or M here to include support for the Qualcomm
+diff --git a/drivers/net/ipa-legacy/Makefile b/drivers/net/ipa-legacy/Makefile
+index 8ddd67844..a51075233 100644
+--- a/drivers/net/ipa-legacy/Makefile
++++ b/drivers/net/ipa-legacy/Makefile
+@@ -7,7 +7,7 @@ IPA_VERSIONS		:=	2.0
+ obj-$(CONFIG_QCOM_IPA_LEGACY)	+=	ipa-legacy.o
+ 
+ ipa-legacy-y			:=	ipa_main.o ipa_power.o ipa_reg.o ipa_mem.o \
+-				ipa_table.o ipa_interrupt.o bam.o ipa_reg.o \
++				ipa_table.o ipa_interrupt.o bam.o \
+ 				ipa_dma_trans.o ipa_uc.o \
+ 				ipa_endpoint.o ipa_cmd.o ipa_modem.o \
+ 				ipa_qmi.o ipa_qmi_msg.o ipa_sysfs.o
+diff --git a/drivers/net/ipa-legacy/bam.c b/drivers/net/ipa-legacy/bam.c
+index 4c129819e..d4a7dc595 100644
+--- a/drivers/net/ipa-legacy/bam.c
++++ b/drivers/net/ipa-legacy/bam.c
+@@ -18,7 +18,6 @@
+ #include "ipa_dma.h"
+ #include "ipa_dma_private.h"
+ #include "ipa_dma_trans.h"
+-#include "ipa_data.h"
+ 
+ /**
+  * DOC: The IPA Smart Peripheral System Interface
+@@ -27,8 +26,8 @@
+  * the IPA block. The Modem also uses BAM pipes to communicate with the IPA
+  * core.
+  *
+- * Refer the GSI documentation, because BAM is a precursor to GSI and more or less
+- * the same, conceptually (maybe, IDK, I have no docs to go through).
++ * BAM is the predecessor of GSI and the two are conceptually similar, so
++ * the GSI documentation applies here as well.
+  *
+  * Each channel here corresponds to 1 BAM pipe configured in BAM2BAM mode
+  *
+@@ -39,27 +38,28 @@
+ static int bam_channel_init_one(struct ipa_dma *ipa_dma,
+ 			 const struct ipa_dma_endpoint_data *data, bool command)
+ {
+-	struct dma_slave_config bam_config;
++	struct dma_slave_config bam_config = { };
+ 	u32 channel_id = data->channel_id;
+ 	struct ipa_dma_channel *channel = &ipa_dma->channel[channel_id];
++	struct dma_chan *dma_chan;
+ 	int ret;
+ 
++	dma_chan = dma_request_chan(ipa_dma->dev, data->channel_name);
++	if (IS_ERR(dma_chan))
++		return dev_err_probe(ipa_dma->dev, PTR_ERR(dma_chan),
++				     "failed to request BAM channel %s\n",
++				     data->channel_name);
++
+ 	channel->ipa_dma = ipa_dma;
+-	channel->dma_chan = dma_request_chan(ipa_dma->dev, data->channel_name);
++	channel->dma_chan = dma_chan;
+ 	channel->toward_ipa = data->toward_ipa;
+ 	channel->command = command;
+ 	channel->trans_tre_max = data->channel.tlv_count;
+ 	channel->tre_count = data->channel.tre_count;
+-	if (IS_ERR(channel->dma_chan)) {
+-		dev_err(ipa_dma->dev, "failed to request BAM channel %s: %d\n",
+-				data->channel_name,
+-				(int) PTR_ERR(channel->dma_chan));
+-		return PTR_ERR(channel->dma_chan);
+-	}
+ 
+-	ret = ipa_dma_channel_trans_init(ipa_dma, data->channel_id);
++	ret = ipa_dma_channel_trans_init(ipa_dma, channel_id);
+ 	if (ret)
+-		goto err_dma_chan_free;
++		goto err_release_chan;
+ 
+ 	if (data->toward_ipa) {
+ 		bam_config.direction = DMA_MEM_TO_DEV;
+@@ -69,74 +69,90 @@ static int bam_channel_init_one(struct ipa_dma *ipa_dma,
+ 		bam_config.src_maxburst = channel->trans_tre_max;
+ 	}
+ 
+-	dmaengine_slave_config(channel->dma_chan, &bam_config);
++	ret = dmaengine_slave_config(dma_chan, &bam_config);
++	if (ret)
++		goto err_trans_exit;
+ 
+ 	if (command) {
+-		u32 tre_max = ipa_dma_channel_tre_max(ipa_dma, data->channel_id);
++		u32 tre_max = ipa_dma_channel_tre_max(ipa_dma, channel_id);
++
+ 		ret = ipa_cmd_pool_init(channel, tre_max);
++		if (ret)
++			goto err_trans_exit;
+ 	}
+ 
+-	if (!ret)
+-		return 0;
++	return 0;
++
++err_trans_exit:
++	ipa_dma_channel_trans_exit(channel);
++err_release_chan:
++	dma_release_channel(dma_chan);
++	channel->dma_chan = NULL;
++	channel->ipa_dma = NULL;
+ 
+-err_dma_chan_free:
+-	dma_release_channel(channel->dma_chan);
+ 	return ret;
+ }
+ 
+ static void bam_channel_exit_one(struct ipa_dma_channel *channel)
+ {
+-	if (channel->dma_chan) {
+-		dmaengine_terminate_sync(channel->dma_chan);
+-		dma_release_channel(channel->dma_chan);
+-	}
++	if (!channel->dma_chan)
++		return;		/* Ignore uninitialized channels */
++
++	dmaengine_terminate_sync(channel->dma_chan);
++	if (channel->command)
++		ipa_cmd_pool_exit(channel);
++	ipa_dma_channel_trans_exit(channel);
++	dma_release_channel(channel->dma_chan);
++	channel->dma_chan = NULL;
++	channel->ipa_dma = NULL;
++}
++
++/* Inverse of bam_channel_init() */
++static void bam_channel_exit(struct ipa_dma *ipa_dma)
++{
++	u32 channel_id = BAM_CHANNEL_COUNT_MAX - 1;
++
++	do
++		bam_channel_exit_one(&ipa_dma->channel[channel_id]);
++	while (channel_id--);
+ }
+ 
+ /* Get channels from BAM_DMA */
+ static int bam_channel_init(struct ipa_dma *ipa_dma, u32 count,
+ 		const struct ipa_dma_endpoint_data *data)
+ {
+-	int ret = 0;
+ 	u32 i;
+ 
+ 	for (i = 0; i < count; ++i) {
+ 		bool command = i == IPA_ENDPOINT_AP_COMMAND_TX;
++		int ret;
+ 
+ 		if (!data[i].channel_name || data[i].ee_id == IPA_EE_MODEM)
+ 			continue;
+ 
+-		ret = bam_channel_init_one(ipa_dma, &data[i], command);
+-		if (ret)
+-			goto err_unwind;
+-	}
+-
+-	return ret;
+-
+-err_unwind:
+-	while (i--) {
+-		if (ipa_dma_endpoint_data_empty(&data[i]))
+-			continue;
+-
+-		bam_channel_exit_one(&ipa_dma->channel[i]);
++		if (data[i].channel_id >= BAM_CHANNEL_COUNT_MAX) {
++			dev_err(ipa_dma->dev, "BAM channel %u out of range\n",
++				data[i].channel_id);
++			ret = -EINVAL;
++		} else {
++			ret = bam_channel_init_one(ipa_dma, &data[i], command);
++		}
++		if (ret) {
++			bam_channel_exit(ipa_dma);
++			return ret;
++		}
+ 	}
+-	return ret;
+-}
+ 
+-/* Inverse of bam_channel_init() */
+-static void bam_channel_exit(struct ipa_dma *ipa_dma)
+-{
+-	u32 channel_id = BAM_CHANNEL_COUNT_MAX - 1;
+-
+-	do
+-		bam_channel_exit_one(&ipa_dma->channel[channel_id]);
+-	while (channel_id--);
++	return 0;
+ }
+ 
+ /* Inverse of bam_init() */
+ static void bam_exit(struct ipa_dma *ipa_dma)
+ {
+-	mutex_destroy(&ipa_dma->mutex);
+ 	bam_channel_exit(ipa_dma);
++	free_netdev(ipa_dma->dummy_dev);
++	ipa_dma->dummy_dev = NULL;
++	mutex_destroy(&ipa_dma->mutex);
+ }
+ 
+ /**
+@@ -221,55 +237,32 @@ static void bam_channel_teardown_one(struct ipa_dma *ipa_dma, u32 channel_id)
+ 	if (!channel->ipa_dma)
+ 		return;		/* Ignore uninitialized channels */
+ 
++	napi_disable(&channel->napi);
+ 	netif_napi_del(&channel->napi);
+ }
+ 
+ /* Setup function for channels */
+ static int bam_channel_setup(struct ipa_dma *ipa_dma)
+ {
+-	u32 channel_id = 0;
+-	int ret;
++	u32 channel_id;
+ 
+ 	mutex_lock(&ipa_dma->mutex);
+ 
+-	do
++	for (channel_id = 0; channel_id < BAM_CHANNEL_COUNT_MAX; channel_id++)
+ 		bam_channel_setup_one(ipa_dma, channel_id);
+-	while (++channel_id < BAM_CHANNEL_COUNT_MAX);
+-
+-	/* Make sure no channels were defined that hardware does not support */
+-	while (channel_id < BAM_CHANNEL_COUNT_MAX) {
+-		struct ipa_dma_channel *channel = &ipa_dma->channel[channel_id++];
+-
+-		if (!channel->ipa_dma)
+-			continue;	/* Ignore uninitialized channels */
+-
+-		dev_err(ipa_dma->dev, "channel %u not supported by hardware\n",
+-			channel_id - 1);
+-		channel_id = BAM_CHANNEL_COUNT_MAX;
+-		goto err_unwind;
+-	}
+ 
+ 	mutex_unlock(&ipa_dma->mutex);
+ 
+ 	return 0;
+-
+-err_unwind:
+-	while (channel_id--)
+-		bam_channel_teardown_one(ipa_dma, channel_id);
+-
+-	mutex_unlock(&ipa_dma->mutex);
+-
+-	return ret;
+ }
+ 
+ /* Inverse of bam_channel_setup() */
+ static void bam_channel_teardown(struct ipa_dma *ipa_dma)
+ {
+-	u32 channel_id;
++	u32 channel_id = BAM_CHANNEL_COUNT_MAX - 1;
+ 
+ 	mutex_lock(&ipa_dma->mutex);
+ 
+-	channel_id = BAM_CHANNEL_COUNT_MAX;
+ 	do
+ 		bam_channel_teardown_one(ipa_dma, channel_id);
+ 	while (channel_id--);
+@@ -295,21 +288,22 @@ static int bam_channel_start(struct ipa_dma *ipa_dma, u32 channel_id)
+ static int bam_channel_stop(struct ipa_dma *ipa_dma, u32 channel_id)
+ {
+ 	struct ipa_dma_channel *channel = &ipa_dma->channel[channel_id];
++	int ret;
+ 
+-	return dmaengine_terminate_sync(channel->dma_chan);
+-}
+-
+-static void bam_channel_reset(struct ipa_dma *ipa_dma, u32 channel_id, bool doorbell)
+-{
+-	struct ipa_dma_channel *channel = &ipa_dma->channel[channel_id];
+-
+-	bam_channel_stop(ipa_dma, channel_id);
++	ret = dmaengine_terminate_sync(channel->dma_chan);
+ 
+ 	/* The dmaengine frees the descriptors it terminates without
+ 	 * completing them; hand the affected transactions back to NAPI so
+ 	 * their buffers and transaction resources are released.
+ 	 */
+ 	ipa_dma_channel_trans_cancel_pending(channel);
++
++	return ret;
++}
++
++static void bam_channel_reset(struct ipa_dma *ipa_dma, u32 channel_id, bool doorbell)
++{
++	bam_channel_stop(ipa_dma, channel_id);
+ }
+ 
+ static int bam_channel_suspend(struct ipa_dma *ipa_dma, u32 channel_id)
+@@ -387,7 +381,7 @@ static void bam_trans_commit(struct ipa_dma_trans *trans, bool unused)
+ 			 * holds the command opcode, not a data length.
+ 			 */
+ 			len = opcode;
+-			dma_flags |= DMA_PREP_CMD;
++			dma_flags |= DMA_PREP_IMM_CMD;
+ 		}
+ 
+ 		if (last_tre)
+@@ -395,19 +389,31 @@ static void bam_trans_commit(struct ipa_dma_trans *trans, bool unused)
+ 
+ 		desc = dmaengine_prep_slave_single(channel->dma_chan, addr, len,
+ 				direction, dma_flags);
++		if (!desc) {
++			/* The rest of the transaction is not submitted; it
++			 * is retired when a later one on the channel
++			 * completes.
++			 */
++			dev_err_ratelimited(trans->ipa_dma->dev,
++					    "BAM channel %u: no descriptor\n",
++					    trans->channel_id);
++			trans->cancelled = true;
++			break;
++		}
+ 
+ 		if (last_tre) {
+ 			desc->callback = bam_trans_callback;
+ 			desc->callback_param = trans;
+ 		}
+ 
++		if (direction == DMA_DEV_TO_MEM)
++			dmaengine_desc_attach_metadata(desc, &trans->len,
++						       sizeof(trans->len));
++
+ 		desc->cookie = dmaengine_submit(desc);
+ 
+ 		if (last_tre)
+ 			trans->cookie = desc->cookie;
+-
+-		if (direction == DMA_DEV_TO_MEM)
+-			dmaengine_desc_attach_metadata(desc, &trans->len, sizeof(trans->len));
+ 	}
+ 
+ 	ipa_dma_trans_move_pending(trans);
+@@ -417,41 +423,9 @@ static void bam_trans_commit(struct ipa_dma_trans *trans, bool unused)
+ 
+ static void bam_trans_commit_wait(struct ipa_dma_trans *trans)
+ {
+-	struct ipa_dma *ipa_dma = trans->ipa_dma;
+-	struct ipa_dma_channel *channel = &ipa_dma->channel[trans->channel_id];
+-	enum dma_status status;
+-
+ 	bam_trans_commit(trans, false);
+ 
+-	/* Diagnostic timeout: the final code uses an uninterruptible wait */
+-	if (wait_for_completion_timeout(&trans->completion, 3 * HZ))
+-		return;
+-
+-	status = dma_async_is_tx_complete(channel->dma_chan, trans->cookie,
+-					  NULL, NULL);
+-	dev_err(ipa_dma->dev,
+-		"bam: tx wait timed out (chan %u cookie %d status %d)\n",
+-		trans->channel_id, trans->cookie, status);
+-	{
+-		void __iomem *bam = ioremap(0xfd4c4000, 0x20000);
+-		int n;
+-
+-		if (!bam)
+-			return;
+-		dev_err(ipa_dma->dev,
+-			"bam: ctrl=%08x irq_stts=%08x srcs0=%08x msk0=%08x\n",
+-			readl(bam + 0x0), readl(bam + 0x14),
+-			readl(bam + 0x800), readl(bam + 0x804));
+-		for (n = 2; n <= 5; n++)
+-			dev_err(ipa_dma->dev,
+-				"bam p%d: ctrl=%08x irq=%08x en=%08x sw=%08x fifo=%08x\n",
+-				n, readl(bam + 0x1000 + 0x1000 * n),
+-				readl(bam + 0x1010 + 0x1000 * n),
+-				readl(bam + 0x1018 + 0x1000 * n),
+-				readl(bam + 0x1800 + 0x1000 * n),
+-				readl(bam + 0x1820 + 0x1000 * n));
+-		iounmap(bam);
+-	}
++	wait_for_completion(&trans->completion);
+ }
+ 
+ /* Initialize the BAM DMA channels
+@@ -475,13 +449,16 @@ static int bam_init(struct ipa_dma *ipa_dma, struct platform_device *pdev,
+ 	if (!ipa_dma->dummy_dev)
+ 		return -ENOMEM;
+ 
+-	ret = bam_channel_init(ipa_dma, count, data);
+-	if (ret)
+-		return ret;
+-
+ 	mutex_init(&ipa_dma->mutex);
+ 
+-	return 0;
++	ret = bam_channel_init(ipa_dma, count, data);
++	if (ret) {
++		mutex_destroy(&ipa_dma->mutex);
++		free_netdev(ipa_dma->dummy_dev);
++		ipa_dma->dummy_dev = NULL;
++	}
++
++	return ret;
+ }
+ 
+ struct ipa_dma_ops bam_ops = {
+diff --git a/drivers/net/ipa-legacy/data/ipa_data-v2.0.c b/drivers/net/ipa-legacy/data/ipa_data-v2.0.c
+index 9c5f1963b..dea0202a3 100644
+--- a/drivers/net/ipa-legacy/data/ipa_data-v2.0.c
++++ b/drivers/net/ipa-legacy/data/ipa_data-v2.0.c
+@@ -172,12 +172,6 @@ static const struct ipa_mem ipa_mem_local_data[] = {
+ 		.size		= 0x0048,
+ 		.canary_count	= 0,
+ 	},
+-	/*
+-	 * The Lumia vendor map (mmo_msm8994 ipa_ram_mmap.h) sizes the AP-side
+-	 * V4/V6 filter regions at 0, so the bytes up to UC_INFO belong to
+-	 * MODEM.  The OnePlus msm8994 map splits them out; that partition does
+-	 * not match this firmware.
+-	 */
+ 	{
+ 		.id		= IPA_MEM_MODEM,
+ 		.offset		= 0x032c,
+@@ -221,12 +215,6 @@ static struct ipa_power_data ipa_power_data = {
+ /* Configuration data for IPA v2.0 */
+ const struct ipa_data ipa_data_v2_0 = {
+ 	.version	= IPA_VERSION_2_0,
+-	/*
+-	 * The Lumia vendor map (mmo_msm8994 ipa_ram_mmap.h) gives the modem
+-	 * route entries 0..4 and the AP entries 5..10 (11 entries in total),
+-	 * so five entries are reserved for the modem.  The prior art used 8
+-	 * because its (OnePlus) memory partition differs from this firmware.
+-	 */
+ 	.modem_route_count      = 5,
+ 	.endpoint_count	= ARRAY_SIZE(ipa_endpoint_data),
+ 	.endpoint_data	= ipa_endpoint_data,
+diff --git a/drivers/net/ipa-legacy/ipa.h b/drivers/net/ipa-legacy/ipa.h
+index 248fa3f7e..7c2af19e0 100644
+--- a/drivers/net/ipa-legacy/ipa.h
++++ b/drivers/net/ipa-legacy/ipa.h
+@@ -27,9 +27,6 @@ struct ipa_power;
+ struct ipa_smp2p;
+ struct ipa_interrupt;
+ 
+-/* Bring-up bisect scaffolding; remove before upstream submission */
+-bool ipa_bisect_stop(unsigned int stage);
+-
+ /**
+  * struct ipa - IPA information
+  * @gsi:		Embedded GSI structure
+@@ -54,6 +51,8 @@ bool ipa_bisect_stop(unsigned int stage);
+  * @interrupt:		IPA Interrupt information
+  * @uc_powered:		true if power is active by proxy for microcontroller
+  * @uc_loaded:		true after microcontroller has reported it's ready
++ * @uc_cmd_done:	Completion of the pending microcontroller command
++ * @uc_cmd_status:	Status the microcontroller returned for that command
+  * @reg_virt:		Virtual address used for IPA register access
+  * @regs:		IPA register definitions
+  * @mem_addr:		DMA address of IPA-local memory space
+@@ -110,6 +109,8 @@ struct ipa {
+ 	struct ipa_interrupt *interrupt;
+ 	bool uc_powered;
+ 	bool uc_loaded;
++	struct completion uc_cmd_done;
++	u8 uc_cmd_status;
+ 
+ 	void __iomem *reg_virt;
+ 	const struct regs *regs;
+diff --git a/drivers/net/ipa-legacy/ipa_cmd.c b/drivers/net/ipa-legacy/ipa_cmd.c
+index c70e1eeba..c6121d479 100644
+--- a/drivers/net/ipa-legacy/ipa_cmd.c
++++ b/drivers/net/ipa-legacy/ipa_cmd.c
+@@ -314,7 +314,8 @@ void ipa_cmd_table_init_add(struct ipa_dma_trans *trans,
+ 	u64 val;
+ 
+ 	/* The table is written from the rule array in system memory to the
+-	 * IPA-local memory region for the table. */
++	 * IPA-local memory region for the table.
++	 */
+ 	offset += ipa->mem_offset;
+ 	if (opcode == IPA_CMD_IP_V4_FILTER_INIT ||
+ 		   opcode == IPA_CMD_IP_V4_ROUTING_INIT) {
+diff --git a/drivers/net/ipa-legacy/ipa_cmd.h b/drivers/net/ipa-legacy/ipa_cmd.h
+index 20dd80eba..9189648dd 100644
+--- a/drivers/net/ipa-legacy/ipa_cmd.h
++++ b/drivers/net/ipa-legacy/ipa_cmd.h
+@@ -101,7 +101,8 @@ void ipa_cmd_hdr_init_local_add(struct ipa_dma_trans *trans, u32 offset, u16 siz
+  * @addr:	DMA address of the header table in system memory
+  *
+  * The header table is read from system memory by the hardware.
+- */void ipa_cmd_hdr_init_system_add(struct ipa_dma_trans *trans, dma_addr_t addr);
++ */
++void ipa_cmd_hdr_init_system_add(struct ipa_dma_trans *trans, dma_addr_t addr);
+ 
+ /**
+  * ipa_cmd_register_write_add() - Add a register write command to a transaction
+diff --git a/drivers/net/ipa-legacy/ipa_dma_private.h b/drivers/net/ipa-legacy/ipa_dma_private.h
+index bb35ba949..0ab0ad845 100644
+--- a/drivers/net/ipa-legacy/ipa_dma_private.h
++++ b/drivers/net/ipa-legacy/ipa_dma_private.h
+@@ -78,7 +78,7 @@ int ipa_dma_channel_trans_init(struct ipa_dma *ipa_dma, u32 channel_id);
+  */
+ void ipa_dma_channel_trans_exit(struct ipa_dma_channel *channel);
+ 
+-/* 
++/*
+  * ipa_dma_channel_tre_max() - Channel maximum number of in-flight TREs
+  * @ipa_dma:	IPA DMA pointer
+  * @channel_id:	Channel whose limit is to be returned
+diff --git a/drivers/net/ipa-legacy/ipa_dma_trans.c b/drivers/net/ipa-legacy/ipa_dma_trans.c
+index 4effba2d3..c7ff487b0 100644
+--- a/drivers/net/ipa-legacy/ipa_dma_trans.c
++++ b/drivers/net/ipa-legacy/ipa_dma_trans.c
+@@ -136,9 +136,8 @@ int ipa_dma_trans_pool_init_dma(struct device *dev, struct ipa_dma_trans_pool *p
+ 	total_size = PAGE_SIZE << get_order(total_size);
+ 
+ 	virt = dma_alloc_coherent(dev, total_size, &addr, GFP_KERNEL);
+-	if (!virt) {
++	if (!virt)
+ 		return -ENOMEM;
+-	}
+ 
+ 	pool->base = virt;
+ 	pool->count = total_size / size;
+diff --git a/drivers/net/ipa-legacy/ipa_endpoint.c b/drivers/net/ipa-legacy/ipa_endpoint.c
+index eb13ef96f..95e145fe3 100644
+--- a/drivers/net/ipa-legacy/ipa_endpoint.c
++++ b/drivers/net/ipa-legacy/ipa_endpoint.c
+@@ -16,6 +16,7 @@
+ #include "ipa.h"
+ #include "ipa_data.h"
+ #include "ipa_endpoint.h"
++#include "ipa_uc.h"
+ #include "ipa_cmd.h"
+ #include "ipa_mem.h"
+ #include "ipa_modem.h"
+@@ -38,7 +39,7 @@ enum ipa_status_opcode {				/* *Not* a bitmask */
+ 	IPA_STATUS_OPCODE_PACKET		= 0,
+ 	IPA_STATUS_OPCODE_DROPPED_PACKET	= 2,
+ 	IPA_STATUS_OPCODE_SUSPENDED_PACKET	= 3,
+-        IPA_STATUS_OPCODE_XLAT_PACKET		= 6,
++	IPA_STATUS_OPCODE_XLAT_PACKET		= 6,
+ };
+ 
+ /** enum ipa_status_exception - IPA status exception field hardware values */
+@@ -78,7 +79,7 @@ enum ipa_status_mask {
+ };
+ 
+ /* Special IPA filter/router rule field value indicating "rule miss" */
+-#define IPA_STATUS_RULE_MISS	0x3ff	/* 10-bit filter/router rule fields */
++#define IPA_STATUS_RULE_MISS	0x3ff	/* Reported when the match bit is clear */
+ 
+ /** The IPA status nat_type field uses enum ipa_nat_type hardware values */
+ 
+@@ -123,6 +124,7 @@ static u32 ipa_status_extract(struct ipa *ipa, const void *data,
+ {
+ 	const __le32 *word = data;
+ 
++	/* IPA v2.0 packet status layout */
+ 	switch (field) {
+ 	case STATUS_OPCODE:
+ 		return le32_get_bits(word[0], GENMASK(7, 0));
+@@ -134,8 +136,7 @@ static u32 ipa_status_extract(struct ipa *ipa, const void *data,
+ 		return le32_get_bits(word[1], GENMASK(15, 0));
+ 	case STATUS_SRC_ENDPOINT:
+ 		return le32_get_bits(word[1], GENMASK(20, 16));
+-	/* Status word 1, bits 21-23 are reserved (not IPA v5.0+) */
+-	/* Status word 1, bits 24-26 are reserved (IPA v5.0+) */
++	/* Status word 1, bits 21-23 are reserved */
+ 	case STATUS_DST_ENDPOINT:
+ 		return le32_get_bits(word[1], GENMASK(28, 24));
+ 	/* Status word 1, bits 29-31 are reserved */
+@@ -143,40 +144,39 @@ static u32 ipa_status_extract(struct ipa *ipa, const void *data,
+ 		return le32_to_cpu(word[2]);
+ 	case STATUS_FILTER_LOCAL:
+ 		return le32_get_bits(word[3], GENMASK(0, 0));
+-	case STATUS_FILTER_HASH:
+-		return le32_get_bits(word[3], GENMASK(1, 1));
+ 	case STATUS_FILTER_GLOBAL:
+-		return le32_get_bits(word[3], GENMASK(2, 2));
+-	case STATUS_FILTER_RETAIN:
+-		return le32_get_bits(word[3], GENMASK(3, 3));
++		return le32_get_bits(word[3], GENMASK(1, 1));
++	/* Status word 3, bits 2-6 hold the filtered pipe */
+ 	case STATUS_FILTER_RULE_INDEX:
+-		return le32_get_bits(word[3], GENMASK(13, 4));
+-	/* ROUTER_TABLE is in word 3, bits 14-21 (IPA v5.0+) */
+-	case STATUS_ROUTER_LOCAL:
++		if (!le32_get_bits(word[3], GENMASK(7, 7)))
++			return IPA_STATUS_RULE_MISS;
++		return le32_get_bits(word[3], GENMASK(13, 8));
++	case STATUS_FILTER_RETAIN:
+ 		return le32_get_bits(word[3], GENMASK(14, 14));
+-	case STATUS_ROUTER_HASH:
+-		return le32_get_bits(word[3], GENMASK(15, 15));
+-	case STATUS_UCP:
+-		return le32_get_bits(word[3], GENMASK(16, 16));
+-	case STATUS_ROUTER_TABLE:
+-		return le32_get_bits(word[3], GENMASK(21, 17));
+-	case STATUS_ROUTER_RULE_INDEX:
+-		return le32_get_bits(word[3], GENMASK(31, 22));
+-	case STATUS_NAT_HIT:
+-		return le32_get_bits(word[4], GENMASK(0, 0));
+-	case STATUS_NAT_INDEX:
+-		return le32_get_bits(word[4], GENMASK(13, 1));
+-	case STATUS_NAT_TYPE:
+-		return le32_get_bits(word[4], GENMASK(15, 14));
++	/* Status word 3, bit 15 is reserved */
+ 	case STATUS_TAG_LOW32:
+-		return le32_get_bits(word[4], GENMASK(31, 16)) |
+-			(le32_get_bits(word[5], GENMASK(15, 0)) << 16);
++		return le32_get_bits(word[3], GENMASK(31, 16)) |
++			(le32_get_bits(word[4], GENMASK(15, 0)) << 16);
+ 	case STATUS_TAG_HIGH16:
+-		return le32_get_bits(word[5], GENMASK(31, 16));
+-	case STATUS_SEQUENCE:
+-		return le32_get_bits(word[6], GENMASK(7, 0));
++		return le32_get_bits(word[4], GENMASK(31, 16));
+ 	case STATUS_TIME_OF_DAY:
+-		return le32_get_bits(word[6], GENMASK(31, 8));
++		return le32_to_cpu(word[5]);
++	case STATUS_NAT_HIT:
++		return le32_get_bits(word[6], GENMASK(0, 0));
++	case STATUS_NAT_INDEX:
++		return le32_get_bits(word[6], GENMASK(13, 1));
++	case STATUS_NAT_TYPE:
++		return le32_get_bits(word[6], GENMASK(15, 14));
++	case STATUS_ROUTER_LOCAL:
++		return le32_get_bits(word[6], GENMASK(16, 16));
++	case STATUS_ROUTER_TABLE:
++		return le32_get_bits(word[6], GENMASK(21, 17));
++	case STATUS_ROUTER_RULE_INDEX:
++		if (!le32_get_bits(word[6], GENMASK(22, 22)))
++			return IPA_STATUS_RULE_MISS;
++		return le32_get_bits(word[6], GENMASK(31, 24));
++	case STATUS_UCP:
++		return le32_get_bits(word[6], GENMASK(23, 23));
+ 	case STATUS_HEADER_LOCAL:
+ 		return le32_get_bits(word[7], GENMASK(0, 0));
+ 	case STATUS_HEADER_OFFSET:
+@@ -185,8 +185,11 @@ static u32 ipa_status_extract(struct ipa *ipa, const void *data,
+ 		return le32_get_bits(word[7], GENMASK(11, 11));
+ 	case STATUS_FRAG_RULE_INDEX:
+ 		return le32_get_bits(word[7], GENMASK(15, 12));
+-	/* Status word 7, bits 16-30 are reserved */
+-	/* Status word 7, bit 31 is reserved (not IPA v5.0+) */
++	/* Status word 7, bits 16-31 are reserved */
++	case STATUS_FILTER_HASH:
++	case STATUS_ROUTER_HASH:
++	case STATUS_SEQUENCE:
++		return 0;	/* Not present before IPA v3.0 */
+ 	default:
+ 		WARN(true, "%s: bad field_id %u\n", __func__, field);
+ 		return 0;
+@@ -457,14 +460,6 @@ ipa_endpoint_program_delay(struct ipa_endpoint *endpoint, bool enable)
+ 
+ static bool ipa_endpoint_aggr_active(struct ipa_endpoint *endpoint)
+ {
+-	/*
+-	u32 endpoint_id = endpoint->endpoint_id;
+-	struct ipa *ipa = endpoint->ipa;
+-	u32 unit = endpoint_id / 32;
+-	const struct reg *reg;
+-	u32 val;
+-	*/
+-
+ 	/* NOOP */
+ 	return false;
+ }
+@@ -536,10 +531,7 @@ ipa_endpoint_program_suspend(struct ipa_endpoint *endpoint, bool enable)
+  */
+ void ipa_endpoint_modem_pause_all(struct ipa *ipa, bool enable)
+ {
+-	/*u32 endpoint_id = 0;*/
+-
+ 	/* NOOP */
+-	return;
+ }
+ 
+ /* Reset all modem endpoints to use the default exception endpoint */
+@@ -804,15 +796,6 @@ static void ipa_endpoint_init_hdr_metadata_mask(struct ipa_endpoint *endpoint)
+ 	iowrite32(val, ipa->reg_virt + offset);
+ }
+ 
+-/* Set the mux id the hardware uses as packet metadata for an endpoint.
+- *
+- * The modem's rmnet metadata driver uses this value to select the data call.
+- * For a TX endpoint the hardware takes the value from the endpoint's
+- * metadata register (rather than from the packet) and writes it into the
+- * packet at the endpoint's header metadata offset - the modem wants the mux
+- * id at offset 0 of the uplink packet.
+- */
+-
+ static void ipa_endpoint_init_mode(struct ipa_endpoint *endpoint)
+ {
+ 	struct ipa *ipa = endpoint->ipa;
+@@ -991,6 +974,27 @@ void ipa_endpoint_modem_hol_block_clear_all(struct ipa *ipa)
+ 	}
+ }
+ 
++/* Reset the BAM pipes of the modem endpoints once the modem is down */
++void ipa_endpoint_modem_reset_all(struct ipa *ipa)
++{
++	struct device *dev = &ipa->pdev->dev;
++	u32 endpoint_id = 0;
++	int ret;
++
++	while (endpoint_id < ipa->endpoint_count) {
++		struct ipa_endpoint *endpoint = &ipa->endpoint[endpoint_id++];
++
++		if (endpoint->ee_id != IPA_EE_MODEM)
++			continue;
++
++		ret = ipa_uc_reset_pipe(ipa, endpoint->endpoint_id,
++					endpoint->toward_ipa);
++		if (ret)
++			dev_err(dev, "error %d resetting modem endpoint %u\n",
++				ret, endpoint->endpoint_id);
++	}
++}
++
+ static void ipa_endpoint_init_deaggr(struct ipa_endpoint *endpoint)
+ {
+ 	u32 endpoint_id = endpoint->endpoint_id;
+@@ -1233,8 +1237,8 @@ static bool ipa_endpoint_skb_build(struct ipa_endpoint *endpoint,
+ 	return skb != NULL;
+ }
+ 
+- /* The format of an IPA packet status structure is the same for several
+-  * status types (opcodes).  Other types aren't currently supported.
++/* The format of an IPA packet status structure is the same for several
++ * status types (opcodes).  Other types aren't currently supported.
+  */
+ static bool ipa_status_format_packet(enum ipa_status_opcode opcode)
+ {
+@@ -1497,7 +1501,10 @@ int ipa_endpoint_enable_one(struct ipa_endpoint *endpoint)
+ 	u32 endpoint_id = endpoint->endpoint_id;
+ 	struct ipa *ipa = endpoint->ipa;
+ 
+-	if (!endpoint->toward_ipa) {
++	if (endpoint->toward_ipa) {
++		ipa_endpoint_program_delay(endpoint, false);
++	} else {
++		(void)ipa_endpoint_program_suspend(endpoint, false);
+ 		ipa_interrupt_suspend_enable(ipa->interrupt, endpoint_id);
+ 		ipa_endpoint_replenish_enable(endpoint);
+ 	}
+@@ -1519,9 +1526,13 @@ void ipa_endpoint_disable_one(struct ipa_endpoint *endpoint)
+ 
+ 	__clear_bit(endpoint_id, endpoint->ipa->enabled);
+ 
+-	if (!endpoint->toward_ipa) {
++	/* Keep the IPA off the channel while its descriptors are dropped */
++	if (endpoint->toward_ipa) {
++		ipa_endpoint_program_delay(endpoint, true);
++	} else {
+ 		ipa_endpoint_replenish_disable(endpoint);
+ 		ipa_interrupt_suspend_disable(ipa->interrupt, endpoint_id);
++		(void)ipa_endpoint_program_suspend(endpoint, true);
+ 	}
+ 
+ 	/* Note that if stop fails, the channel's state is not well-defined */
+@@ -1656,23 +1667,14 @@ void ipa_endpoint_deconfig(struct ipa *ipa)
+ 
+ int ipa_endpoint_config(struct ipa *ipa)
+ {
+-	const struct reg *reg;
+-	u32 val;
+-
+-	if (ipa->version == IPA_VERSION_2_6L) {
+-		reg = ipa_reg(ipa, ENABLED_PIPES);
+-		val = ioread32(ipa->reg_virt + reg_offset(reg));
+-	}
+ 	ipa->available = bitmap_zalloc(IPA_ENDPOINT_MAX, GFP_KERNEL);
+ 	if (!ipa->available)
+ 		return -ENOMEM;
+ 	ipa->available_count = IPA_ENDPOINT_MAX;
+ 
+ 	bitmap_set(ipa->available, 0, IPA_ENDPOINT_MAX);
+-	/* IPA v2.6L supports 20 pipes */
+-	// ipa->available = ipa->filtered;
+-	return 0;
+ 
++	return 0;
+ }
+ 
+ static void ipa_endpoint_init_one(struct ipa *ipa, enum ipa_endpoint_name name,
+diff --git a/drivers/net/ipa-legacy/ipa_endpoint.h b/drivers/net/ipa-legacy/ipa_endpoint.h
+index 1508cb05a..0630fc1ba 100644
+--- a/drivers/net/ipa-legacy/ipa_endpoint.h
++++ b/drivers/net/ipa-legacy/ipa_endpoint.h
+@@ -169,6 +169,8 @@ struct ipa_endpoint {
+ 
+ void ipa_endpoint_modem_hol_block_clear_all(struct ipa *ipa);
+ 
++void ipa_endpoint_modem_reset_all(struct ipa *ipa);
++
+ void ipa_endpoint_modem_pause_all(struct ipa *ipa, bool enable);
+ 
+ int ipa_endpoint_modem_exception_reset_all(struct ipa *ipa);
+diff --git a/drivers/net/ipa-legacy/ipa_interrupt.c b/drivers/net/ipa-legacy/ipa_interrupt.c
+index 226f3cad5..44f1b52cf 100644
+--- a/drivers/net/ipa-legacy/ipa_interrupt.c
++++ b/drivers/net/ipa-legacy/ipa_interrupt.c
+@@ -44,11 +44,28 @@ struct ipa_interrupt {
+ };
+ 
+ /* Process a particular interrupt type that has been received */
+-static void ipa_interrupt_process(struct ipa_interrupt *interrupt, u32 irq_id)
++/*
++ * Inverse of ipa_interrupt_check_fixup(): IPA v2.x has two microcontroller
++ * queue interrupts before PROC_UC_ACK_Q_NOT_EMPTY that later versions lack.
++ */
++static u32 ipa_interrupt_hw_to_id(struct ipa *ipa, u32 bit)
++{
++	if (ipa->version > IPA_VERSION_2_6L ||
++	    bit < IPA_IRQ_PROC_UC_ACK_Q_NOT_EMPTY)
++		return bit;
++
++	if (bit < IPA_IRQ_PROC_UC_ACK_Q_NOT_EMPTY + 2)
++		return IPA_IRQ_COUNT;	/* No counterpart; just cleared */
++
++	return bit - 2;
++}
++
++static void ipa_interrupt_process(struct ipa_interrupt *interrupt, u32 bit)
+ {
+ 	struct ipa *ipa = interrupt->ipa;
++	u32 irq_id = ipa_interrupt_hw_to_id(ipa, bit);
+ 	const struct reg *reg;
+-	u32 mask = BIT(irq_id);
++	u32 mask = BIT(bit);
+ 	u32 offset;
+ 
+ 	reg = ipa_reg(ipa, IPA_IRQ_CLR);
+@@ -149,6 +166,7 @@ static bool ipa_interrupt_check_fixup(enum ipa_irq_id *irq_id, enum ipa_version
+ static void ipa_interrupt_enabled_update(struct ipa *ipa)
+ {
+ 	const struct reg *reg = ipa_reg(ipa, IPA_IRQ_EN);
++
+ 	iowrite32(ipa->interrupt->enabled, ipa->reg_virt + reg_offset(reg));
+ }
+ 
+@@ -188,16 +206,6 @@ void ipa_interrupt_irq_enable(struct ipa *ipa)
+ static void ipa_interrupt_suspend_control(struct ipa_interrupt *interrupt,
+ 					  u32 endpoint_id, bool enable)
+ {
+-	/*
+-	struct ipa *ipa = interrupt->ipa;
+-	u32 mask = BIT(endpoint_id % 32);
+-	u32 unit = endpoint_id / 32;
+-	const struct reg *reg;
+-	u32 offset;
+-	u32 val;
+-
+-	WARN_ON(!test_bit(endpoint_id, ipa->available));
+-	*/
+ 	/* NOOP */
+ }
+ 
+@@ -218,32 +226,16 @@ ipa_interrupt_suspend_disable(struct ipa_interrupt *interrupt, u32 endpoint_id)
+ /* Clear the suspend interrupt for all endpoints that signaled it */
+ void ipa_interrupt_suspend_clear_all(struct ipa_interrupt *interrupt)
+ {
+-	/*
+-	struct ipa *ipa = interrupt->ipa;
+-	u32 unit_count;
+-	u32 unit;
+-
+-	return;
+-
+-	unit_count = roundup(ipa->endpoint_count, 32);
+-	for (unit = 0; unit < unit_count; unit++) {
+-		const struct reg *reg;
+-		u32 val;
+-
+-		reg = ipa_reg(ipa, IRQ_SUSPEND_INFO);
+-		val = ioread32(ipa->reg_virt + reg_n_offset(reg, unit));
+-
+-		reg = ipa_reg(ipa, IRQ_SUSPEND_CLR);
+-		iowrite32(val, ipa->reg_virt + reg_n_offset(reg, unit));
+-	}
+-	*/
+ 	/* NOOP */
+ }
+ 
+ /* Simulate arrival of an IPA TX_SUSPEND interrupt */
+ void ipa_interrupt_simulate_suspend(struct ipa_interrupt *interrupt)
+ {
+-	ipa_interrupt_process(interrupt, IPA_IRQ_TX_SUSPEND);
++	enum ipa_irq_id bit = IPA_IRQ_TX_SUSPEND;
++
++	ipa_interrupt_check_fixup(&bit, interrupt->ipa->version);
++	ipa_interrupt_process(interrupt, bit);
+ }
+ 
+ /* Configure the IPA interrupt framework */
+diff --git a/drivers/net/ipa-legacy/ipa_interrupt.h b/drivers/net/ipa-legacy/ipa_interrupt.h
+index 12e3e798c..cf00eb6ee 100644
+--- a/drivers/net/ipa-legacy/ipa_interrupt.h
++++ b/drivers/net/ipa-legacy/ipa_interrupt.h
+@@ -19,7 +19,7 @@ enum ipa_irq_id;
+  * @endpoint_id:	Endpoint whose interrupt should be enabled
+  *
+  * Note:  The "TX" in the name is from the perspective of the IPA hardware.
+- * A TX_SUSPEND interrupt arrives on an AP RX enpoint when packet data can't
++ * A TX_SUSPEND interrupt arrives on an AP RX endpoint when packet data can't
+  * be delivered to the endpoint because it is suspended (or its underlying
+  * channel is stopped).
+  */
+diff --git a/drivers/net/ipa-legacy/ipa_main.c b/drivers/net/ipa-legacy/ipa_main.c
+index fb88fd632..e82dae958 100644
+--- a/drivers/net/ipa-legacy/ipa_main.c
++++ b/drivers/net/ipa-legacy/ipa_main.c
+@@ -10,14 +10,11 @@
+ #include <linux/device.h>
+ #include <linux/bug.h>
+ #include <linux/io.h>
+-#include <linux/firmware.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_device.h>
+ #include <linux/of_address.h>
+ #include <linux/pm_runtime.h>
+-#include <linux/firmware/qcom/qcom_scm.h>
+-#include <linux/soc/qcom/mdt_loader.h>
+ 
+ #include "ipa.h"
+ #include "ipa_dma.h"
+@@ -34,15 +31,6 @@
+ #include "ipa_dma_trans.h"
+ #include "ipa_sysfs.h"
+ 
+-/*
+- * Bring-up bisect scaffolding; remove before upstream submission.
+- * ipa_bisect_stop() is defined further down; the prototype is in "ipa.h".
+- */
+-#define IPA_BISECT(n) do {						\
+-		if (ipa_bisect_stop(n))					\
+-			return -ENODEV;					\
+-	} while (0)
+-
+ /**
+  * DOC: The IP Accelerator
+  *
+@@ -125,22 +113,18 @@ int ipa_setup(struct ipa *ipa)
+ 	ret = ipa_endpoint_enable_one(command_endpoint);
+ 	if (ret)
+ 		goto err_endpoint_teardown;
+-	IPA_BISECT(14);
+ 
+ 	ret = ipa_mem_setup(ipa);	/* No matching teardown required */
+ 	if (ret)
+ 		goto err_command_disable;
+-	IPA_BISECT(15);
+ 
+ 	ret = ipa_table_setup(ipa);	/* No matching teardown required */
+ 	if (ret)
+ 		goto err_command_disable;
+-	IPA_BISECT(16);
+ 
+ 	ret = ipa_table_header_setup(ipa);
+ 	if (ret)
+ 		goto err_command_disable;
+-	IPA_BISECT(18);
+ 
+ 	/* Enable the exception handling endpoint, and tell the hardware
+ 	 * to use it by default.
+@@ -156,7 +140,6 @@ int ipa_setup(struct ipa *ipa)
+ 	ret = ipa_qmi_setup(ipa);
+ 	if (ret)
+ 		goto err_default_route_clear;
+-	IPA_BISECT(17);
+ 
+ 	ipa->setup_complete = true;
+ 
+@@ -270,26 +253,6 @@ static void ipa_hardware_config_timing(struct ipa *ipa)
+ 	ipa_hardware_config_counter(ipa);
+ }
+ 
+-/**
+- * ipa_hardware_dcd_config() - Enable dynamic clock division on IPA
+- * @ipa:	IPA pointer
+- *
+- * Configures when the IPA signals it is idle to the global clock
+- * controller, which can respond by scaling down the clock to save
+- * power.
+- */
+-// static void ipa_hardware_dcd_config(struct ipa *ipa)
+-// {
+-// 	/* Recommended values for IPA 3.5 and later according to IPA HPG */
+-// 	ipa_idle_indication_cfg(ipa, 256, false);
+-// }
+-
+-// static void ipa_hardware_dcd_deconfig(struct ipa *ipa)
+-// {
+-// 	/* Power-on reset values */
+-// 	ipa_idle_indication_cfg(ipa, 0, true);
+-// }
+-
+ /**
+  * ipa_hardware_config() - Primitive hardware initialization
+  * @ipa:	IPA pointer
+@@ -298,14 +261,10 @@ static void ipa_hardware_config_timing(struct ipa *ipa)
+ static void ipa_hardware_config(struct ipa *ipa, const struct ipa_data *data)
+ {
+ 	ipa_hardware_config_bcr(ipa, data);
+-	// ipa_hardware_config_tx(ipa);
+-	// ipa_hardware_config_clkon(ipa);
+ 	ipa_hardware_config_comp(ipa);
+ 	/* COUNTER_CFG is not present before IPA v2.5 */
+ 	if (ipa->version >= IPA_VERSION_2_5)
+ 		ipa_hardware_config_timing(ipa);
+-	// ipa_hardware_config_hashing(ipa);
+-	// ipa_hardware_dcd_config(ipa);
+ }
+ 
+ /**
+@@ -317,26 +276,6 @@ static void ipa_hardware_config(struct ipa *ipa, const struct ipa_data *data)
+ static void ipa_hardware_deconfig(struct ipa *ipa)
+ {
+ 	/* Mostly we just leave things as we set them. */
+-	/* ipa_hardware_dcd_deconfig(ipa); */
+-	/* NOOP */
+-}
+-
+-/* Bring-up bisect stop point; 5 = no stop. */
+-static unsigned int ipa_bisect = 5;
+-
+-/*
+- * Staged stop for bring-up only.  The stop must FAIL the probe, never report
+- * success: -ENODEV leaves the device unbound, while success would leave the
+- * driver "bound but uninitialised" - worse than no driver, because nothing
+- * else claims the hardware.
+- */
+-bool ipa_bisect_stop(unsigned int stage)
+-{
+-	if (ipa_bisect != stage)
+-		return false;
+-
+-	pr_info("IPA bring-up bisect: stop at %u\n", stage);
+-	return true;
+ }
+ 
+ /**
+@@ -351,12 +290,10 @@ static int ipa_config(struct ipa *ipa, const struct ipa_data *data)
+ 	int ret;
+ 
+ 	ipa_hardware_config(ipa, data);
+-	IPA_BISECT(8);
+ 
+ 	ret = ipa_mem_config(ipa);
+ 	if (ret)
+ 		goto err_hardware_deconfig;
+-	IPA_BISECT(9);
+ 
+ 	ipa->interrupt = ipa_interrupt_config(ipa);
+ 	if (IS_ERR(ipa->interrupt)) {
+@@ -364,19 +301,16 @@ static int ipa_config(struct ipa *ipa, const struct ipa_data *data)
+ 		ipa->interrupt = NULL;
+ 		goto err_mem_deconfig;
+ 	}
+-	IPA_BISECT(10);
+ 
+ 	ipa_uc_config(ipa);
+ 
+ 	ret = ipa_endpoint_config(ipa);
+ 	if (ret)
+ 		goto err_uc_deconfig;
+-	IPA_BISECT(11);
+ 
+ 	ret = ipa_modem_config(ipa);
+ 	if (ret)
+ 		goto err_endpoint_deconfig;
+-	IPA_BISECT(12);
+ 
+ 	return 0;
+ 
+@@ -421,7 +355,7 @@ MODULE_DEVICE_TABLE(of, ipa_match);
+ /* Check things that can be validated at build time.  This just
+  * groups these things BUILD_BUG_ON() calls don't clutter the rest
+  * of the code.
+- * */
++ */
+ static void ipa_validate_build(void)
+ {
+ 	/* At one time we assumed a 64-bit build, allowing some do_div()
+@@ -506,27 +440,12 @@ static int ipa_probe(struct platform_device *pdev)
+ 		return -EINVAL;
+ 	}
+ 
+-	/* Bring-up bisect gate, stage 0.
+-	 *
+-	 * Until this point ipa_probe() has only inspected the device and its match
+-	 * data, so stopping here means the driver's mere binding is harmless and
+-	 * anything that follows is the suspect.
+-	 */
+-	{
+-		u32 bisect = 5;
+-
+-		of_property_read_u32(dev->of_node, "ipa,bisect", &bisect);
+-		ipa_bisect = bisect;
+-	}
+-	IPA_BISECT(0);
+-
+ 	/* The clock and interconnects might not be ready when we're
+ 	 * probed, so might return -EPROBE_DEFER.
+ 	 */
+ 	power = ipa_power_init(dev, data->power_data);
+ 	if (IS_ERR(power))
+ 		return PTR_ERR(power);
+-	IPA_BISECT(1);
+ 
+ 	/* No more EPROBE_DEFER.  Allocate and initialize the IPA structure */
+ 	ipa = kzalloc(sizeof(*ipa), GFP_KERNEL);
+@@ -542,16 +461,13 @@ static int ipa_probe(struct platform_device *pdev)
+ 	ipa->modem_route_count = data->modem_route_count;
+ 	init_completion(&ipa->completion);
+ 
+-	/* Bisect stops 0..7; the gate itself is defined earlier in ipa_probe(). */
+ 	ret = ipa_reg_init(ipa);
+ 	if (ret)
+ 		goto err_kfree_ipa;
+-	IPA_BISECT(2);
+ 
+ 	ret = ipa_mem_init(ipa, data->mem_data);
+ 	if (ret)
+ 		goto err_reg_exit;
+-	IPA_BISECT(3);
+ 
+ 	ipa->ipa_dma.ops = &bam_ops;
+ 	ipa_dma = &ipa->ipa_dma;
+@@ -559,7 +475,6 @@ static int ipa_probe(struct platform_device *pdev)
+ 		       data->endpoint_data);
+ 	if (ret)
+ 		goto err_mem_exit;
+-	IPA_BISECT(6);
+ 
+ 	/* Result is a non-zero mask of endpoints that support filtering */
+ 	ret = ipa_endpoint_init(ipa, data->endpoint_count, data->endpoint_data);
+@@ -569,13 +484,11 @@ static int ipa_probe(struct platform_device *pdev)
+ 	ret = ipa_table_init(ipa);
+ 	if (ret)
+ 		goto err_endpoint_exit;
+-	IPA_BISECT(4);
+ 
+ 	/* Power needs to be active for config and setup */
+ 	ret = pm_runtime_get_sync(dev);
+ 	if (WARN_ON(ret < 0))
+ 		goto err_power_put;
+-	IPA_BISECT(7);
+ 
+ 	ret = ipa_config(ipa, data);
+ 	if (ret)
+@@ -680,5 +593,5 @@ static struct platform_driver ipa_driver = {
+ 
+ module_platform_driver(ipa_driver);
+ 
+-MODULE_LICENSE("GPL v2");
++MODULE_LICENSE("GPL");
+ MODULE_DESCRIPTION("Qualcomm IP Accelerator device driver");
+diff --git a/drivers/net/ipa-legacy/ipa_mem.c b/drivers/net/ipa-legacy/ipa_mem.c
+index ce4929c30..528de4a86 100644
+--- a/drivers/net/ipa-legacy/ipa_mem.c
++++ b/drivers/net/ipa-legacy/ipa_mem.c
+@@ -324,11 +324,6 @@ int ipa_mem_config(struct ipa *ipa)
+ 			mem_size);
+ 	}
+ 
+-	dev_info(dev, "SHARED_MEM_SIZE raw=0x%08x offset=0x%x size=0x%x mapped=0x%x\n",
+-		 val, ipa->mem_offset, mem_size, ipa->mem_size);
+-	if (ipa_bisect_stop(13))
+-		return -ENODEV;
+-
+ 	/* We know our memory size; make sure regions are all in range */
+ 	if (!ipa_mem_size_valid(ipa))
+ 		return -EINVAL;
+@@ -555,9 +550,6 @@ static int ipa_smem_init(struct ipa *ipa, u32 item, size_t size)
+ 
+ static void ipa_smem_exit(struct ipa *ipa)
+ {
+-	// struct device *dev = &ipa->pdev->dev;
+-	// struct iommu_domain *domain;
+-
+ 	/* NOOP */
+ }
+ 
+diff --git a/drivers/net/ipa-legacy/ipa_modem.c b/drivers/net/ipa-legacy/ipa_modem.c
+index 47877e75a..32f763daa 100644
+--- a/drivers/net/ipa-legacy/ipa_modem.c
++++ b/drivers/net/ipa-legacy/ipa_modem.c
+@@ -408,6 +408,25 @@ static void ipa_modem_crashed(struct ipa *ipa)
+ 	(void)pm_runtime_put_autosuspend(dev);
+ }
+ 
++/* The modem is down: its pipes must be empty before it boots again */
++static void ipa_modem_offline(struct ipa *ipa)
++{
++	struct device *dev = &ipa->pdev->dev;
++	int ret;
++
++	ret = pm_runtime_get_sync(dev);
++	if (ret < 0) {
++		dev_err(dev, "error %d getting power to reset modem pipes\n", ret);
++		goto out_power_put;
++	}
++
++	ipa_endpoint_modem_reset_all(ipa);
++
++out_power_put:
++	pm_runtime_mark_last_busy(dev);
++	(void)pm_runtime_put_autosuspend(dev);
++}
++
+ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
+ 			    void *data)
+ {
+@@ -434,6 +453,8 @@ static int ipa_modem_notify(struct notifier_block *nb, unsigned long action,
+ 
+ 	case QCOM_SSR_AFTER_SHUTDOWN:
+ 		dev_info(dev, "received modem offline event\n");
++		if (ipa->setup_complete)
++			ipa_modem_offline(ipa);
+ 		break;
+ 
+ 	default:
+diff --git a/drivers/net/ipa-legacy/ipa_qmi.c b/drivers/net/ipa-legacy/ipa_qmi.c
+index 556a5b1e3..70fea57ff 100644
+--- a/drivers/net/ipa-legacy/ipa_qmi.c
++++ b/drivers/net/ipa-legacy/ipa_qmi.c
+@@ -243,8 +243,8 @@ static void ipa_server_driver_init_complete(struct qmi_handle *qmi,
+  * what lets the modem's data path come up: it waits for the response, times
+  * out otherwise, and the data call then fails inside the modem.
+  *
+- * Installing the rules and applying the configuration is not implemented
+- * yet; the requests are only decoded (as far as needed) and acknowledged.
++ * The uplink rules are installed in the AP modem TX endpoint's filter
++ * entries; the configuration request is only acknowledged.
+  */
+ /* One filter rule record, as the modem sends it over QMI, is 172 bytes of
+  * packed fields.  Only some fields are decoded; the rest are read through
+@@ -488,8 +488,14 @@ static u8 *ipa_qmi_rule_add(const struct ipa_qmi_filter_rule *rule, u8 *chain)
+ 
+ /* DDR layout of the downlink chains in the rule buffer (word offsets).
+  * The uplink chains the modem's rules are built into live at bytes 256
+- * and 2048; the dump scratch uses words 0..3.
++ * and 2048.
+  */
++#define IPA_QMI_UL_V4_CHAIN	256
++#define IPA_QMI_UL_V6_CHAIN	2048
++
++/* Largest hardware rule ipa_qmi_rule_add() can produce, in bytes */
++#define IPA_QMI_RULE_SIZE_MAX	180
++
+ #define IPA_QMI_DL_V4_RT_WORD	16	/* bytes 64..71 */
+ #define IPA_QMI_DL_V6_RT_WORD	40	/* bytes 160..167 */
+ 
+@@ -521,11 +527,14 @@ static void ipa_server_install_filter_rule(struct qmi_handle *qmi,
+ 	if (count) {
+ 		u8 *chain[2] = { NULL, NULL };	/* IPv4, IPv6 */
+ 		u8 *next[2];
++		u8 *end[2];
+ 
+-		next[0] = (u8 *)ipa->rule_virt + 256;
+-		next[1] = (u8 *)ipa->rule_virt + 2048;
++		next[0] = (u8 *)ipa->rule_virt + IPA_QMI_UL_V4_CHAIN;
++		next[1] = (u8 *)ipa->rule_virt + IPA_QMI_UL_V6_CHAIN;
+ 		chain[0] = next[0];
+ 		chain[1] = next[1];
++		end[0] = (u8 *)ipa->rule_virt + IPA_QMI_UL_V6_CHAIN;
++		end[1] = (u8 *)ipa->rule_virt + ipa->rule_size;
+ 
+ 		for (i = 0; i < count; i++) {
+ 			const struct ipa_qmi_filter_rule *rule =
+@@ -535,6 +544,15 @@ static void ipa_server_install_filter_rule(struct qmi_handle *qmi,
+ 			if (ip_type > 1)
+ 				continue;	/* unknown IP type */
+ 
++			/* Leave room for the largest rule and the terminator */
++			if (end[ip_type] - next[ip_type] <
++			    IPA_QMI_RULE_SIZE_MAX + sizeof(u32)) {
++				dev_err_ratelimited(&ipa->pdev->dev,
++						    "no room for uplink filter rule %u\n",
++						    i);
++				continue;
++			}
++
+ 			next[ip_type] = ipa_qmi_rule_add(rule, next[ip_type]);
+ 		}
+ 
+@@ -542,7 +560,8 @@ static void ipa_server_install_filter_rule(struct qmi_handle *qmi,
+ 			bool ipv6 = i == 1;
+ 			u32 endpoint_id;
+ 
+-			*next[i] = 0;		/* rule list terminator */
++			/* A zero rule header ends the rule list */
++			put_unaligned_le32(0, next[i]);
+ 
+ 			if (next[i] == chain[i])
+ 				continue;	/* no rules of this type */
+@@ -582,17 +601,18 @@ static void ipa_server_install_filter_rule(struct qmi_handle *qmi,
+ 		if (ipv6 ? ipa_qmi->v6_dl_installed : ipa_qmi->v4_dl_installed)
+ 			continue;
+ 
+-		/* Route the packets to the AP; the header table is in system
+-		 * memory and its first entry is the QMAP template.  The route
+-		 * chain lives next to the filter chains in the rule buffer,
+-		 * and the table entry points at it with a system (DDR)
+-		 * address, the same form the uplink filter entry uses.
++		/* Route the packets to the AP's modem RX endpoint; the header
++		 * table is in system memory and its first entry is the QMAP
++		 * template.  The route chain lives next to the filter chains
++		 * in the rule buffer, and the table entry points at it with a
++		 * system (DDR) address, the same form the uplink filter entry
++		 * uses.
+ 		 */
+ 		rt_word = ipv6 ? IPA_QMI_DL_V6_RT_WORD :
+ 				 IPA_QMI_DL_V4_RT_WORD;
+ 		rt_rule = (u32 *)ipa->rule_virt + rt_word;
+ 		rt_rule[0] = IPA_RT_RULE_HDR(0,
+-				ipa->name_map[IPA_ENDPOINT_AP_LAN_RX]->endpoint_id,
++				ipa->name_map[IPA_ENDPOINT_AP_MODEM_RX]->endpoint_id,
+ 				1, 0);
+ 		rt_rule[1] = 0;			/* rule list terminator */
+ 
+@@ -619,11 +639,13 @@ static void ipa_server_install_filter_rule(struct qmi_handle *qmi,
+ 	rsp.filter_handle_list_valid = 1;
+ 	rsp.filter_handle_list_len = count;
+ 
++	/* A notification for an earlier request may still be in flight */
++	flush_work(&ipa_qmi->fltr_installed_notif_work);
++
+ 	/* Tell the modem its rules are installed.  The vendor does the same
+ 	 * right after installing them, and the modem's rmnet-meta state
+ 	 * machine waits for this notification before it will bring up a data
+-	 * call.  The rules are not programmed into the IPA hardware yet, so
+-	 * the indexes follow the vendor's convention of a per-IP-type counter.
++	 * call.
+ 	 */
+ 	memset(&ipa_qmi->fltr_installed_notif, 0,
+ 	       sizeof(ipa_qmi->fltr_installed_notif));
+@@ -631,16 +653,12 @@ static void ipa_server_install_filter_rule(struct qmi_handle *qmi,
+ 		ipa->name_map[IPA_ENDPOINT_AP_MODEM_TX]->endpoint_id;
+ 	ipa_qmi->fltr_installed_notif.install_status = 0;	/* success */
+ 	ipa_qmi->fltr_installed_notif.filter_index_list_len = count;
+-	/* The modem's uplink rule accounting needs the index list and the
+-	 * counts to agree with the hardware's numbering (set below).  The
+-	 * embedded (tethering) pipe/mux fields are left unset: the vendor
+-	 * embedded path and the Windows host send neither, the modem accepts
+-	 * "both or neither", and a mux number fixed here would conflict with
+-	 * any other mux userspace uses.
+-	 */
+-	ipa_qmi->fltr_installed_notif.retain_header_valid = 1;
+-	ipa_qmi->fltr_installed_notif.retain_header = 1;
+ 
++	/* The modem looks up the rule index in each uplink packet's status
++	 * in this list, and the hardware counts each IP version's rules
++	 * separately.  The optional fields are left unset, as the vendor
++	 * driver does.
++	 */
+ 	{
+ 		u32 num_v4 = 0;
+ 		u32 num_v6 = 0;
+@@ -656,25 +674,9 @@ static void ipa_server_install_filter_rule(struct qmi_handle *qmi,
+ 
+ 			ipa_qmi->fltr_installed_notif.filter_index_list[i]
+ 				.filter_handle = IPA_QMI_UL_RULE_HANDLE_START + i;
+-			/* The hardware numbers a pipe's rules across both IP
+-			 * versions (IPv4 chain first), so report the rules in
+-			 * that same global order.
+-			 */
+-			ipa_qmi->fltr_installed_notif
+-				.filter_index_list[i].filter_index = i;
+-			if (ip_type == 0)
+-				num_v4++;
+-			else
+-				num_v6++;
++			ipa_qmi->fltr_installed_notif.filter_index_list[i]
++				.filter_index = ip_type ? num_v6++ : num_v4++;
+ 		}
+-		ipa_qmi->fltr_installed_notif.num_ipv4_filters_valid = 1;
+-		ipa_qmi->fltr_installed_notif.num_ipv4_filters = num_v4;
+-		ipa_qmi->fltr_installed_notif.num_ipv6_filters_valid = 1;
+-		ipa_qmi->fltr_installed_notif.num_ipv6_filters = num_v6;
+-		ipa_qmi->fltr_installed_notif.start_ipv4_filter_idx_valid = 1;
+-		ipa_qmi->fltr_installed_notif.start_ipv4_filter_idx = 0;
+-		ipa_qmi->fltr_installed_notif.start_ipv6_filter_idx_valid = 1;
+-		ipa_qmi->fltr_installed_notif.start_ipv6_filter_idx = num_v4;
+ 	}
+ 
+ 	schedule_work(&ipa_qmi->fltr_installed_notif_work);
+@@ -789,18 +791,6 @@ static void ipa_client_init_driver(struct qmi_handle *qmi,
+ 	complete(&txn->completion);
+ }
+ 
+-/* Downlink LAN rule installation.
+- *
+- * On Android the AP never writes the filter entries of the modem's own TX
+- * pipes; userspace (ipacm) sends the downlink rules to the modem over the
+- * IPA QMI service instead, and the modem installs them on its own pipes.
+- * Each rule compares the packet metadata against the call's QMAP mux id and
+- * routes matching packets into the AP's WAN route table (which sends them to
+- * APPS_WAN_CONS with a QMAP header inserted).
+- *
+- * The record layout is the IPA v2 IDL ipa_filter_spec_type_v01 (see the
+- * vendor's include/uapi/linux/ipa_qmi_service_v01.h).
+- */
+ /* Handle the modem's response to our filter-installed notification. */
+ static void ipa_client_fltr_installed_notif(struct qmi_handle *qmi,
+ 					    struct sockaddr_qrtr *sq,
+@@ -844,11 +834,9 @@ init_modem_driver_req(struct ipa_qmi *ipa_qmi)
+ 	static struct ipa_init_modem_driver_req req;
+ 	const struct ipa_mem *mem;
+ 
+-	/* The driver has no SSR tracking: this is always a cold boot, and
+-	 * the vendor leaves the field unset in that case.
+-	 */
+-	req.is_ssr_bootup_valid = 0;
+-	req.is_ssr_bootup = 0;
++	/* After a modem restart the microcontroller is already running */
++	req.is_ssr_bootup_valid = !ipa_qmi->initial_boot;
++	req.is_ssr_bootup = !ipa_qmi->initial_boot;
+ 
+ 	/* We only have to initialize most of it once */
+ 	if (req.platform_type_valid)
+@@ -981,22 +969,6 @@ ipa_client_new_server(struct qmi_handle *qmi, struct qmi_service *svc)
+ 	ipa_qmi->modem_sq.sq_node = svc->node;
+ 	ipa_qmi->modem_sq.sq_port = svc->port;
+ 
+-	/*
+-	 * The modem loads the IPA microcontroller firmware on its first boot
+-	 * and the microcontroller stays ready across modem restarts (the vendor
+-	 * documents this explicitly: "The AP may assume the microcontroller is
+-	 * ready and remain so (even if the modem reboots)").  Sending
+-	 * INIT_DRIVER again on a later boot makes this modem's IPA firmware
+-	 * assert (ipa_bam.c:736: IPA Assert:
+-	 * ipa_bam_hw_pipe_get_sw_ofst_reg(pipe_num) == 0 failed), so it is only
+-	 * sent for the initial boot.
+-	 */
+-	if (!ipa_qmi->initial_boot) {
+-		ipa_qmi->modem_ready = true;
+-		ipa_qmi_ready(ipa_qmi);		/* Might not be ready yet */
+-		return 0;
+-	}
+-
+ 	schedule_work(&ipa_qmi->init_driver_work);
+ 
+ 	return 0;
+diff --git a/drivers/net/ipa-legacy/ipa_reg.c b/drivers/net/ipa-legacy/ipa_reg.c
+index a7f25405e..b9a172385 100644
+--- a/drivers/net/ipa-legacy/ipa_reg.c
++++ b/drivers/net/ipa-legacy/ipa_reg.c
+@@ -45,7 +45,6 @@ static bool ipa_reg_id_valid(struct ipa *ipa, enum ipa_reg_id reg_id)
+ 	case ENDP_INIT_HDR:
+ 	case ENDP_INIT_HDR_EXT:
+ 	case ENDP_INIT_HDR_METADATA_MASK:
+-	case ENDP_INIT_HDR_METADATA:
+ 	case ENDP_INIT_MODE:
+ 	case ENDP_INIT_AGGR:
+ 	case ENDP_INIT_HOL_BLOCK_EN:
+@@ -56,6 +55,7 @@ static bool ipa_reg_id_valid(struct ipa *ipa, enum ipa_reg_id reg_id)
+ 	case IPA_IRQ_EN:
+ 	case IPA_IRQ_CLR:
+ 	case IRQ_SUSPEND_INFO:
++	case IPA_IRQ_UC:
+ 		return true;	/* These should be defined for all versions */
+ 
+ 	default:
+diff --git a/drivers/net/ipa-legacy/ipa_reg.h b/drivers/net/ipa-legacy/ipa_reg.h
+index 5db33c8de..092c0190e 100644
+--- a/drivers/net/ipa-legacy/ipa_reg.h
++++ b/drivers/net/ipa-legacy/ipa_reg.h
+@@ -90,7 +90,6 @@ enum ipa_reg_id {
+ 	ENDP_INIT_HDR,
+ 	ENDP_INIT_HDR_EXT,
+ 	ENDP_INIT_HDR_METADATA_MASK,	/* RX only */
+-	ENDP_INIT_HDR_METADATA,		/* TX only (IPA v2.x) */
+ 	ENDP_INIT_MODE,			/* TX only */
+ 	ENDP_INIT_AGGR,
+ 	ENDP_INIT_HOL_BLOCK_EN,		/* RX only */
+@@ -106,7 +105,7 @@ enum ipa_reg_id {
+ 	IPA_IRQ_STTS,
+ 	IPA_IRQ_EN,
+ 	IPA_IRQ_CLR,
+-	IPA_IRQ_UC,					/* IPA v3.0+ */
++	IPA_IRQ_UC,
+ 	IRQ_SUSPEND_INFO,
+ 	IRQ_SUSPEND_EN,					/* IPA v3.1+ */
+ 	IRQ_SUSPEND_CLR,				/* IPA v3.1+ */
+@@ -369,11 +368,6 @@ enum ipa_reg_endp_init_hdr_field_id {
+ 	HDR_OFST_METADATA_MSB,				/* v4.5+ */
+ };
+ 
+-/* ENDP_INIT_HDR_METADATA register */
+-enum ipa_reg_endp_init_hdr_metadata_field_id {
+-	HDR_METADATA_MUX_ID,
+-};
+-
+ /* ENDP_INIT_HDR_EXT register */
+ enum ipa_reg_endp_init_hdr_ext_field_id {
+ 	HDR_ENDIANNESS,
+diff --git a/drivers/net/ipa-legacy/ipa_table.c b/drivers/net/ipa-legacy/ipa_table.c
+index 63cf5376f..0ebc94a2c 100644
+--- a/drivers/net/ipa-legacy/ipa_table.c
++++ b/drivers/net/ipa-legacy/ipa_table.c
+@@ -144,7 +144,7 @@ static void ipa_table_validate_build(void)
+ 	BUILD_BUG_ON(IPA_ZERO_RULE_SIZE != sizeof(__le64));
+ }
+ 
+-const struct ipa_mem *
++static const struct ipa_mem *
+ ipa_table_mem(struct ipa *ipa, bool filter, bool ipv6)
+ {
+ 	enum ipa_mem_id mem_id;
+@@ -297,7 +297,7 @@ static int ipa_filter_reset(struct ipa *ipa, bool modem)
+ /* The AP routes and modem routes are each contiguous within the
+  * table.  We can update each table with a single command, and we
+  * won't exceed the per-transaction command limit.
+- * */
++ */
+ static int ipa_route_reset(struct ipa *ipa, bool modem)
+ {
+ 	u32 modem_route_count = ipa->modem_route_count;
+diff --git a/drivers/net/ipa-legacy/ipa_table.h b/drivers/net/ipa-legacy/ipa_table.h
+index 949762973..902014cf2 100644
+--- a/drivers/net/ipa-legacy/ipa_table.h
++++ b/drivers/net/ipa-legacy/ipa_table.h
+@@ -62,7 +62,6 @@ int ipa_table_header_setup(struct ipa *ipa);
+ int ipa_table_route_rule_set(struct ipa *ipa, bool ipv6, u32 table_index,
+ 			     dma_addr_t rule_addr);
+ 
+-
+ /**
+  * ipa_table_setup() - Set up filter and route tables
+  * @ipa:	IPA pointer
+@@ -90,7 +89,4 @@ void ipa_table_exit(struct ipa *ipa);
+  */
+ bool ipa_table_mem_valid(struct ipa *ipa, bool filter);
+ 
+-/* TEMP (dump) */
+-const struct ipa_mem *ipa_table_mem(struct ipa *ipa, bool filter, bool ipv6);
+-
+ #endif /* _IPA_TABLE_H_ */
+diff --git a/drivers/net/ipa-legacy/ipa_uc.c b/drivers/net/ipa-legacy/ipa_uc.c
+index 89c52c3f7..cc9e3e09a 100644
+--- a/drivers/net/ipa-legacy/ipa_uc.c
++++ b/drivers/net/ipa-legacy/ipa_uc.c
+@@ -5,6 +5,8 @@
+  */
+ 
+ #include <linux/types.h>
++#include <linux/bitfield.h>
++#include <linux/completion.h>
+ #include <linux/io.h>
+ #include <linux/delay.h>
+ #include <linux/pm_runtime.h>
+@@ -59,6 +61,7 @@
+  * @reserved3:		reserved bytes; avoid reading or writing
+  * @interface_version:	hardware-reported interface version
+  * @reserved4:		reserved bytes; avoid reading or writing
++ * @reserved5:		reserved bytes; avoid reading or writing
+  *
+  * A shared memory area at the base of IPA resident memory is used for
+  * communication with the microcontroller.  The region is 128 bytes in
+@@ -66,22 +69,22 @@
+  */
+ struct ipa_uc_mem_area {
+ 	u8 command;		/* enum ipa_uc_command */
+-        u8 reserved0[3];
+-        __le32 command_param;
+-        u8 response;		/* enum ipa_uc_response */
+-        u8 reserved1[3];
+-        __le32 response_param;
+-        u8 event;		/* enum ipa_uc_event */
+-        u8 reserved2[3];
+-
+-        __le32 event_param;
+-        __le32 reserved3;
+-        __le32 first_error_address;
+-        u8 hw_state;
+-        u8 warning_counter;
+-        __le16 reserved4;
+-        __le16 interface_version;
+-        __le16 reserved5;
++	u8 reserved0[3];
++	__le32 command_param;
++	u8 response;		/* enum ipa_uc_response */
++	u8 reserved1[3];
++	__le32 response_param;
++	u8 event;		/* enum ipa_uc_event */
++	u8 reserved2[3];
++
++	__le32 event_param;
++	__le32 reserved3;
++	__le32 first_error_address;
++	u8 hw_state;
++	u8 warning_counter;
++	__le16 reserved4;
++	__le16 interface_version;
++	__le16 reserved5;
+ };
+ 
+ /** enum ipa_uc_command - commands from the AP to the microcontroller */
+@@ -106,6 +109,16 @@ enum ipa_uc_response {
+ };
+ 
+ /** enum ipa_uc_event - common cpu events reported by the microcontroller */
++/* Parameter of the RESET_PIPE command */
++#define UC_RESET_PIPE_NUM_FMASK		GENMASK(7, 0)
++#define UC_RESET_PIPE_PRODUCER_FMASK	GENMASK(15, 8)
++
++/* Parameter of the CMD_COMPLETED response */
++#define UC_RESPONSE_CMD_FMASK		GENMASK(7, 0)
++#define UC_RESPONSE_STATUS_FMASK	GENMASK(15, 8)
++
++#define IPA_UC_CMD_TIMEOUT		1000	/* milliseconds */
++
+ enum ipa_uc_event {
+ 	IPA_UC_EVENT_NO_OP		= 0x0,
+ 	IPA_UC_EVENT_ERROR		= 0x1,
+@@ -151,15 +164,24 @@ static void ipa_uc_response_hdlr(struct ipa *ipa)
+ 	switch (shared->response) {
+ 	case IPA_UC_RESPONSE_INIT_COMPLETED:
+ 		if (ipa->uc_powered) {
+-			ipa->uc_loaded = true;
+ 			ipa_power_retention(ipa, true);
+ 			pm_runtime_mark_last_busy(dev);
+ 			(void)pm_runtime_put_autosuspend(dev);
+ 			ipa->uc_powered = false;
+-			ipa_qmi_signal_uc_loaded(ipa);
+-		} else {
++		} else if (ipa->uc_loaded) {
+ 			dev_warn(dev, "unexpected init_completed response\n");
++			break;
++		} else {
++			/* The modem started the microcontroller before we probed */
++			ipa_power_retention(ipa, true);
+ 		}
++		ipa->uc_loaded = true;
++		ipa_qmi_signal_uc_loaded(ipa);
++		break;
++	case IPA_UC_RESPONSE_CMD_COMPLETED:
++		ipa->uc_cmd_status = u32_get_bits(le32_to_cpu(shared->response_param),
++						  UC_RESPONSE_STATUS_FMASK);
++		complete(&ipa->uc_cmd_done);
+ 		break;
+ 	default:
+ 		dev_warn(dev, "unsupported microcontroller response %u\n",
+@@ -182,6 +204,7 @@ void ipa_uc_config(struct ipa *ipa)
+ {
+ 	ipa->uc_powered = false;
+ 	ipa->uc_loaded = false;
++	init_completion(&ipa->uc_cmd_done);
+ 	ipa_interrupt_enable(ipa, IPA_IRQ_UC_0);
+ 	ipa_interrupt_enable(ipa, IPA_IRQ_UC_1);
+ }
+@@ -245,6 +268,38 @@ static void send_uc_command(struct ipa *ipa, u32 command, u32 command_param)
+ 	iowrite32(val, ipa->reg_virt + reg_offset(reg));
+ }
+ 
++/**
++ * ipa_uc_reset_pipe() - Have the microcontroller reset a modem pipe
++ * @ipa:	IPA pointer
++ * @endpoint_id: Endpoint (pipe) to reset
++ * @toward_ipa:	Whether the endpoint sends data toward the IPA
++ *
++ * The modem endpoints belong to the modem execution environment, so the AP
++ * cannot reset their BAM pipes itself; the microcontroller does it for us.
++ *
++ * Return:	0 if successful, or a negative error code
++ */
++int ipa_uc_reset_pipe(struct ipa *ipa, u32 endpoint_id, bool toward_ipa)
++{
++	u32 param;
++
++	if (!ipa->uc_loaded)
++		return -EAGAIN;
++
++	/* The microcontroller calls a pipe toward the IPA a consumer */
++	param = u32_encode_bits(endpoint_id, UC_RESET_PIPE_NUM_FMASK) |
++		u32_encode_bits(toward_ipa ? 0 : 1, UC_RESET_PIPE_PRODUCER_FMASK);
++
++	reinit_completion(&ipa->uc_cmd_done);
++	send_uc_command(ipa, IPA_UC_COMMAND_RESET_PIPE, param);
++
++	if (!wait_for_completion_timeout(&ipa->uc_cmd_done,
++					 msecs_to_jiffies(IPA_UC_CMD_TIMEOUT)))
++		return -ETIMEDOUT;
++
++	return ipa->uc_cmd_status ? -EIO : 0;
++}
++
+ /* Tell the microcontroller the AP is shutting down */
+ void ipa_uc_panic_notifier(struct ipa *ipa)
+ {
+diff --git a/drivers/net/ipa-legacy/ipa_uc.h b/drivers/net/ipa-legacy/ipa_uc.h
+index 85aa0df81..ff1592af2 100644
+--- a/drivers/net/ipa-legacy/ipa_uc.h
++++ b/drivers/net/ipa-legacy/ipa_uc.h
+@@ -51,4 +51,6 @@ void ipa_uc_power(struct ipa *ipa);
+  */
+ void ipa_uc_panic_notifier(struct ipa *ipa);
+ 
++int ipa_uc_reset_pipe(struct ipa *ipa, u32 endpoint_id, bool toward_ipa);
++
+ #endif /* _IPA_UC_H_ */
+diff --git a/drivers/net/ipa-legacy/reg/ipa_reg-v2.0.c b/drivers/net/ipa-legacy/reg/ipa_reg-v2.0.c
+index 23d65ce89..eeaaabe2b 100644
+--- a/drivers/net/ipa-legacy/reg/ipa_reg-v2.0.c
++++ b/drivers/net/ipa-legacy/reg/ipa_reg-v2.0.c
+@@ -89,15 +89,6 @@ REG_STRIDE_FIELDS(ENDP_INIT_HDR_EXT, endp_init_hdr_ext, 0x000001c0, 0x0004);
+ 
+ REG_STRIDE(ENDP_INIT_HDR_METADATA_MASK, endp_init_hdr_metadata_mask, 0x00000220, 0x0004);
+ 
+-static const u32 reg_endp_init_hdr_metadata_fmask[] = {
+-	[HDR_METADATA_MUX_ID]				= GENMASK(23, 16),
+-						/* Bits 0-15, 24-31 reserved */
+-};
+-
+-/* Mux id the hardware uses as packet metadata (IPA v2.x) */
+-REG_STRIDE_FIELDS(ENDP_INIT_HDR_METADATA, endp_init_hdr_metadata,
+-		  0x00000270, 0x0004);
+-
+ static const u32 reg_endp_init_mode_fmask[] = {
+ 	[ENDP_MODE]					= GENMASK(2, 0),
+ 						/* Bit 3 reserved */
+@@ -161,6 +152,13 @@ REG(IPA_IRQ_CLR, ipa_irq_clr, 0x00001010 + 0x1000 * IPA_EE_AP);
+ 
+ REG(IRQ_SUSPEND_INFO, irq_suspend_info, 0x00001098 + 0x1000 * IPA_EE_AP);
+ 
++static const u32 reg_ipa_irq_uc_fmask[] = {
++	[UC_INTR]					= BIT(0),
++						/* Bits 1-31 reserved */
++};
++
++REG_FIELDS(IPA_IRQ_UC, ipa_irq_uc, 0x0000101c + 0x1000 * IPA_EE_AP);
++
+ static const struct reg *reg_array[] = {
+ 	[COMP_CFG]			= &reg_comp_cfg,
+ 	[COMP_SW_RESET]			= &reg_comp_sw_reset,
+@@ -172,7 +170,6 @@ static const struct reg *reg_array[] = {
+ 	[ENDP_INIT_HDR]			= &reg_endp_init_hdr,
+ 	[ENDP_INIT_HDR_EXT]		= &reg_endp_init_hdr_ext,
+ 	[ENDP_INIT_HDR_METADATA_MASK]	= &reg_endp_init_hdr_metadata_mask,
+-	[ENDP_INIT_HDR_METADATA]	= &reg_endp_init_hdr_metadata,
+ 	[ENDP_INIT_MODE]		= &reg_endp_init_mode,
+ 	[ENDP_INIT_AGGR]		= &reg_endp_init_aggr,
+ 	[ENDP_INIT_HOL_BLOCK_EN]	= &reg_endp_init_hol_block_en,
+@@ -183,6 +180,7 @@ static const struct reg *reg_array[] = {
+ 	[IPA_IRQ_EN]			= &reg_ipa_irq_en,
+ 	[IPA_IRQ_CLR]			= &reg_ipa_irq_clr,
+ 	[IRQ_SUSPEND_INFO]		= &reg_irq_suspend_info,
++	[IPA_IRQ_UC]			= &reg_ipa_irq_uc,
+ };
+ 
+ const struct regs ipa_regs_v2_0 = {
+diff --git a/drivers/soc/qcom/qmi_interface.c b/drivers/soc/qcom/qmi_interface.c
+index 67d39bc1d..16e2e24b6 100644
+--- a/drivers/soc/qcom/qmi_interface.c
++++ b/drivers/soc/qcom/qmi_interface.c
+@@ -404,16 +404,8 @@ static void qmi_invoke_handler(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
+ 			break;
+ 	}
+ 
+-	if (!handler->fn) {
+-		/* DIAG (remove before upstream): log QMI messages with no handler
+-		 * so the modem's IPA QMI requests can be identified.
+-		 */
+-		pr_info("qmi: unhandled message type=%d msg=0x%04x len=%zu\n",
+-			hdr->type, le16_to_cpu(hdr->msg_id), len);
+-		print_hex_dump(KERN_INFO, "qmi: ", DUMP_PREFIX_OFFSET, 16, 1,
+-			       buf, min_t(size_t, len, 128), false);
++	if (!handler->fn)
+ 		return;
+-	}
+ 
+ 	dest = kzalloc(handler->decoded_size, GFP_KERNEL);
+ 	if (!dest)
+diff --git a/include/linux/dmaengine.h b/include/linux/dmaengine.h
+index fe33a20ab..eca983ab7 100644
+--- a/include/linux/dmaengine.h
++++ b/include/linux/dmaengine.h
+@@ -200,6 +200,9 @@ struct dma_vec {
+  *  transaction is marked with DMA_PREP_REPEAT will cause the new transaction
+  *  to never be processed and stay in the issued queue forever. The flag is
+  *  ignored if the previous transaction is not a repeated transaction.
++ * @DMA_PREP_IMM_CMD: tell the driver that the data passed to the DMA API is an
++ *  immediate command for the peripheral at the other end of the channel. How
++ *  the command is encoded in the descriptor is DMA controller specific.
+  */
+ enum dma_ctrl_flags {
+ 	DMA_PREP_INTERRUPT = (1 << 0),
+@@ -212,6 +215,7 @@ enum dma_ctrl_flags {
+ 	DMA_PREP_CMD = (1 << 7),
+ 	DMA_PREP_REPEAT = (1 << 8),
+ 	DMA_PREP_LOAD_EOT = (1 << 9),
++	DMA_PREP_IMM_CMD = (1 << 10),
+ };
+ 
+ /**
+-- 
+2.43.0
+

@@ -1,11 +1,14 @@
-From 9f837a9aa3686e8d9709b1eae5f200389a6243ea Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: agrucza <a.grucza@gmx.net>
-Date: Mon, 28 Dec 2026 18:19:57 +0000
-Subject: [PATCH 30/33] iio: imu: add a driver for the InvenSense ICM-20628
- class IMU
+Date: Mon, 28 Dec 2026 19:14:29 +0000
+Subject: [PATCH] iio: imu, arm64: dts: Lumia 950 XL: ICM-20628 class IMU,
+ magnetometer
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
 Content-Transfer-Encoding: 8bit
+
+iio: imu: add a driver for the InvenSense ICM-20628 class IMU
+-------------------------------------------------------------
 
 The 6-axis IMU of the Microsoft Lumia 950 XL is described as an MPU6500,
 but it is not one: register 0x75 (MPU WHO_AM_I) reads 0x00 and
@@ -29,13 +32,67 @@ addresses, full-scale fields and the temperature conversion (21 °C at
 
 No public table maps WHO_AM_I 0xab to a part number, so the driver
 accepts only that value and uses the class name.
+
+arm64: dts: qcom: lumia-octagon: ICM-20628 class IMU and magnetometer mount matrix
+---------------------------------------------------------------------------
+
+Combines these earlier patches of this series:
+
+* arm64: dts: qcom: lumia-octagon: describe the IMU as ICM-20628 class
+
+The IMU at 0x68 on blsp1_i2c5 is not an MPU6500. It has the banked
+ICM-20628 register map and reports WHO_AM_I 0xab at bank 0 register
+0x00, while the MPU WHO_AM_I register 0x75 reads 0x00, so inv_mpu6050
+never bound to it. Use the invensense,icm20628 compatible of the
+inv_icm20628 driver.
+
+* arm64: dts: qcom: lumia-octagon: add the magnetometer mount matrix
+
+The AK09912 X and Z axes point the other way than the IMU axes, which
+already match the Linux convention (X right, Y up, Z out of the
+display). Measured on a Lumia 950 XL: with the axis pointing up minus
+pointing down, the vertical part of the Earth field gives +0.83 G on X,
+-1.07 G on Y and +0.77 G on Z, so X and Z are inverted. This matches
+the MROT matrix of the Windows ACPI SEN1 device.
 ---
- drivers/iio/imu/Kconfig        |  13 +
- drivers/iio/imu/Makefile       |   1 +
- drivers/iio/imu/inv_icm20628.c | 555 +++++++++++++++++++++++++++++++++
- 3 files changed, 569 insertions(+)
+ .../dts/qcom/msm8994-msft-lumia-octagon.dtsi  |  13 +-
+ drivers/iio/imu/Kconfig                       |  13 +
+ drivers/iio/imu/Makefile                      |   1 +
+ drivers/iio/imu/inv_icm20628.c                | 555 ++++++++++++++++++
+ 4 files changed, 580 insertions(+), 2 deletions(-)
  create mode 100644 drivers/iio/imu/inv_icm20628.c
 
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+index 0ea9a4049..e719f1baa 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon.dtsi
+@@ -561,6 +561,11 @@ ak09912: magnetometer@c {
+ 
+ 		vdd-supply = <&vreg_l18a_2p85>;
+ 		vid-supply = <&vreg_lvs2a_1p8>;
++
++		/* X and Z are inverted against the IMU (ACPI SEN1 MROT) */
++		mount-matrix = "-1", "0", "0",
++			       "0", "1", "0",
++			       "0", "0", "-1";
+ 	};
+ 
+ 	zpa2326: barometer@5c {
+@@ -573,8 +578,12 @@ zpa2326: barometer@5c {
+ 		vdd-supply = <&vreg_lvs2a_1p8>;
+ 	};
+ 
+-	mpu6050: accelerometer@68 {
+-		compatible = "invensense,mpu6500";
++	/*
++	 * Not an MPU6500: the part has the banked ICM-20628 register map
++	 * (WHO_AM_I 0xab at bank 0 register 0x00, bank select at 0x7f).
++	 */
++	icm20628: imu@68 {
++		compatible = "invensense,icm20628";
+ 		reg = <0x68>;
+ 
+ 		interrupt-parent = <&tlmm>;
 diff --git a/drivers/iio/imu/Kconfig b/drivers/iio/imu/Kconfig
 index 8bab4616b..a16b29e56 100644
 --- a/drivers/iio/imu/Kconfig
