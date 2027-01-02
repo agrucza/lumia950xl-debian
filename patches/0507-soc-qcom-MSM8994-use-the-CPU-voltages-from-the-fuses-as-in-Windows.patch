@@ -1,0 +1,379 @@
+From cc437dcaf7531845374ed4c6fc2248bd18eb77d1 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Sat, 2 Jan 2027 09:54:59 +0000
+Subject: [PATCH] soc: qcom: MSM8994: use the CPU voltages from the fuses, as
+ in Windows
+
+The OPP tables have the voltages of the worst chip. Under load the Lumia
+950 XL reached 94 C even with the clocks throttled to 384 and 768 MHz.
+
+Each chip has the voltages that it needs in its fuses. Read them, correct and
+interpolate them as Microsoft's driver for the Lumia 950 and 950 XL
+(QCpep8994.sys) does, and lower the OPP tables to them. Windows never goes
+above these voltages.
+
+Adjusting the voltage further at runtime (CPR) is not part of this.
+---
+ arch/arm64/boot/dts/qcom/msm8994.dtsi |   8 +
+ drivers/soc/qcom/Kconfig              |   8 +
+ drivers/soc/qcom/Makefile             |   1 +
+ drivers/soc/qcom/msm8994-cpr.c        | 300 ++++++++++++++++++++++++++
+ 4 files changed, 317 insertions(+)
+ create mode 100644 drivers/soc/qcom/msm8994-cpr.c
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994.dtsi b/arch/arm64/boot/dts/qcom/msm8994.dtsi
+index 998bd98d5..a38aaeb71 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994.dtsi
+@@ -595,6 +595,14 @@ apcc: clock-controller@f9015000 {
+ 			#clock-cells = <1>;
+ 		};
+ 
++		voltage-controller@f9019000 {
++			compatible = "qcom,msm8994-cpr";
++			reg = <0xf9019000 0x1000>,
++			      <0xf901a000 0x1000>,
++			      <0xfc4b8000 0x1000>;
++			reg-names = "a53", "a57", "fuses";
++		};
++
+ 		tsens: thermal-sensor@fc4a9000 {
+ 			compatible = "qcom,msm8994-tsens", "qcom,tsens-v1";
+ 			reg = <0xfc4a9000 0x1000>,
+diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
+index 7d0ef78fd..57073d796 100644
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -239,6 +239,14 @@ config QCOM_MSM8994_L2_SPM
+ 	  cores of the cluster are idle. Needs the l2-spm nodes and the
+ 	  matching idle states in the device tree.
+ 
++config QCOM_MSM8994_CPR
++	bool "CPU voltages of the MSM8994"
++	depends on ARCH_QCOM && ARM64 && CPU_FREQ && PM_OPP
++	default ARCH_QCOM
++	help
++	  Use the CPU voltages that each MSM8994 has in its fuses instead of
++	  those for the worst chip. Saves power and heat.
++
+ config QCOM_STATS
+ 	tristate "Qualcomm Sleep stats driver"
+ 	depends on DEBUG_FS || COMPILE_TEST
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+index e4c0ac708..b8e02ef48 100644
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -31,6 +31,7 @@ obj-$(CONFIG_QCOM_SMP2P)	+= smp2p.o
+ obj-$(CONFIG_QCOM_SMSM)	+= smsm.o
+ obj-$(CONFIG_QCOM_SOCINFO)	+= socinfo.o
+ obj-$(CONFIG_QCOM_SPM)		+= spm.o
++obj-$(CONFIG_QCOM_MSM8994_CPR)	+= msm8994-cpr.o
+ obj-$(CONFIG_QCOM_MSM8994_L2_SPM) += msm8994-l2-spm.o
+ obj-$(CONFIG_QCOM_STATS)	+= qcom_stats.o
+ obj-$(CONFIG_QCOM_WCNSS_CTRL) += wcnss_ctrl.o
+diff --git a/drivers/soc/qcom/msm8994-cpr.c b/drivers/soc/qcom/msm8994-cpr.c
+new file mode 100644
+index 000000000..885e1f0af
+--- /dev/null
++++ b/drivers/soc/qcom/msm8994-cpr.c
+@@ -0,0 +1,300 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Voltages of the CPU clusters of the MSM8994
++ *
++ * The voltages in the OPP tables are for the worst chip. Each chip has the
++ * voltages that it needs in its fuses, measured in production, for the highest
++ * clock of each voltage corner. Lower the OPP tables to them.
++ *
++ * Calculation and tables as in Microsoft's driver for the Lumia 950 and 950 XL
++ * (QCpep8994.sys).
++ */
++
++#include <linux/bitfield.h>
++#include <linux/cpu.h>
++#include <linux/cpufreq.h>
++#include <linux/io.h>
++#include <linux/math.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_opp.h>
++#include <linux/topology.h>
++
++#define FUSE_SPEED_BIN		0x0b0
++#define  A57_SPEED_BIN		GENMASK(2, 0)
++#define FUSE_REVISION		0x1f4
++#define  CPR_REVISION		GENMASK(18, 16)
++#define FUSE_VOLTAGE(n)		(0x450 + 4 * (n))
++
++/* Each corner: sign and number of steps below or above the reference */
++#define VOLTAGE_SIGN		BIT(5)
++#define VOLTAGE_STEPS		GENMASK(4, 0)
++#define VOLTAGE_STEP_UV		10000
++
++/* What the regulators can set */
++#define PMIC_STEP_UV		5000
++
++enum { SVS, NOMINAL, TURBO, NUM_CORNERS };
++
++static const int corner_ref_uv[NUM_CORNERS] = { 900000, 1000000, 1225000 };
++
++struct cpr_level {
++	unsigned int khz;
++	unsigned int corner;
++	int floor_uv;
++	int ceiling_uv;
++};
++
++static const struct cpr_level a53_levels[] = {
++	{  384000, SVS,     700000,  900000 },
++	{  460800, SVS,     725000,  900000 },
++	{  600000, NOMINAL, 780000, 1000000 },
++	{  672000, NOMINAL, 800000, 1000000 },
++	{  768000, NOMINAL, 825000, 1000000 },
++	{  864000, TURBO,   835000, 1115000 },
++	{  960000, TURBO,   850000, 1115000 },
++	{ 1248000, TURBO,   915000, 1180000 },
++	{ 1344000, TURBO,   935000, 1180000 },
++	{ 1478400, TURBO,   980000, 1180000 },
++	{ 1555200, TURBO,  1000000, 1180000 },
++};
++
++static const struct cpr_level a57_levels_bin0[] = {
++	{  384000, SVS,     700000,  900000 },
++	{  480000, SVS,     700000,  900000 },
++	{  633600, SVS,     725000,  900000 },
++	{  768000, NOMINAL, 750000, 1000000 },
++	{  864000, NOMINAL, 775000, 1000000 },
++	{  960000, NOMINAL, 795000, 1000000 },
++	{ 1248000, TURBO,   835000, 1160000 },
++	{ 1344000, TURBO,   860000, 1160000 },
++	{ 1440000, TURBO,   880000, 1160000 },
++	{ 1536000, TURBO,   895000, 1160000 },
++	{ 1632000, TURBO,   915000, 1160000 },
++	{ 1728000, TURBO,   935000, 1225000 },
++	{ 1824000, TURBO,   950000, 1225000 },
++	{ 1958400, TURBO,   980000, 1225000 },
++};
++
++static const struct cpr_level a57_levels_bin1[] = {
++	{  384000, SVS,     700000,  900000 },
++	{  480000, SVS,     700000,  900000 },
++	{  633600, SVS,     725000,  900000 },
++	{  768000, NOMINAL, 750000, 1000000 },
++	{  864000, NOMINAL, 775000, 1000000 },
++	{  960000, NOMINAL, 795000, 1000000 },
++	{ 1248000, TURBO,   835000, 1160000 },
++	{ 1344000, TURBO,   860000, 1160000 },
++	{ 1440000, TURBO,   880000, 1160000 },
++	{ 1536000, TURBO,   895000, 1160000 },
++	{ 1632000, TURBO,   915000, 1160000 },
++	{ 1766400, TURBO,   945000, 1225000 },
++};
++
++/* Corrections of the fused voltages, by fuse revision 1 to 4 */
++static const int a53_adjust_uv[][NUM_CORNERS] = {
++	{ 0, 0, -25000 },
++	{ 0, 0, -25000 },
++	{ -25000, -25000, 20000 },
++	{ -25000, -25000, 0 },
++};
++
++static const int a57_adjust_uv_bin0[][NUM_CORNERS] = {
++	{ 0, 0, -15000 },
++	{ 0, 0, -15000 },
++	{ 0, -25000, -35000 },
++	{ 0, -25000, -35000 },
++};
++
++static const int a57_adjust_uv_bin1[][NUM_CORNERS] = {
++	{ 0, 0, 0 },
++	{ 0, 0, 0 },
++	{ 0, -25000, -35000 },
++	{ 0, -25000, -35000 },
++};
++
++struct cpr_cluster {
++	const struct cpr_level *levels;
++	unsigned int num_levels;
++	const int (*adjust_uv)[NUM_CORNERS];
++	u32 fuse[NUM_CORNERS];
++};
++
++struct msm8994_cpr {
++	struct device *dev;
++	unsigned int revision;
++	struct cpr_cluster cluster[2];
++	struct notifier_block nb;
++};
++
++static int cpr_clamp(const struct cpr_level *l, int uv)
++{
++	return clamp(uv, l->floor_uv, l->ceiling_uv);
++}
++
++/* The fused voltage at this level's reference */
++static int cpr_fused_uv(const struct cpr_cluster *c, const struct cpr_level *l)
++{
++	int uv = FIELD_GET(VOLTAGE_STEPS, c->fuse[l->corner]) * VOLTAGE_STEP_UV;
++
++	if (c->fuse[l->corner] & VOLTAGE_SIGN)
++		uv = -uv;
++
++	return cpr_clamp(l, corner_ref_uv[l->corner] + uv);
++}
++
++/*
++ * The fuses are for the highest clock of a corner. Below it, interpolate to
++ * the highest clock of the next lower corner.
++ */
++static int cpr_level_uv(const struct msm8994_cpr *cpr,
++			const struct cpr_cluster *c, unsigned int n)
++{
++	const struct cpr_level *l = &c->levels[n], *high = l, *low = l;
++	int uv, low_uv;
++
++	while (low > c->levels && low->corner == l->corner)
++		low--;
++	while (high < &c->levels[c->num_levels - 1] &&
++	       high[1].corner == l->corner)
++		high++;
++
++	/* The lowest corner has the same voltage at all clocks */
++	if (low->corner == l->corner)
++		return cpr_clamp(l, cpr_fused_uv(c, high));
++
++	uv = cpr_fused_uv(c, l);
++	if (cpr->revision >= 1 && cpr->revision <= 4)
++		uv = cpr_clamp(l, uv + c->adjust_uv[cpr->revision - 1][l->corner]);
++
++	low_uv = cpr_fused_uv(c, low);
++	if (uv < low_uv) {
++		uv = low_uv;
++	} else {
++		uv -= div_u64((u64)(uv - low_uv) * (high->khz - l->khz),
++			      high->khz - low->khz);
++		uv = roundup(uv, PMIC_STEP_UV);
++	}
++
++	return cpr_clamp(l, uv);
++}
++
++/* cpufreq has read the OPP table, but not used it yet */
++static int cpr_policy(struct notifier_block *nb, unsigned long event, void *data)
++{
++	struct msm8994_cpr *cpr = container_of(nb, struct msm8994_cpr, nb);
++	struct cpufreq_policy *policy = data;
++	struct cpufreq_frequency_table *pos;
++	struct device *cpu_dev = get_cpu_device(policy->cpu);
++	struct device_node *np;
++	struct cpr_cluster *c;
++	unsigned int n;
++	int uv, ret;
++
++	if (event != CPUFREQ_CREATE_POLICY || !cpu_dev)
++		return NOTIFY_DONE;
++
++	np = of_cpu_device_node_get(policy->cpu);
++	c = &cpr->cluster[of_device_is_compatible(np, "arm,cortex-a57") ? 1 : 0];
++	of_node_put(np);
++
++	cpufreq_for_each_valid_entry(pos, policy->freq_table) {
++		for (n = c->num_levels - 1; n; n--)
++			if (c->levels[n].khz <= pos->frequency)
++				break;
++
++		uv = cpr_level_uv(cpr, c, n);
++		ret = dev_pm_opp_adjust_voltage(cpu_dev,
++						pos->frequency * 1000UL,
++						uv, uv, uv);
++		if (ret)
++			dev_err(cpr->dev, "cannot set %u kHz to %d uV: %d\n",
++				pos->frequency, uv, ret);
++	}
++
++	return NOTIFY_OK;
++}
++
++static int cpr_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct msm8994_cpr *cpr;
++	struct cpr_cluster *c;
++	struct resource *res;
++	void __iomem *fuse;
++	u32 v[3], bin;
++	int i;
++
++	cpr = devm_kzalloc(dev, sizeof(*cpr), GFP_KERNEL);
++	if (!cpr)
++		return -ENOMEM;
++	cpr->dev = dev;
++
++	/* The fuses are shared with other drivers: do not reserve them */
++	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "fuses");
++	if (!res)
++		return -EINVAL;
++	fuse = devm_ioremap(dev, res->start, resource_size(res));
++	if (!fuse)
++		return -ENOMEM;
++
++	bin = FIELD_GET(A57_SPEED_BIN, readl(fuse + FUSE_SPEED_BIN));
++	cpr->revision = FIELD_GET(CPR_REVISION, readl(fuse + FUSE_REVISION));
++	for (i = 0; i < ARRAY_SIZE(v); i++)
++		v[i] = readl(fuse + FUSE_VOLTAGE(i));
++
++	c = &cpr->cluster[0];
++	c->levels = a53_levels;
++	c->num_levels = ARRAY_SIZE(a53_levels);
++	c->adjust_uv = a53_adjust_uv;
++	c->fuse[SVS] = v[0] & 0x3f;
++	c->fuse[NOMINAL] = (v[0] >> 6) & 0x3f;
++	c->fuse[TURBO] = (v[0] >> 12) & 0x3f;
++
++	c = &cpr->cluster[1];
++	if (bin) {
++		c->levels = a57_levels_bin1;
++		c->num_levels = ARRAY_SIZE(a57_levels_bin1);
++		c->adjust_uv = a57_adjust_uv_bin1;
++	} else {
++		c->levels = a57_levels_bin0;
++		c->num_levels = ARRAY_SIZE(a57_levels_bin0);
++		c->adjust_uv = a57_adjust_uv_bin0;
++	}
++	c->fuse[SVS] = (v[1] >> 22) & 0x3f;
++	c->fuse[NOMINAL] = v[1] >> 28 | (v[2] & 0x3) << 4;
++	c->fuse[TURBO] = (v[2] >> 2) & 0x3f;
++
++	for (i = 0; i < ARRAY_SIZE(cpr->cluster); i++) {
++		c = &cpr->cluster[i];
++		dev_info(dev, "%s: %d mV at %u MHz, %d mV at %u MHz, revision %u\n",
++			 i ? "A57" : "A53",
++			 cpr_level_uv(cpr, c, 0) / 1000,
++			 c->levels[0].khz / 1000,
++			 cpr_level_uv(cpr, c, c->num_levels - 1) / 1000,
++			 c->levels[c->num_levels - 1].khz / 1000,
++			 cpr->revision);
++	}
++
++	cpr->nb.notifier_call = cpr_policy;
++
++	return cpufreq_register_notifier(&cpr->nb, CPUFREQ_POLICY_NOTIFIER);
++}
++
++static const struct of_device_id cpr_match_table[] = {
++	{ .compatible = "qcom,msm8994-cpr" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, cpr_match_table);
++
++static struct platform_driver cpr_driver = {
++	.probe = cpr_probe,
++	.driver = {
++		.name = "msm8994-cpr",
++		.of_match_table = cpr_match_table,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(cpr_driver);

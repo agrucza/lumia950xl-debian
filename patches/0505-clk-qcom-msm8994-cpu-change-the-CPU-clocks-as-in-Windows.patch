@@ -1,0 +1,1712 @@
+From 7ad3fa5d8bb1088a252f887ab138e9dbbcece517 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Sat, 2 Jan 2027 08:54:49 +0000
+Subject: [PATCH] clk: qcom: msm8994-cpu: change the CPU clocks as in Windows
+
+The driver followed Qualcomm's 3.10 kernel in part: it ran the clusters from
+the undivided PLL output through a second multiplexer, so that one change of
+the clock took several steps, wrote the timing registers of the A57 caches
+through a firmware call that the Lumia firmware refuses, and never for the
+A53 cluster, and lowered VDD_MX before the voltage of the cores.
+
+Do it as Microsoft's driver for the Lumia 950 and 950 XL (QCpep8994.sys):
+
+- Program the PLL that is not in use, move the cluster over with a single
+  register write, and switch the other PLL off. Always use the divided output.
+- Start the PLLs with its register sequence and delays.
+- Write the cache timing registers of both clusters directly, after clearing
+  the register at 0xf9112144.
+- Raise VDD_MX before the voltage of the cores and lower it after.
+- Use its rates: add 384 and 460.8 MHz for the A53 cluster, drop 600 MHz for
+  the A57 cluster, and read the speed bin of the A57 cluster from the fuses.
+
+- Slow a cluster down to 384 MHz before its L2 cache is powered down, and go
+  back after. The voltage of the A57 cluster goes off and comes back with the
+  cache; without this the phone reset while idle at 1958 MHz.
+
+Only the PLL in use stays on.
+---
+ .../bindings/clock/qcom,msm8994-cpu-clk.yaml  |   16 +-
+ arch/arm64/boot/dts/qcom/msm8994.dtsi         |   26 +-
+ drivers/clk/qcom/Kconfig                      |    5 +-
+ drivers/clk/qcom/clk-cpu-8994.c               | 1318 +++++++----------
+ drivers/soc/qcom/msm8994-l2-spm.c             |    6 +-
+ include/soc/qcom/msm8994-l2-spm.h             |    9 +
+ 6 files changed, 590 insertions(+), 790 deletions(-)
+
+diff --git a/Documentation/devicetree/bindings/clock/qcom,msm8994-cpu-clk.yaml b/Documentation/devicetree/bindings/clock/qcom,msm8994-cpu-clk.yaml
+index ebda2613d..e5ed4b489 100644
+--- a/Documentation/devicetree/bindings/clock/qcom,msm8994-cpu-clk.yaml
++++ b/Documentation/devicetree/bindings/clock/qcom,msm8994-cpu-clk.yaml
+@@ -29,29 +29,29 @@ properties:
+       - description: A53 PLL window (pll0 at +0x00, pll1/PLLA at +0x40)
+       - description: A57 PLL window (pll0 at +0x00, pll1/PLLA at +0x40)
+       - description: A57 mux (c1_mux)
++      - description: Access control of the memory timing registers
++      - description: Fuse with the A57 speed bin
+ 
+   reg-names:
+     items:
+       - const: c0-pll
+       - const: c1-pll
+       - const: c1-mux
++      - const: acc-ctl
++      - const: speed-bin
+ 
+   '#clock-cells':
+     const: 1
+ 
+   clocks:
+-    minItems: 2
+     items:
+       - description: XO source
+-      - description: GPLL0 aux (safe parent)
+-      - description: BIMC active set (3.10 bimc_a_clk). Optional.
++      - description: GPLL0
+ 
+   clock-names:
+-    minItems: 2
+     items:
+       - const: xo
+       - const: aux
+-      - const: bimc
+ 
+   qcom,apcs:
+     $ref: /schemas/types.yaml#/definitions/phandle
+@@ -83,8 +83,10 @@ examples:
+         compatible = "qcom,msm8994-cpu-clk";
+         reg = <0xf9015000 0x80>,
+               <0xf9016000 0x80>,
+-              <0xf900f000 0x1000>;
+-        reg-names = "c0-pll", "c1-pll", "c1-mux";
++              <0xf900f000 0x1000>,
++              <0xf9112144 0x4>,
++              <0xfc4b80b0 0x8>;
++        reg-names = "c0-pll", "c1-pll", "c1-mux", "acc-ctl", "speed-bin";
+         qcom,apcs = <&apcs>;
+         power-domains = <&rpmpd 4>;
+         clocks = <&xo_board>, <&gcc GPLL0>;
+diff --git a/arch/arm64/boot/dts/qcom/msm8994.dtsi b/arch/arm64/boot/dts/qcom/msm8994.dtsi
+index 166b404db..ca955d6ec 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994.dtsi
+@@ -250,6 +250,14 @@ cluster0_opp: opp-table-cluster0 {
+ 		compatible = "operating-points-v2";
+ 		opp-shared;
+ 
++		opp-384000000 {
++			opp-hz = /bits/ 64 <384000000>;
++			opp-microvolt = <900000>;
++		};
++		opp-460800000 {
++			opp-hz = /bits/ 64 <460800000>;
++			opp-microvolt = <900000>;
++		};
+ 		opp-600000000 {
+ 			opp-hz = /bits/ 64 <600000000>;
+ 			opp-microvolt = <1000000>;
+@@ -300,10 +308,6 @@ opp-480000000 {
+ 			opp-hz = /bits/ 64 <480000000>;
+ 			opp-microvolt = <900000>;
+ 		};
+-		opp-600000000 {
+-			opp-hz = /bits/ 64 <600000000>;
+-			opp-microvolt = <900000>;
+-		};
+ 		opp-633600000 {
+ 			opp-hz = /bits/ 64 <633600000>;
+ 			opp-microvolt = <900000>;
+@@ -578,13 +582,15 @@ apcc: clock-controller@f9015000 {
+ 			compatible = "qcom,msm8994-cpu-clk";
+ 			reg = <0xf9015000 0x80>,
+ 			      <0xf9016000 0x80>,
+-			      <0xf900f000 0x1000>;
+-			reg-names = "c0-pll", "c1-pll", "c1-mux";
++			      <0xf900f000 0x1000>,
++			      <0xf9112144 0x4>,
++			      <0xfc4b80b0 0x8>;
++			reg-names = "c0-pll", "c1-pll", "c1-mux", "acc-ctl",
++				    "speed-bin";
+ 			qcom,apcs = <&apcs>;
+ 			power-domains = <&rpmpd MSM8994_VDDMX_AO>;
+-			clocks = <&xo_board>, <&gcc GPLL0>,
+-				 <&rpmcc RPM_SMD_BIMC_A_CLK>;
+-			clock-names = "xo", "aux", "bimc";
++			clocks = <&xo_board>, <&gcc GPLL0>;
++			clock-names = "xo", "aux";
+ 			#clock-cells = <1>;
+ 		};
+ 
+@@ -2233,7 +2239,7 @@ cpu0_crit: cpu0-crit {
+ 			cooling-maps {
+ 				map0 {
+ 					trip = <&cpu0_mitigate>;
+-					/* 9 OPPs; state 4 is 960 MHz. */
++					/* 11 OPPs; state 4 is 960 MHz. */
+ 					cooling-device = <&cpu0 4 4>;
+ 				};
+ 			};
+diff --git a/drivers/clk/qcom/Kconfig b/drivers/clk/qcom/Kconfig
+index 0b5902bb4..36fc8df7f 100644
+--- a/drivers/clk/qcom/Kconfig
++++ b/drivers/clk/qcom/Kconfig
+@@ -377,8 +377,9 @@ config QCOM_CLK_APCC_MSM8996
+ 	  drivers for dynamic power management.
+ 
+ config QCOM_CLK_CPU_MSM8994
+-	tristate "MSM8994 and MSM8992 CPU Clock Controller"
+-	depends on ARM64 || COMPILE_TEST
++	bool "MSM8994 and MSM8992 CPU Clock Controller"
++	depends on ARM64
++	depends on CPU_FREQ
+ 	default ARCH_QCOM
+ 	help
+ 	  Support for the A53/A57 cluster clocks on MSM8994 and MSM8992.
+diff --git a/drivers/clk/qcom/clk-cpu-8994.c b/drivers/clk/qcom/clk-cpu-8994.c
+index c1175b0de..42e08ef73 100644
+--- a/drivers/clk/qcom/clk-cpu-8994.c
++++ b/drivers/clk/qcom/clk-cpu-8994.c
+@@ -1,939 +1,717 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+ /*
+- * Copyright (c) 2026, Stefan <EpicLPer@users.noreply.github.com>
++ * CPU clocks of the MSM8994 and MSM8992 (v2)
++ *
++ * Each cluster has two PLLs and a clock switch. To change the clock, the PLL
++ * that is not in use is programmed and switched on, the cluster moves over to
++ * it with a single register write, and the other PLL is switched off.
+  *
+- * MSM8994 / MSM8992 v2 CPU clocks. Mux +0x54: LF [2:1], HF [4:3].
+- * A53 mux is the APCS syscon; do not map 0xf900d000 again.
+- * v2 ping-pong: program the idle PLL, then switch HF.
+- * vdd-dig is MSM8994_VDDMX_AO. Wire = 3.10 KEY_CORNER enum − 1
+- * (LOW 3, NOM 4, SUPER_TURBO 6). Do not send 7.
++ * Rates, register values and order as in Microsoft's driver for the Lumia 950
++ * and 950 XL (QCpep8994.sys). The cluster always runs from the divided output
++ * of a PLL, never from the undivided input of the switch.
++ *
++ * Copyright (c) 2026, Stefan <EpicLPer@users.noreply.github.com>
+  */
+ 
+-#include <linux/bitops.h>
++#include <linux/bitfield.h>
+ #include <linux/clk.h>
+ #include <linux/clk-provider.h>
++#include <linux/cpufreq.h>
++#include <linux/cpumask.h>
+ #include <linux/delay.h>
+-#include <linux/firmware/qcom/qcom_scm.h>
+ #include <linux/io.h>
+-#include <linux/mfd/syscon.h>
++#include <linux/iopoll.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of_address.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+-#include <linux/regmap.h>
+-#include <linux/spinlock.h>
++#include <linux/smp.h>
+ 
+-#include <dt-bindings/clock/qcom,msm8994-cpu.h>
++#include <asm/cputype.h>
++#include <asm/smp_plat.h>
++
++#include <soc/qcom/msm8994-l2-spm.h>
+ 
+-#include "clk-regmap.h"
+-#include "clk-regmap-mux.h"
+-#include "common.h"
++#include <dt-bindings/clock/qcom,msm8994-cpu.h>
+ 
++#define PLL_SIZE		0x40
+ #define PLL_MODE		0x00
++#define  PLL_OUTCTRL		BIT(0)
++#define  PLL_BYPASSNL		BIT(1)
++#define  PLL_RESET_N		BIT(2)
++#define  PLL_ON			(PLL_OUTCTRL | PLL_BYPASSNL | PLL_RESET_N)
++#define  PLL_ALPHA_EN		BIT(24)
++#define  PLL_LOCK		BIT(31)
+ #define PLL_L_VAL		0x04
++#define PLL_ALPHA_VAL		0x08
+ #define PLL_USER_CTL		0x10
++#define  PLL_MAIN_OUT		BIT(0)
++#define  PLL_POST_DIV		GENMASK(9, 8)
++#define  PLL_PRE_DIV		BIT(12)
++#define  PLL_FRAC_EN		BIT(24)
+ #define PLL_CONFIG_CTL		0x14
+ #define PLL_TEST_CTL_LO		0x20
++#define  PLL_TEST_CTL_START	BIT(16)
+ #define PLL_TEST_CTL_HI		0x24
+-#define PLL_POSTDIV_SHIFT	8
+-#define PLL_POSTDIV_MASK	0x3
+-#define PLL_OUTCTRL		BIT(0)
+-#define PLL_BYPASSNL		BIT(1)
+-#define PLL_RESET_N		BIT(2)
+-#define PLL_MODE_MASK		0xf
+-#define PLL_LOCK		BIT(31)
+-#define PLL_ON_MASK		(PLL_BYPASSNL | PLL_RESET_N | PLL_OUTCTRL)
+-#define PLL_XO_RATE		19200000UL
+-#define PLL_MIN_RATE		1209600000UL
+-#define PLL_MAX_RATE		1996800000UL
+-#define PLL_DIG_LOW_FMAX	1593600000UL
+-#define PLL_DIG_CORNER_LOW	3
+-#define PLL_DIG_CORNER_NOM	4
+-#define CPR_MX_NORMAL		4
+-#define CPR_MX_SUPER_TURBO	6
+-#define A53_CPR_MX_NORMAL	600000000UL
+-#define A53_CPR_MX_TURBO	864000000UL
+-#define A57_CPR_MX_NORMAL	768000000UL
+-#define A57_CPR_MX_TURBO	1248000000UL
+-#define A57_BIMC_HIGH		1824000000UL
+-#define BIMC_A_HIGH_RATE	1555200000UL
+-#define PLL_MIN_L		63
+-#define PLL_MAX_L		104
+-#define PLL_V2_USER_CTL		0x109
+-#define PLL_V2_CONFIG_CTL	0x004D6968
+-#define PLL_V2_TEST_CTL_LO	0x80000000
+-#define PLL_V2_TEST_CTL_HI	0x1
+-#define PLL1_OFFSET		0x40
+-
+-#define MUX_OFFSET		0x54
+-#define LF_MUX_SHIFT		1
+-#define HF_MUX_SHIFT		3
+-#define MUX_WIDTH		2
+-#define ACC_TYPE1		0x84
+-#define ACC_TYPE2		0x88
+-#define ACC_TYPE3		0x8c
+-#define ACC_TYPE4		0x90
+-#define ACC_A57_LOW		0x02
+-#define ACC_A57_HIGH		0x06
+-#define ACC_A57_TYPE4		0x0b
+-
+-static DEFINE_SPINLOCK(cpu_8994_mux_lock);
+-static phys_addr_t a57_mux_phys;
+-static struct clk_regmap_mux a53_hf_mux;
+-static struct clk_regmap_mux a57_hf_mux;
+-static struct device *cpu_8994_dev;
+-static struct clk *cpu_8994_bimc;
+-static unsigned long a53_cpu_rate;
+-static unsigned long a57_cpu_rate;
+-static unsigned int last_dig_corner;
+-static bool bimc_high;
+-
+-static inline struct clk_regmap_mux *to_clk_regmap_mux(struct clk_hw *hw)
+-{
+-	return container_of(to_clk_regmap(hw), struct clk_regmap_mux, clkr);
+-}
+ 
+-struct clk_cpu_8994_pll {
+-	struct clk_hw pll_hw;
+-	struct clk_hw div_hw;
+-	struct clk_init_data pll_init;
+-	struct clk_init_data div_init;
+-	const struct clk_hw *div_parent[1];
+-	struct clk_regmap_mux *hf;
+-	struct clk_regmap_mux *lf;
+-	void __iomem *base;
+-	spinlock_t lock;
+-	bool has_div;
++#define PLL_INIT_USER_CTL	0x109
++#define PLL_INIT_CONFIG_CTL	0x004d6968
++#define PLL_INIT_TEST_CTL_LO	0x80000000
++#define PLL_INIT_TEST_CTL_HI	0x1
++
++#define APCS_CLK_SEL		0x54
++#define  CLK_SEL_LF		GENMASK(2, 1)
++#define   LF_XO			0
++#define   LF_PLL1		1
++#define   LF_PLL0		2
++#define   LF_GPLL0		3
++#define  CLK_SEL_HF		GENMASK(4, 3)
++#define   HF_LF			0
++#define   HF_PLL1		1
++#define   HF_PLL0		3
++#define  CLK_SEL_DIV		BIT(5)
++
++/* Written with 0x10 while the cluster runs from GPLL0 */
++#define APCS_GPLL0_CTL(n)	(0x250 + 4 * (n))
++#define  GPLL0_CTL_ON		0x10
++
++/* Timing of the cache memories, by voltage */
++#define APCS_MEM_ACC(n)		(0x84 + 4 * (n))
++#define  MEM_ACC_LOW		0x02
++#define  MEM_ACC_HIGH		0x06
++#define  MEM_ACC_FIXED		0x0b
++
++/* Voltage corners of VDD_MX. The OPP table has the voltage of the cores. */
++#define CORNER_LOW		3
++#define CORNER_NOMINAL		4
++#define CORNER_TURBO		6
++
++#define XO_RATE			19200000UL
++#define PLL_LOW_FMAX		1593600000UL
++
++#define A57_SPEED_BIN		GENMASK(2, 0)
++#define GPLL0			0xff
++
++struct cpu_8994_freq {
++	unsigned long rate;
++	u8 l;			/* or GPLL0 */
++	u8 post_div;
++	u8 corner;
+ };
+ 
+-#define to_clk_cpu_8994_pll(_hw) \
+-	container_of(_hw, struct clk_cpu_8994_pll, pll_hw)
+-#define to_clk_cpu_8994_pll_div(_hw) \
+-	container_of(_hw, struct clk_cpu_8994_pll, div_hw)
+-
+-static struct clk_cpu_8994_pll *cpu_8994_plls[4];
+-
+-static bool clk_cpu_8994_pll_enabled(struct clk_cpu_8994_pll *pll)
+-{
+-	u32 mode = readl_relaxed(pll->base + PLL_MODE);
+-
+-	return (mode & PLL_ON_MASK) == PLL_ON_MASK;
+-}
++static const struct cpu_8994_freq a53_freqs[] = {
++	{  384000000,  80, 4, CORNER_LOW },
++	{  460800000,  96, 4, CORNER_LOW },
++	{  600000000, GPLL0, 1, CORNER_NOMINAL },
++	{  672000000,  70, 2, CORNER_NOMINAL },
++	{  768000000,  80, 2, CORNER_NOMINAL },
++	{  864000000,  90, 2, CORNER_TURBO },
++	{  960000000,  50, 1, CORNER_TURBO },
++	{ 1248000000,  65, 1, CORNER_TURBO },
++	{ 1344000000,  70, 1, CORNER_TURBO },
++	{ 1478400000,  77, 1, CORNER_TURBO },
++	{ 1555200000,  81, 1, CORNER_TURBO },
++};
+ 
+-static bool clk_cpu_8994_pll_in_use(struct clk_cpu_8994_pll *pll)
+-{
+-	struct clk_hw *hf_parent, *lf_parent;
++static const struct cpu_8994_freq a57_freqs_bin0[] = {
++	{  384000000,  80, 4, CORNER_LOW },
++	{  480000000,  50, 2, CORNER_LOW },
++	{  633600000,  66, 2, CORNER_LOW },
++	{  768000000,  80, 2, CORNER_NOMINAL },
++	{  864000000,  90, 2, CORNER_NOMINAL },
++	{  960000000,  50, 1, CORNER_NOMINAL },
++	{ 1248000000,  65, 1, CORNER_TURBO },
++	{ 1344000000,  70, 1, CORNER_TURBO },
++	{ 1440000000,  75, 1, CORNER_TURBO },
++	{ 1536000000,  80, 1, CORNER_TURBO },
++	{ 1632000000,  85, 1, CORNER_TURBO },
++	{ 1728000000,  90, 1, CORNER_TURBO },
++	{ 1824000000,  95, 1, CORNER_TURBO },
++	{ 1958400000, 102, 1, CORNER_TURBO },
++};
+ 
+-	if (!pll->hf)
+-		return false;
++static const struct cpu_8994_freq a57_freqs_bin1[] = {
++	{  384000000,  80, 4, CORNER_LOW },
++	{  480000000,  50, 2, CORNER_LOW },
++	{  633600000,  66, 2, CORNER_LOW },
++	{  768000000,  80, 2, CORNER_NOMINAL },
++	{  864000000,  90, 2, CORNER_NOMINAL },
++	{  960000000,  50, 1, CORNER_NOMINAL },
++	{ 1248000000,  65, 1, CORNER_TURBO },
++	{ 1344000000,  70, 1, CORNER_TURBO },
++	{ 1440000000,  75, 1, CORNER_TURBO },
++	{ 1536000000,  80, 1, CORNER_TURBO },
++	{ 1632000000,  85, 1, CORNER_TURBO },
++	{ 1766400000,  92, 1, CORNER_TURBO },
++};
+ 
+-	hf_parent = clk_hw_get_parent(&pll->hf->clkr.hw);
+-	if (hf_parent == &pll->pll_hw)
+-		return true;
++struct cpu_8994;
++
++struct cpu_8994_cluster {
++	struct clk_hw hw;
++	struct cpu_8994 *cpu;
++	void __iomem *pll;
++	void __iomem *apcs;
++	struct cpumask cpus;
++	const struct cpu_8994_freq *freqs;
++	unsigned int num_freqs;
++	unsigned int num_acc;	/* APCS_MEM_ACC registers that follow the voltage */
++	bool acc_known;
++	bool acc_high;
++	bool gpll0_on;
++	bool idle;				/* slowed down, see below */
++	const struct cpu_8994_freq *cur;	/* NULL: as left by the firmware */
++	unsigned int mx;			/* what this cluster asks for */
++};
+ 
+-	if (!pll->has_div || !pll->lf || hf_parent != &pll->lf->clkr.hw)
+-		return false;
++struct cpu_8994 {
++	struct device *dev;
++	void __iomem *acc_ctl;
++	struct clk *gpll0;
++	struct mutex mx_lock;
++	unsigned int mx;
++	struct notifier_block cpufreq_nb;
++	struct cpu_8994_cluster cluster[2];
++};
+ 
+-	lf_parent = clk_hw_get_parent(&pll->lf->clkr.hw);
+-	return lf_parent == &pll->div_hw;
+-}
++struct cpu_8994_switch {
++	struct cpu_8994_cluster *c;
++	unsigned int lf;
++};
+ 
+-static void clk_cpu_8994_pll_disable(struct clk_cpu_8994_pll *pll)
++static struct cpu_8994_cluster *to_cluster(struct clk_hw *hw)
+ {
+-	u32 mode = readl_relaxed(pll->base + PLL_MODE);
+-
+-	mode &= ~PLL_MODE_MASK;
+-	writel_relaxed(mode, pll->base + PLL_MODE);
++	return container_of(hw, struct cpu_8994_cluster, hw);
+ }
+ 
+-static int clk_cpu_8994_pll_enable(struct clk_cpu_8994_pll *pll)
++static void __iomem *cpu_8994_pll(struct cpu_8994_cluster *c, int n)
+ {
+-	u32 mode, testlo;
+-	int i;
+-
+-	mode = readl_relaxed(pll->base + PLL_MODE);
+-
+-	mode |= BIT(3);
+-	writel_relaxed(mode, pll->base + PLL_MODE);
+-
+-	testlo = readl_relaxed(pll->base + PLL_TEST_CTL_LO);
+-	testlo &= ~GENMASK(7, 6);
+-	testlo |= 0xc0;
+-	writel_relaxed(testlo, pll->base + PLL_TEST_CTL_LO);
+-	mb();
+-
+-	mode |= PLL_BYPASSNL;
+-	writel_relaxed(mode, pll->base + PLL_MODE);
+-	mb();
+-	udelay(10);
+-
+-	mode |= PLL_RESET_N;
+-	writel_relaxed(mode, pll->base + PLL_MODE);
+-	mb();
+-	udelay(200);
+-
+-	for (i = 0; i < 1000; i++) {
+-		if (readl_relaxed(pll->base + PLL_MODE) & PLL_LOCK) {
+-			udelay(1);
+-			if (readl_relaxed(pll->base + PLL_MODE) & PLL_LOCK)
+-				break;
+-		}
+-		udelay(1);
+-	}
+-
+-	if (!(readl_relaxed(pll->base + PLL_MODE) & PLL_LOCK))
+-		return -ETIMEDOUT;
+-
+-	mode = readl_relaxed(pll->base + PLL_MODE);
+-	mode |= PLL_OUTCTRL;
+-	writel_relaxed(mode, pll->base + PLL_MODE);
+-	mb();
+-	return 0;
+-}
+-
+-static unsigned long clk_cpu_8994_pll_recalc_rate(struct clk_hw *hw,
+-						  unsigned long parent_rate)
+-{
+-	struct clk_cpu_8994_pll *pll = to_clk_cpu_8994_pll(hw);
+-	u32 l = readl_relaxed(pll->base + PLL_L_VAL) & 0xff;
+-
+-	return parent_rate * l;
++	return c->pll + n * PLL_SIZE;
+ }
+ 
+-static int clk_cpu_8994_pll_determine_rate(struct clk_hw *hw,
+-					   struct clk_rate_request *req)
++/* The PLL the cluster runs from, -1: none */
++static int cpu_8994_pll_in_use(u32 sel)
+ {
+-	struct clk_cpu_8994_pll *pll = to_clk_cpu_8994_pll(hw);
+-	unsigned long parent = req->best_parent_rate;
+-	unsigned long rrate;
+-
+-	if (!parent)
+-		return -EINVAL;
+-
+-	if (clk_cpu_8994_pll_in_use(pll)) {
+-		req->rate = parent * (readl_relaxed(pll->base + PLL_L_VAL) & 0xff);
++	switch (FIELD_GET(CLK_SEL_HF, sel)) {
++	case HF_PLL0:
+ 		return 0;
++	case HF_PLL1:
++		return 1;
+ 	}
+ 
+-	req->rate = clamp(req->rate, PLL_MIN_RATE, PLL_MAX_RATE);
+-	rrate = DIV_ROUND_UP(req->rate, parent) * parent;
+-	if (rrate > PLL_MAX_RATE)
+-		rrate -= parent;
+-
+-	req->rate = rrate;
+-	return 0;
+-}
++	switch (FIELD_GET(CLK_SEL_LF, sel)) {
++	case LF_PLL0:
++		return 0;
++	case LF_PLL1:
++		return 1;
++	}
+ 
+-static unsigned long clk_cpu_8994_pll_l_rate(void __iomem *pll)
+-{
+-	return PLL_XO_RATE * (readl_relaxed(pll + PLL_L_VAL) & 0xff);
++	return -1;
+ }
+ 
+-static unsigned long clk_cpu_8994_pll_div_rate(void __iomem *pll)
++static void cpu_8994_pll_off(void __iomem *pll)
+ {
+-	u32 post = (readl_relaxed(pll + PLL_USER_CTL) >> PLL_POSTDIV_SHIFT) &
+-		   PLL_POSTDIV_MASK;
+-	unsigned int div = (post == 1) ? 2 : (post == 3) ? 4 : 1;
+-
+-	return clk_cpu_8994_pll_l_rate(pll) / div;
++	writel(readl(pll + PLL_MODE) & ~PLL_ON, pll + PLL_MODE);
+ }
+ 
+-static unsigned long clk_cpu_8994_rate_from_mux(void __iomem *pll_base, u32 mux,
+-						unsigned long aux_rate)
++/* The PLL itself needs the nominal corner from 1593.6 MHz on */
++static unsigned int cpu_8994_mx(const struct cpu_8994_freq *f)
+ {
+-	u32 hf = (mux >> HF_MUX_SHIFT) & GENMASK(MUX_WIDTH - 1, 0);
+-	u32 lf = (mux >> LF_MUX_SHIFT) & GENMASK(MUX_WIDTH - 1, 0);
+-
+-	if (hf == 1)
+-		return clk_cpu_8994_pll_l_rate(pll_base + PLL1_OFFSET);
+-	if (hf == 3)
+-		return clk_cpu_8994_pll_l_rate(pll_base);
+-
+-	if (lf == 0)
+-		return PLL_XO_RATE;
+-	if (lf == 1)
+-		return clk_cpu_8994_pll_div_rate(pll_base + PLL1_OFFSET);
+-	if (lf == 2)
+-		return clk_cpu_8994_pll_div_rate(pll_base);
+-	if (lf == 3)
+-		return aux_rate;
+-
+-	return 0;
+-}
++	if (f->l != GPLL0 && f->l * XO_RATE > PLL_LOW_FMAX)
++		return max_t(unsigned int, f->corner, CORNER_NOMINAL);
+ 
+-static unsigned int clk_cpu_8994_mx_for_cpu(unsigned long a53,
+-					    unsigned long a57)
+-{
+-	if (a53 >= A53_CPR_MX_TURBO || a57 >= A57_CPR_MX_TURBO)
+-		return CPR_MX_SUPER_TURBO;
+-	if (a53 >= A53_CPR_MX_NORMAL || a57 >= A57_CPR_MX_NORMAL)
+-		return CPR_MX_NORMAL;
+-	return PLL_DIG_CORNER_LOW;
++	return f->corner;
+ }
+ 
+-static unsigned int clk_cpu_8994_pll_corner(unsigned long pll_hint)
++static int cpu_8994_pll_on(void __iomem *pll, const struct cpu_8994_freq *f)
+ {
+-	unsigned long pll_max = pll_hint;
+-	int i;
++	u32 mode, user, test;
++	int ret;
+ 
+-	for (i = 0; i < ARRAY_SIZE(cpu_8994_plls); i++) {
+-		struct clk_cpu_8994_pll *p = cpu_8994_plls[i];
+-		unsigned long r;
++	cpu_8994_pll_off(pll);
++	mode = readl(pll + PLL_MODE) & ~PLL_ALPHA_EN;
++	writel(mode, pll + PLL_MODE);
+ 
+-		if (!p || !p->base || !clk_cpu_8994_pll_enabled(p))
+-			continue;
+-		r = clk_cpu_8994_pll_l_rate(p->base);
+-		if (r > pll_max)
+-			pll_max = r;
++	/* The boot firmware sets up only the PLL that it uses */
++	if (readl(pll + PLL_CONFIG_CTL) != PLL_INIT_CONFIG_CTL) {
++		writel(PLL_INIT_USER_CTL, pll + PLL_USER_CTL);
++		writel(PLL_INIT_CONFIG_CTL, pll + PLL_CONFIG_CTL);
++		writel(PLL_INIT_TEST_CTL_LO, pll + PLL_TEST_CTL_LO);
++		writel(PLL_INIT_TEST_CTL_HI, pll + PLL_TEST_CTL_HI);
+ 	}
+ 
+-	return pll_max > PLL_DIG_LOW_FMAX ? PLL_DIG_CORNER_NOM :
+-					    PLL_DIG_CORNER_LOW;
+-}
++	writel(f->l, pll + PLL_L_VAL);
++	writel(0, pll + PLL_ALPHA_VAL);
++	user = readl(pll + PLL_USER_CTL);
++	user &= ~(PLL_FRAC_EN | PLL_PRE_DIV | PLL_POST_DIV);
++	user |= FIELD_PREP(PLL_POST_DIV, f->post_div - 1) | PLL_MAIN_OUT;
++	writel(user, pll + PLL_USER_CTL);
+ 
+-static int clk_cpu_8994_vote_mx(unsigned long pll_hint)
+-{
+-	unsigned int corner;
+-	int ret;
+-
+-	if (!cpu_8994_dev)
+-		return -ENODEV;
+-
+-	corner = max(clk_cpu_8994_mx_for_cpu(a53_cpu_rate, a57_cpu_rate),
+-		     clk_cpu_8994_pll_corner(pll_hint));
++	test = readl(pll + PLL_TEST_CTL_LO);
++	writel(test | PLL_TEST_CTL_START, pll + PLL_TEST_CTL_LO);
++	mode |= PLL_BYPASSNL;
++	writel(mode, pll + PLL_MODE);
++	udelay(5);
++	mode |= PLL_RESET_N;
++	writel(mode, pll + PLL_MODE);
++	udelay(5);
++	writel(test & ~PLL_TEST_CTL_START, pll + PLL_TEST_CTL_LO);
++	udelay(50);
+ 
+-	ret = dev_pm_genpd_set_performance_state(cpu_8994_dev, corner);
+-	if (ret)
++	ret = readl_poll_timeout_atomic(pll + PLL_MODE, user, user & PLL_LOCK,
++					1, 200);
++	if (ret) {
++		cpu_8994_pll_off(pll);
+ 		return ret;
+-
+-	if (corner != last_dig_corner) {
+-		pr_debug("clk-cpu-8994: vdd-mx corner %u a53=%lu a57=%lu\n",
+-			 corner, a53_cpu_rate, a57_cpu_rate);
+-		last_dig_corner = corner;
+ 	}
+-	return 0;
+-}
+ 
+-/*
+- * 3.10 cpubw 11863 = 1555 MHz bimc_a at A57 1824/1958.4.
+- * Vote before the mux rises. Do not vote AMPSS→EBI through ICC.
+- */
+-static int clk_cpu_8994_vote_bimc(unsigned long a57_rate)
+-{
+-	int ret;
++	writel(mode | PLL_OUTCTRL, pll + PLL_MODE);
+ 
+-	if (!cpu_8994_bimc || bimc_high || a57_rate < A57_BIMC_HIGH)
+-		return 0;
+-
+-	ret = clk_set_rate(cpu_8994_bimc, BIMC_A_HIGH_RATE);
+-	if (ret)
+-		return ret;
+-	ret = clk_prepare_enable(cpu_8994_bimc);
+-	if (ret)
+-		return ret;
+-	bimc_high = true;
+-	pr_debug("clk-cpu-8994: bimc_a %lu Hz a57=%lu\n",
+-		 BIMC_A_HIGH_RATE, a57_rate);
+ 	return 0;
+ }
+ 
+-static int clk_cpu_8994_pll_set_rate(struct clk_hw *hw, unsigned long rate,
+-				     unsigned long parent_rate)
++/* VDD_MX supplies both clusters, which change their clocks independently */
++static int cpu_8994_vote_mx(struct cpu_8994_cluster *c, unsigned int mx)
+ {
+-	struct clk_cpu_8994_pll *pll = to_clk_cpu_8994_pll(hw);
+-	unsigned long flags;
+-	u32 l_val, old_l;
+-	int ret;
+-
+-	if (!parent_rate)
+-		return -EINVAL;
+-
+-	l_val = rate / parent_rate;
+-	if (l_val < PLL_MIN_L || l_val > PLL_MAX_L)
+-		return -EINVAL;
++	struct cpu_8994 *cpu = c->cpu;
++	int ret = 0;
+ 
+-	old_l = readl_relaxed(pll->base + PLL_L_VAL) & 0xff;
+-	if (clk_cpu_8994_pll_in_use(pll) && old_l != l_val)
+-		return -EBUSY;
++	guard(mutex)(&cpu->mx_lock);
+ 
+-	ret = clk_cpu_8994_vote_mx(rate);
+-	if (ret)
+-		return ret;
+-
+-	if (old_l == l_val && clk_cpu_8994_pll_enabled(pll))
+-		return 0;
+-
+-	spin_lock_irqsave(&pll->lock, flags);
+-	clk_cpu_8994_pll_disable(pll);
+-	writel_relaxed(l_val, pll->base + PLL_L_VAL);
+-	ret = clk_cpu_8994_pll_enable(pll);
+-	if (ret) {
+-		writel_relaxed(old_l, pll->base + PLL_L_VAL);
+-		if (old_l)
+-			clk_cpu_8994_pll_enable(pll);
++	c->mx = mx;
++	mx = max(cpu->cluster[0].mx, cpu->cluster[1].mx);
++	if (mx != cpu->mx) {
++		ret = dev_pm_genpd_set_performance_state(cpu->dev, mx);
++		if (!ret)
++			cpu->mx = mx;
+ 	}
+-	spin_unlock_irqrestore(&pll->lock, flags);
+ 
+ 	return ret;
+ }
+ 
+-static const struct clk_ops clk_cpu_8994_pll_ops = {
+-	.recalc_rate = clk_cpu_8994_pll_recalc_rate,
+-	.determine_rate = clk_cpu_8994_pll_determine_rate,
+-	.set_rate = clk_cpu_8994_pll_set_rate,
+-};
+-
+-static u32 clk_cpu_8994_pll_div_get(struct clk_cpu_8994_pll *pll)
+-{
+-	u32 post = (readl_relaxed(pll->base + PLL_USER_CTL) >>
+-		    PLL_POSTDIV_SHIFT) & PLL_POSTDIV_MASK;
+-
+-	if (post == 1)
+-		return 2;
+-	if (post == 3)
+-		return 4;
+-	return 1;
+-}
+-
+-static unsigned long clk_cpu_8994_pll_div_recalc_rate(struct clk_hw *hw,
+-						      unsigned long parent_rate)
++static void cpu_8994_set_acc(struct cpu_8994_cluster *c, bool high)
+ {
+-	struct clk_cpu_8994_pll *pll = to_clk_cpu_8994_pll_div(hw);
++	struct cpu_8994 *cpu = c->cpu;
++	int i;
+ 
+-	return parent_rate / clk_cpu_8994_pll_div_get(pll);
+-}
++	if (c->acc_known && high == c->acc_high)
++		return;
+ 
+-static int clk_cpu_8994_pll_div_determine_rate(struct clk_hw *hw,
+-					       struct clk_rate_request *req)
+-{
+-	struct clk_cpu_8994_pll *pll = to_clk_cpu_8994_pll_div(hw);
+-	struct clk_hw *parent = clk_hw_get_parent(hw);
+-	u32 div = clk_cpu_8994_pll_div_get(pll);
+-	unsigned long pr;
++	writel(readl(cpu->acc_ctl) & BIT(1), cpu->acc_ctl);
++	writel(readl(cpu->acc_ctl) & BIT(0), cpu->acc_ctl);
+ 
+-	if (!parent || !div)
+-		return -EINVAL;
++	for (i = 0; i < c->num_acc; i++)
++		writel(high ? MEM_ACC_HIGH : MEM_ACC_LOW,
++		       c->apcs + APCS_MEM_ACC(i));
++	writel(MEM_ACC_FIXED, c->apcs + APCS_MEM_ACC(i));
+ 
+-	pr = clk_hw_round_rate(parent, req->rate * div);
+-	req->best_parent_hw = parent;
+-	req->best_parent_rate = pr;
+-	req->rate = pr / div;
+-	return 0;
++	c->acc_high = high;
++	c->acc_known = true;
+ }
+ 
+-static const struct clk_ops clk_cpu_8994_pll_div_ops = {
+-	.recalc_rate = clk_cpu_8994_pll_div_recalc_rate,
+-	.determine_rate = clk_cpu_8994_pll_div_determine_rate,
+-};
+-
+-static u8 clk_cpu_8994_mux_get_parent(struct clk_hw *hw)
++static int cpu_8994_switch(void *data)
+ {
+-	struct clk_regmap_mux *mux = to_clk_regmap_mux(hw);
+-	struct clk_regmap *clkr = to_clk_regmap(hw);
+-	unsigned int val;
+-
+-	regmap_read(clkr->regmap, mux->reg, &val);
+-	val = (val >> mux->shift) & GENMASK(mux->width - 1, 0);
+-
+-	if (mux->parent_map)
+-		return qcom_find_cfg_index(hw, mux->parent_map, val);
++	struct cpu_8994_switch *s = data;
++	void __iomem *apcs = s->c->apcs;
++	u32 gpll0 = s->lf == LF_GPLL0 ? GPLL0_CTL_ON : 0;
++	unsigned long flags;
++	u32 sel;
+ 
+-	return val;
+-}
++	local_irq_save(flags);
++	sel = readl(apcs + APCS_CLK_SEL);
++	sel &= ~(CLK_SEL_DIV | CLK_SEL_HF | CLK_SEL_LF);
++	sel |= FIELD_PREP(CLK_SEL_LF, s->lf);
++	writel(sel, apcs + APCS_CLK_SEL);
++	local_irq_restore(flags);
+ 
+-static int clk_cpu_8994_a57_acc(bool pll_early)
+-{
+-	u32 t1_3 = pll_early ? ACC_A57_HIGH : ACC_A57_LOW;
+-	int ret;
++	writel(gpll0, apcs + APCS_GPLL0_CTL(0));
++	writel(gpll0, apcs + APCS_GPLL0_CTL(1));
++	udelay(5);
+ 
+-	ret = qcom_scm_io_writel(a57_mux_phys + ACC_TYPE1, t1_3);
+-	if (ret)
+-		return ret;
+-	ret = qcom_scm_io_writel(a57_mux_phys + ACC_TYPE2, t1_3);
+-	if (ret)
+-		return ret;
+-	ret = qcom_scm_io_writel(a57_mux_phys + ACC_TYPE3, t1_3);
+-	if (ret)
+-		return ret;
+-	return qcom_scm_io_writel(a57_mux_phys + ACC_TYPE4, ACC_A57_TYPE4);
++	return 0;
+ }
+ 
+-static int clk_cpu_8994_mux_set_parent(struct clk_hw *hw, u8 index)
++static int cpu_8994_set_rate(struct clk_hw *hw, unsigned long rate,
++			     unsigned long parent_rate)
+ {
+-	struct clk_regmap_mux *mux = to_clk_regmap_mux(hw);
+-	struct clk_regmap *clkr = to_clk_regmap(hw);
+-	unsigned int mask = GENMASK(mux->width + mux->shift - 1, mux->shift);
+-	unsigned long flags, new_rate = 0;
+-	unsigned long *cluster_rate = NULL;
+-	bool a57_hf = hw == &a57_hf_mux.clkr.hw;
+-	bool pll_early;
+-	struct clk_hw *parent;
+-	u8 clk_index = index;
+-	int ret;
++	struct cpu_8994_cluster *c = to_cluster(hw);
++	struct cpu_8994_switch s = { .c = c };
++	const struct cpu_8994_freq *f = NULL;
++	struct cpu_8994 *cpu = c->cpu;
++	int i, old, new = -1, ret;
++
++	for (i = 0; i < c->num_freqs; i++)
++		if (c->freqs[i].rate == rate)
++			f = &c->freqs[i];
++	if (!f)
++		return -EINVAL;
+ 
+-	parent = clk_hw_get_parent_by_index(hw, clk_index);
+-	if (parent) {
+-		new_rate = clk_hw_get_rate(parent);
+-		if (hw == &a53_hf_mux.clkr.hw)
+-			cluster_rate = &a53_cpu_rate;
+-		else if (hw == &a57_hf_mux.clkr.hw)
+-			cluster_rate = &a57_cpu_rate;
++	/* Normally done before the voltage of the cores was raised */
++	if (cpu_8994_mx(f) > c->mx) {
++		ret = cpu_8994_vote_mx(c, cpu_8994_mx(f));
++		if (ret)
++			return ret;
++	}
+ 
+-		if (a57_hf) {
+-			ret = clk_cpu_8994_vote_bimc(new_rate);
+-			if (ret)
+-				return ret;
+-		}
++	old = cpu_8994_pll_in_use(readl(c->apcs + APCS_CLK_SEL));
+ 
+-		if (cluster_rate && new_rate > *cluster_rate) {
+-			*cluster_rate = new_rate;
+-			ret = clk_cpu_8994_vote_mx(0);
++	if (f->l == GPLL0) {
++		if (!c->gpll0_on) {
++			ret = clk_prepare_enable(cpu->gpll0);
+ 			if (ret)
+ 				return ret;
++			c->gpll0_on = true;
+ 		}
+-	}
+-
+-	if (mux->parent_map)
+-		index = mux->parent_map[index].cfg;
+-
+-	pll_early = a57_hf && index != 0;
+-
+-	if (pll_early) {
+-		ret = clk_cpu_8994_a57_acc(true);
+-		if (ret)
++		s.lf = LF_GPLL0;
++	} else {
++		new = old == 0 ? 1 : 0;
++		ret = cpu_8994_pll_on(cpu_8994_pll(c, new), f);
++		if (ret) {
++			dev_err(cpu->dev, "%s: PLL%d does not lock\n",
++				clk_hw_get_name(hw), new);
+ 			return ret;
++		}
++		s.lf = new ? LF_PLL1 : LF_PLL0;
+ 	}
+ 
+-	spin_lock_irqsave(&cpu_8994_mux_lock, flags);
+-	ret = regmap_update_bits(clkr->regmap, mux->reg, mask,
+-				 index << mux->shift);
+-	spin_unlock_irqrestore(&cpu_8994_mux_lock, flags);
+-	if (ret)
++	/* The voltage of the cores has been raised already, if it has to be */
++	if (f->corner > CORNER_LOW)
++		cpu_8994_set_acc(c, true);
++
++	/*
++	 * Let a core of the cluster move the switch: the clock must be running
++	 * then, and it stops when all of them are idle.
++	 */
++	i = cpumask_any_and(&c->cpus, cpu_online_mask);
++	ret = smp_call_on_cpu(i, cpu_8994_switch, &s, false);
++	if (ret == -ENXIO)
++		ret = cpu_8994_switch(&s);	/* all of them are off */
++	if (ret) {
++		if (new >= 0)
++			cpu_8994_pll_off(cpu_8994_pll(c, new));
+ 		return ret;
+-
+-	if (a57_hf && !pll_early) {
+-		ret = clk_cpu_8994_a57_acc(false);
+-		if (ret)
+-			return ret;
+ 	}
+ 
+-	mb();
+-	udelay(5);
++	/* The voltage of the cores is lowered after this */
++	if (f->corner == CORNER_LOW)
++		cpu_8994_set_acc(c, false);
+ 
+-	if (cluster_rate && new_rate && new_rate < *cluster_rate) {
+-		*cluster_rate = new_rate;
+-		ret = clk_cpu_8994_vote_mx(0);
+-		if (ret)
+-			return ret;
++	if (old >= 0)
++		cpu_8994_pll_off(cpu_8994_pll(c, old));
++	if (f->l != GPLL0 && c->gpll0_on) {
++		clk_disable_unprepare(cpu->gpll0);
++		c->gpll0_on = false;
+ 	}
+ 
++	c->cur = f;
++
+ 	return 0;
+ }
+ 
+-static int clk_cpu_8994_mux_set_rate(struct clk_hw *hw, unsigned long rate,
+-				     unsigned long parent_rate)
++static int cpu_8994_determine_rate(struct clk_hw *hw,
++				   struct clk_rate_request *req)
+ {
+-	unsigned long *cluster_rate = NULL;
+-	int ret;
+-
+-	if (hw == &a53_hf_mux.clkr.hw)
+-		cluster_rate = &a53_cpu_rate;
+-	else if (hw == &a57_hf_mux.clkr.hw)
+-		cluster_rate = &a57_cpu_rate;
+-	else
+-		return 0;
++	struct cpu_8994_cluster *c = to_cluster(hw);
++	int i = c->num_freqs - 1;
+ 
+-	if (hw == &a57_hf_mux.clkr.hw) {
+-		ret = clk_cpu_8994_vote_bimc(rate);
+-		if (ret)
+-			return ret;
+-	}
++	while (i && c->freqs[i].rate > req->rate)
++		i--;
++	req->rate = c->freqs[i].rate;
+ 
+-	*cluster_rate = rate;
+-	return clk_cpu_8994_vote_mx(0);
++	return 0;
+ }
+ 
+-static int clk_cpu_8994_mux_determine_rate(struct clk_hw *hw,
+-					   struct clk_rate_request *req)
++static unsigned long cpu_8994_recalc_rate(struct clk_hw *hw,
++					  unsigned long parent_rate)
+ {
+-	struct clk_hw *parent, *cur = clk_hw_get_parent(hw), *best = NULL;
+-	unsigned long best_rate = 0;
+-	int i, num = clk_hw_get_num_parents(hw);
+-
+-	for (i = 0; i < num; i++) {
+-		unsigned long pr;
+-
+-		parent = clk_hw_get_parent_by_index(hw, i);
+-		if (!parent)
+-			continue;
+-
+-		pr = clk_hw_round_rate(parent, req->rate);
+-		if (pr > req->rate)
+-			continue;
+-		if (pr > best_rate || (pr == best_rate && parent == cur)) {
+-			best_rate = pr;
+-			best = parent;
+-		}
++	struct cpu_8994_cluster *c = to_cluster(hw);
++	void __iomem *pll;
++	unsigned long rate;
++	u32 sel;
++	int n;
++
++	sel = readl(c->apcs + APCS_CLK_SEL);
++	n = cpu_8994_pll_in_use(sel);
++	if (n < 0) {
++		if (FIELD_GET(CLK_SEL_LF, sel) == LF_GPLL0)
++			rate = clk_get_rate(c->cpu->gpll0);
++		else
++			return parent_rate;
++	} else {
++		pll = cpu_8994_pll(c, n);
++		rate = parent_rate * (readl(pll + PLL_L_VAL) & 0xff);
++		if (FIELD_GET(CLK_SEL_HF, sel) != HF_LF)
++			return rate;
++		rate /= FIELD_GET(PLL_POST_DIV, readl(pll + PLL_USER_CTL)) + 1;
+ 	}
+ 
+-	if (!best)
+-		return -EINVAL;
+-
+-	req->best_parent_hw = best;
+-	req->best_parent_rate = best_rate;
+-	req->rate = best_rate;
+-	return 0;
++	return sel & CLK_SEL_DIV ? rate / 2 : rate;
+ }
+ 
+-static const struct clk_ops clk_cpu_8994_mux_ops = {
+-	.get_parent = clk_cpu_8994_mux_get_parent,
+-	.set_parent = clk_cpu_8994_mux_set_parent,
+-	.set_rate = clk_cpu_8994_mux_set_rate,
+-	.determine_rate = clk_cpu_8994_mux_determine_rate,
+-};
+-
+-static const struct clk_parent_data xo_parent[] = {
+-	{ .fw_name = "xo" },
++static const struct clk_ops cpu_8994_ops = {
++	.recalc_rate = cpu_8994_recalc_rate,
++	.determine_rate = cpu_8994_determine_rate,
++	.set_rate = cpu_8994_set_rate,
+ };
+ 
+-static const struct parent_map lf_parent_map[] = {
+-	{ .cfg = 0 },
+-	{ .cfg = 1 },
+-	{ .cfg = 2 },
+-	{ .cfg = 3 },
+-};
+-
+-static const struct parent_map hf_parent_map[] = {
+-	{ .cfg = 0 },
+-	{ .cfg = 1 },
+-	{ .cfg = 3 },
+-};
+-
+-static struct clk_cpu_8994_pll a53_pll0;
+-static struct clk_cpu_8994_pll a53_pll1;
+-static struct clk_cpu_8994_pll a57_pll0;
+-static struct clk_cpu_8994_pll a57_pll1;
+-
+-static const struct clk_parent_data a53_lf_parents[] = {
+-	{ .fw_name = "xo" },
+-	{ .hw = &a53_pll1.div_hw },
+-	{ .hw = &a53_pll0.div_hw },
+-	{ .fw_name = "aux" },
+-};
++/*
++ * VDD_MX must not be below the voltage of the cores: raise it before cpufreq
++ * raises that one, and lower it after.
++ */
++static int cpu_8994_cpufreq(struct notifier_block *nb, unsigned long event,
++			    void *data)
++{
++	struct cpu_8994 *cpu = container_of(nb, struct cpu_8994, cpufreq_nb);
++	struct cpufreq_freqs *freqs = data;
++	struct cpu_8994_cluster *c = NULL;
++	unsigned int mx;
++	int i, ret = 0;
++
++	for (i = 0; i < ARRAY_SIZE(cpu->cluster); i++)
++		if (cpumask_test_cpu(freqs->policy->cpu, &cpu->cluster[i].cpus))
++			c = &cpu->cluster[i];
++	if (!c)
++		return NOTIFY_DONE;
++
++	if (event == CPUFREQ_PRECHANGE) {
++		for (i = c->num_freqs - 1; i; i--)
++			if (c->freqs[i].rate <= freqs->new * 1000UL)
++				break;
++		mx = cpu_8994_mx(&c->freqs[i]);
++		if (mx > c->mx)
++			ret = cpu_8994_vote_mx(c, mx);
++	} else if (event == CPUFREQ_POSTCHANGE && c->cur) {
++		ret = cpu_8994_vote_mx(c, cpu_8994_mx(c->cur));
++	}
++	if (ret)
++		dev_err(cpu->dev, "cannot set VDD_MX: %d\n", ret);
+ 
+-static const struct clk_parent_data a57_lf_parents[] = {
+-	{ .fw_name = "xo" },
+-	{ .hw = &a57_pll1.div_hw },
+-	{ .hw = &a57_pll0.div_hw },
+-	{ .fw_name = "aux" },
+-};
++	return NOTIFY_OK;
++}
+ 
+-static struct clk_regmap_mux a53_lf_mux = {
+-	.reg = MUX_OFFSET,
+-	.shift = LF_MUX_SHIFT,
+-	.width = MUX_WIDTH,
+-	.parent_map = lf_parent_map,
+-	.clkr.hw.init = &(struct clk_init_data){
+-		.name = "a53_lf_mux",
+-		.parent_data = a53_lf_parents,
+-		.num_parents = ARRAY_SIZE(a53_lf_parents),
+-		.ops = &clk_cpu_8994_mux_ops,
+-		.flags = CLK_SET_RATE_PARENT,
+-	},
++/* For a cluster whose L2 cache is powered down */
++static const struct cpu_8994_freq cpu_8994_idle_freq = {
++	384000000, 80, 4, CORNER_LOW
+ };
+ 
+-static struct clk_regmap_mux a57_lf_mux = {
+-	.reg = MUX_OFFSET,
+-	.shift = LF_MUX_SHIFT,
+-	.width = MUX_WIDTH,
+-	.parent_map = lf_parent_map,
+-	.clkr.hw.init = &(struct clk_init_data){
+-		.name = "a57_lf_mux",
+-		.parent_data = a57_lf_parents,
+-		.num_parents = ARRAY_SIZE(a57_lf_parents),
+-		.ops = &clk_cpu_8994_mux_ops,
+-		.flags = CLK_SET_RATE_PARENT,
+-	},
+-};
++/* Set at the end of probe: pairs with smp_load_acquire() in the idle functions */
++static struct cpu_8994 *cpu_8994_idle;
+ 
+-static const struct clk_parent_data a53_hf_parents[] = {
+-	{ .hw = &a53_lf_mux.clkr.hw },
+-	{ .hw = &a53_pll1.pll_hw },
+-	{ .hw = &a53_pll0.pll_hw },
+-};
++/**
++ * clk_cpu_8994_idle_enter() - slow a cluster down before its L2 cache goes off
++ * @n: the cluster
++ *
++ * The voltage of the cluster may go off and come back with the L2 cache. Called
++ * by the last core of the cluster, with interrupts off, and never while cpufreq
++ * changes the clock.
++ */
++int clk_cpu_8994_idle_enter(unsigned int n)
++{
++	struct cpu_8994 *cpu = smp_load_acquire(&cpu_8994_idle);
++	struct cpu_8994_cluster *c;
++	struct cpu_8994_switch s;
++	int old, new, ret;
+ 
+-static const struct clk_parent_data a57_hf_parents[] = {
+-	{ .hw = &a57_lf_mux.clkr.hw },
+-	{ .hw = &a57_pll1.pll_hw },
+-	{ .hw = &a57_pll0.pll_hw },
+-};
++	if (!cpu)
++		return 0;
+ 
+-static struct clk_regmap_mux a53_hf_mux = {
+-	.reg = MUX_OFFSET,
+-	.shift = HF_MUX_SHIFT,
+-	.width = MUX_WIDTH,
+-	.parent_map = hf_parent_map,
+-	.clkr.hw.init = &(struct clk_init_data){
+-		.name = "a53_clk",
+-		.parent_data = a53_hf_parents,
+-		.num_parents = ARRAY_SIZE(a53_hf_parents),
+-		.ops = &clk_cpu_8994_mux_ops,
+-		.flags = CLK_SET_RATE_PARENT | CLK_IS_CRITICAL,
+-	},
+-};
++	c = &cpu->cluster[n];
++	if (!c->cur || c->cur->rate <= cpu_8994_idle_freq.rate)
++		return 0;
+ 
+-static struct clk_regmap_mux a57_hf_mux = {
+-	.reg = MUX_OFFSET,
+-	.shift = HF_MUX_SHIFT,
+-	.width = MUX_WIDTH,
+-	.parent_map = hf_parent_map,
+-	.clkr.hw.init = &(struct clk_init_data){
+-		.name = "a57_clk",
+-		.parent_data = a57_hf_parents,
+-		.num_parents = ARRAY_SIZE(a57_hf_parents),
+-		.ops = &clk_cpu_8994_mux_ops,
+-		.flags = CLK_SET_RATE_PARENT | CLK_IS_CRITICAL,
+-	},
+-};
++	old = cpu_8994_pll_in_use(readl(c->apcs + APCS_CLK_SEL));
++	new = old == 0 ? 1 : 0;
++	ret = cpu_8994_pll_on(cpu_8994_pll(c, new), &cpu_8994_idle_freq);
++	if (ret)
++		return ret;
+ 
+-static void clk_cpu_8994_pll1_init_hw(struct clk_cpu_8994_pll *pll)
+-{
+-	if (clk_cpu_8994_pll_enabled(pll))
+-		return;
++	s.c = c;
++	s.lf = new ? LF_PLL1 : LF_PLL0;
++	cpu_8994_switch(&s);
++	if (old >= 0)
++		cpu_8994_pll_off(cpu_8994_pll(c, old));
++	c->idle = true;
+ 
+-	writel_relaxed(PLL_V2_USER_CTL, pll->base + PLL_USER_CTL);
+-	writel_relaxed(PLL_V2_CONFIG_CTL, pll->base + PLL_CONFIG_CTL);
+-	writel_relaxed(PLL_V2_TEST_CTL_LO, pll->base + PLL_TEST_CTL_LO);
+-	writel_relaxed(PLL_V2_TEST_CTL_HI, pll->base + PLL_TEST_CTL_HI);
+-	mb();
++	return 0;
+ }
+ 
+-static int clk_cpu_8994_init_pll(struct device *dev, struct clk_cpu_8994_pll *pll,
+-				 void __iomem *base, const char *pll_name,
+-				 const char *div_name)
++/**
++ * clk_cpu_8994_idle_exit() - back to the clock before clk_cpu_8994_idle_enter()
++ * @n: the cluster
++ */
++void clk_cpu_8994_idle_exit(unsigned int n)
+ {
+-	int ret;
+-
+-	pll->base = base;
+-	spin_lock_init(&pll->lock);
+-	pll->pll_init = (struct clk_init_data){
+-		.name = pll_name,
+-		.parent_data = xo_parent,
+-		.num_parents = ARRAY_SIZE(xo_parent),
+-		.ops = &clk_cpu_8994_pll_ops,
+-	};
+-	pll->pll_hw.init = &pll->pll_init;
+-
+-	ret = devm_clk_hw_register(dev, &pll->pll_hw);
+-	if (ret)
+-		return ret;
++	struct cpu_8994 *cpu = smp_load_acquire(&cpu_8994_idle);
++	struct cpu_8994_cluster *c;
++	struct cpu_8994_switch s;
++	int old, new;
+ 
+-	if (!div_name)
+-		return 0;
++	if (!cpu || !cpu->cluster[n].idle)
++		return;
+ 
+-	pll->has_div = true;
+-	pll->div_parent[0] = &pll->pll_hw;
+-	pll->div_init = (struct clk_init_data){
+-		.name = div_name,
+-		.parent_hws = pll->div_parent,
+-		.num_parents = 1,
+-		.ops = &clk_cpu_8994_pll_div_ops,
+-		.flags = CLK_SET_RATE_PARENT,
+-	};
+-	pll->div_hw.init = &pll->div_init;
+-
+-	return devm_clk_hw_register(dev, &pll->div_hw);
++	c = &cpu->cluster[n];
++	c->idle = false;
++
++	old = cpu_8994_pll_in_use(readl(c->apcs + APCS_CLK_SEL));
++	s.c = c;
++	if (c->cur->l == GPLL0) {
++		s.lf = LF_GPLL0;
++	} else {
++		new = old == 0 ? 1 : 0;
++		if (cpu_8994_pll_on(cpu_8994_pll(c, new), c->cur)) {
++			pr_err_ratelimited("clk-cpu-8994: PLL%d of cluster %u does not lock\n",
++					   new, n);
++			return;
++		}
++		s.lf = new ? LF_PLL1 : LF_PLL0;
++	}
++	cpu_8994_switch(&s);
++	cpu_8994_pll_off(cpu_8994_pll(c, old));
+ }
+ 
+-static const struct regmap_config c1_mux_regmap_config = {
+-	.reg_bits = 32,
+-	.reg_stride = 4,
+-	.val_bits = 32,
+-	.max_register = MUX_OFFSET,
+-	.val_format_endian = REGMAP_ENDIAN_LITTLE,
+-	.fast_io = true,
+-};
+-
+-static int clk_cpu_8994_probe(struct platform_device *pdev)
++static int cpu_8994_probe(struct platform_device *pdev)
+ {
++	static const char * const names[] = { "a53_clk", "a57_clk" };
++	static const struct clk_parent_data xo = { .fw_name = "xo" };
+ 	struct device *dev = &pdev->dev;
++	struct cpu_8994_cluster *c;
+ 	struct clk_hw_onecell_data *data;
+-	struct regmap *apcs, *c1_map;
+-	void __iomem *c0_pll, *c1_pll, *c1_mux;
+-	int ret;
+-
+-	data = devm_kzalloc(dev, struct_size(data, hws, 2), GFP_KERNEL);
+-	if (!data)
+-		return -ENOMEM;
+-
+-	c0_pll = devm_platform_ioremap_resource_byname(pdev, "c0-pll");
+-	if (IS_ERR(c0_pll))
+-		return PTR_ERR(c0_pll);
+-
+-	c1_pll = devm_platform_ioremap_resource_byname(pdev, "c1-pll");
+-	if (IS_ERR(c1_pll))
+-		return PTR_ERR(c1_pll);
+-
+-	c1_mux = devm_platform_ioremap_resource_byname(pdev, "c1-mux");
+-	if (IS_ERR(c1_mux))
+-		return PTR_ERR(c1_mux);
+-
+-	{
+-		struct resource *res;
+-
+-		res = platform_get_resource_byname(pdev, IORESOURCE_MEM,
+-						   "c1-mux");
+-		if (!res)
+-			return -EINVAL;
+-		a57_mux_phys = res->start;
+-	}
++	void __iomem *fuse;
++	struct device_node *np;
++	struct cpu_8994 *cpu;
++	unsigned int bin;
++	int i, n, ret;
+ 
+ 	if (!dev->pm_domain)
+-		return dev_err_probe(dev, -ENODEV, "vdd-dig mx ao\n");
+-
+-	apcs = syscon_regmap_lookup_by_phandle(dev->of_node, "qcom,apcs");
+-	if (IS_ERR(apcs))
+-		return dev_err_probe(dev, PTR_ERR(apcs), "apcs syscon\n");
+-
+-	{
+-		struct clk *aux;
+-		unsigned long aux_rate;
+-		unsigned int a53_mux, a57_mux;
++		return dev_err_probe(dev, -ENODEV, "no VDD_MX\n");
+ 
+-		aux = devm_clk_get(dev, "aux");
+-		if (IS_ERR(aux))
+-			return dev_err_probe(dev, PTR_ERR(aux), "aux clk\n");
+-		aux_rate = clk_get_rate(aux);
+-
+-		cpu_8994_bimc = devm_clk_get_optional(dev, "bimc");
+-		if (IS_ERR(cpu_8994_bimc))
+-			return dev_err_probe(dev, PTR_ERR(cpu_8994_bimc),
+-					     "bimc clk\n");
+-
+-		ret = regmap_read(apcs, MUX_OFFSET, &a53_mux);
+-		if (ret)
+-			return ret;
+-		a57_mux = readl_relaxed(c1_mux + MUX_OFFSET);
+-
+-		a53_cpu_rate = clk_cpu_8994_rate_from_mux(c0_pll, a53_mux,
+-							  aux_rate);
+-		a57_cpu_rate = clk_cpu_8994_rate_from_mux(c1_pll, a57_mux,
+-							  aux_rate);
+-		if (!a53_cpu_rate || !a57_cpu_rate)
+-			return dev_err_probe(dev, -EINVAL, "cpu mux rate\n");
++	cpu = devm_kzalloc(dev, sizeof(*cpu), GFP_KERNEL);
++	data = devm_kzalloc(dev, struct_size(data, hws, 2), GFP_KERNEL);
++	if (!cpu || !data)
++		return -ENOMEM;
++	cpu->dev = dev;
++	mutex_init(&cpu->mx_lock);
++
++	cpu->cluster[0].pll = devm_platform_ioremap_resource_byname(pdev, "c0-pll");
++	if (IS_ERR(cpu->cluster[0].pll))
++		return PTR_ERR(cpu->cluster[0].pll);
++
++	cpu->cluster[1].pll = devm_platform_ioremap_resource_byname(pdev, "c1-pll");
++	if (IS_ERR(cpu->cluster[1].pll))
++		return PTR_ERR(cpu->cluster[1].pll);
++
++	cpu->cluster[1].apcs = devm_platform_ioremap_resource_byname(pdev, "c1-mux");
++	if (IS_ERR(cpu->cluster[1].apcs))
++		return PTR_ERR(cpu->cluster[1].apcs);
++
++	/* Shared with the mailbox */
++	np = of_parse_phandle(dev->of_node, "qcom,apcs", 0);
++	cpu->cluster[0].apcs = of_iomap(np, 0);
++	of_node_put(np);
++	if (!cpu->cluster[0].apcs)
++		return dev_err_probe(dev, -EINVAL, "no APCS registers\n");
++
++	cpu->acc_ctl = devm_platform_ioremap_resource_byname(pdev, "acc-ctl");
++	if (IS_ERR(cpu->acc_ctl))
++		return PTR_ERR(cpu->acc_ctl);
++
++	fuse = devm_platform_ioremap_resource_byname(pdev, "speed-bin");
++	if (IS_ERR(fuse))
++		return PTR_ERR(fuse);
++
++	cpu->gpll0 = devm_clk_get(dev, "aux");
++	if (IS_ERR(cpu->gpll0))
++		return dev_err_probe(dev, PTR_ERR(cpu->gpll0), "no GPLL0\n");
++
++	cpu->cluster[0].freqs = a53_freqs;
++	cpu->cluster[0].num_freqs = ARRAY_SIZE(a53_freqs);
++	cpu->cluster[0].num_acc = 4;
++
++	bin = FIELD_GET(A57_SPEED_BIN, readl(fuse));
++	if (bin) {
++		cpu->cluster[1].freqs = a57_freqs_bin1;
++		cpu->cluster[1].num_freqs = ARRAY_SIZE(a57_freqs_bin1);
++	} else {
++		cpu->cluster[1].freqs = a57_freqs_bin0;
++		cpu->cluster[1].num_freqs = ARRAY_SIZE(a57_freqs_bin0);
+ 	}
++	cpu->cluster[1].num_acc = 3;
+ 
+-	a53_pll0.base = c0_pll;
+-	a53_pll1.base = c0_pll + PLL1_OFFSET;
+-	a57_pll0.base = c1_pll;
+-	a57_pll1.base = c1_pll + PLL1_OFFSET;
+-	cpu_8994_plls[0] = &a53_pll0;
+-	cpu_8994_plls[1] = &a53_pll1;
+-	cpu_8994_plls[2] = &a57_pll0;
+-	cpu_8994_plls[3] = &a57_pll1;
++	for_each_possible_cpu(n)
++		cpumask_set_cpu(n, &cpu->cluster[MPIDR_AFFINITY_LEVEL(
++				cpu_logical_map(n), 1) ? 1 : 0].cpus);
+ 
+-	cpu_8994_dev = dev;
++	/* Until cpufreq has set both clusters. The vote comes before resume. */
+ 	pm_runtime_enable(dev);
+-	/* Vote MX before AO resume; corner 0 on resume drops S2. */
+-	ret = clk_cpu_8994_vote_mx(0);
++	cpu->cluster[0].cpu = cpu;
++	cpu->cluster[0].mx = CORNER_TURBO;
++	cpu->cluster[1].cpu = cpu;
++	cpu->cluster[1].mx = CORNER_TURBO;
++	ret = cpu_8994_vote_mx(&cpu->cluster[0], CORNER_TURBO);
+ 	if (ret)
+-		return dev_err_probe(dev, ret, "vdd-mx vote\n");
++		return dev_err_probe(dev, ret, "cannot set VDD_MX\n");
+ 	ret = pm_runtime_resume_and_get(dev);
+ 	if (ret)
+-		return dev_err_probe(dev, ret, "vdd-dig mx ao resume\n");
+-
+-	c1_map = devm_regmap_init_mmio(dev, c1_mux, &c1_mux_regmap_config);
+-	if (IS_ERR(c1_map))
+-		return PTR_ERR(c1_map);
+-
+-	a53_pll0.hf = &a53_hf_mux;
+-	a53_pll0.lf = &a53_lf_mux;
+-	a53_pll1.hf = &a53_hf_mux;
+-	a53_pll1.lf = &a53_lf_mux;
+-	a57_pll0.hf = &a57_hf_mux;
+-	a57_pll0.lf = &a57_lf_mux;
+-	a57_pll1.hf = &a57_hf_mux;
+-	a57_pll1.lf = &a57_lf_mux;
+-
+-	ret = clk_cpu_8994_init_pll(dev, &a53_pll0, c0_pll, "a53_pll0",
+-				    "a53_pll0_div");
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_cpu_8994_init_pll(dev, &a53_pll1, c0_pll + PLL1_OFFSET,
+-				    "a53_pll1", "a53_pll1_div");
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_cpu_8994_init_pll(dev, &a57_pll0, c1_pll, "a57_pll0",
+-				    "a57_pll0_div");
+-	if (ret)
+-		return ret;
+-
+-	ret = clk_cpu_8994_init_pll(dev, &a57_pll1, c1_pll + PLL1_OFFSET,
+-				    "a57_pll1", "a57_pll1_div");
+-	if (ret)
+-		return ret;
+-
+-	clk_cpu_8994_pll1_init_hw(&a53_pll1);
+-	clk_cpu_8994_pll1_init_hw(&a57_pll1);
+-
+-	a53_lf_mux.clkr.regmap = apcs;
+-	a53_hf_mux.clkr.regmap = apcs;
+-	a57_lf_mux.clkr.regmap = c1_map;
+-	a57_hf_mux.clkr.regmap = c1_map;
+-
+-	ret = devm_clk_hw_register(dev, &a53_lf_mux.clkr.hw);
+-	if (ret)
+-		return ret;
+-	ret = devm_clk_hw_register(dev, &a53_hf_mux.clkr.hw);
+-	if (ret)
+-		return ret;
+-	ret = devm_clk_hw_register(dev, &a57_lf_mux.clkr.hw);
+-	if (ret)
+-		return ret;
+-	ret = devm_clk_hw_register(dev, &a57_hf_mux.clkr.hw);
+-	if (ret)
+-		return ret;
+-
+-	data->num = 2;
+-	data->hws[APCS_CPU_A53_CLK] = &a53_hf_mux.clkr.hw;
+-	data->hws[APCS_CPU_A57_CLK] = &a57_hf_mux.clkr.hw;
++		return dev_err_probe(dev, ret, "cannot resume VDD_MX\n");
++
++	data->num = ARRAY_SIZE(cpu->cluster);
++	for (i = 0; i < ARRAY_SIZE(cpu->cluster); i++) {
++		struct clk_init_data init = {
++			.name = names[i],
++			.ops = &cpu_8994_ops,
++			.parent_data = &xo,
++			.num_parents = 1,
++			.flags = CLK_IS_CRITICAL,
++		};
++
++		c = &cpu->cluster[i];
++		c->hw.init = &init;
++		ret = devm_clk_hw_register(dev, &c->hw);
++		if (ret)
++			return ret;
++		data->hws[i] = &c->hw;
++	}
+ 
+-	ret = clk_cpu_8994_vote_mx(0);
++	cpu->cpufreq_nb.notifier_call = cpu_8994_cpufreq;
++	ret = cpufreq_register_notifier(&cpu->cpufreq_nb,
++					CPUFREQ_TRANSITION_NOTIFIER);
+ 	if (ret)
+ 		return ret;
+ 
+ 	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, data);
+-	if (ret)
++	if (ret) {
++		cpufreq_unregister_notifier(&cpu->cpufreq_nb,
++					    CPUFREQ_TRANSITION_NOTIFIER);
+ 		return ret;
++	}
+ 
+-	/* 3.10 v2 probe parks A53 600 MHz / A57 384 MHz until cpufreq. */
+-	ret = clk_set_rate(a53_hf_mux.clkr.hw.clk, 600000000);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "a53 safe rate\n");
+-	ret = clk_set_rate(a57_hf_mux.clkr.hw.clk, 384000000);
+-	if (ret)
+-		return dev_err_probe(dev, ret, "a57 safe rate\n");
++	/* The idle functions may use it from here on */
++	smp_store_release(&cpu_8994_idle, cpu);
++
++	dev_info(dev, "A53 at %lu MHz, A57 at %lu MHz, speed bin %u\n",
++		 clk_hw_get_rate(&cpu->cluster[0].hw) / 1000000,
++		 clk_hw_get_rate(&cpu->cluster[1].hw) / 1000000, bin);
+ 
+ 	return 0;
+ }
+ 
+-static const struct of_device_id clk_cpu_8994_match_table[] = {
++static const struct of_device_id cpu_8994_match_table[] = {
+ 	{ .compatible = "qcom,msm8994-cpu-clk" },
+-	{ .compatible = "qcom,msm8992-cpu-clk" },
+ 	{ }
+ };
+-MODULE_DEVICE_TABLE(of, clk_cpu_8994_match_table);
++MODULE_DEVICE_TABLE(of, cpu_8994_match_table);
+ 
+-static struct platform_driver clk_cpu_8994_driver = {
+-	.probe = clk_cpu_8994_probe,
++static struct platform_driver cpu_8994_driver = {
++	.probe = cpu_8994_probe,
+ 	.driver = {
+ 		.name = "qcom-cpu-clk-8994",
+-		.of_match_table = clk_cpu_8994_match_table,
++		.of_match_table = cpu_8994_match_table,
++		.suppress_bind_attrs = true,
+ 	},
+ };
+-module_platform_driver(clk_cpu_8994_driver);
++builtin_platform_driver(cpu_8994_driver);
+ 
+ MODULE_DESCRIPTION("Qualcomm MSM8994/MSM8992 CPU clock driver");
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/soc/qcom/msm8994-l2-spm.c b/drivers/soc/qcom/msm8994-l2-spm.c
+index 7b906a524..8e9e1d71d 100644
+--- a/drivers/soc/qcom/msm8994-l2-spm.c
++++ b/drivers/soc/qcom/msm8994-l2-spm.c
+@@ -45,6 +45,7 @@
+ #define NUM_PMIC_DATA		5
+ 
+ struct msm8994_l2_data {
++	unsigned int cluster;
+ 	u32 ctl;
+ 	u32 dly;
+ 	u32 pmic_data[NUM_PMIC_DATA];
+@@ -79,6 +80,7 @@ static const struct msm8994_l2_data a53_l2 = {
+ };
+ 
+ static const struct msm8994_l2_data a57_l2 = {
++	.cluster = 1,
+ 	.ctl = 0x2,
+ 	.dly = 0x3c100c30,
+ 	/* 2: VDD_APC1 off, 3: VDD_APC1 on */
+@@ -120,7 +122,8 @@ u32 msm8994_l2_enter(void)
+ 
+ 	raw_spin_lock(&l2->lock);
+ 	l2->down++;
+-	if (l2->down == cpumask_weight(&l2->cpus) && !l2->blocked) {
++	if (l2->down == cpumask_weight(&l2->cpus) && !l2->blocked &&
++	    !clk_cpu_8994_idle_enter(l2->data->cluster)) {
+ 		msm8994_l2_set_enable(l2, true);
+ 		l2->armed = true;
+ 		l2->usage++;
+@@ -145,6 +148,7 @@ void msm8994_l2_exit(void)
+ 	l2->down--;
+ 	if (l2->armed) {
+ 		msm8994_l2_set_enable(l2, false);
++		clk_cpu_8994_idle_exit(l2->data->cluster);
+ 		l2->armed = false;
+ 	}
+ 	raw_spin_unlock(&l2->lock);
+diff --git a/include/soc/qcom/msm8994-l2-spm.h b/include/soc/qcom/msm8994-l2-spm.h
+index 9641368b8..35e4d3aa8 100644
+--- a/include/soc/qcom/msm8994-l2-spm.h
++++ b/include/soc/qcom/msm8994-l2-spm.h
+@@ -12,4 +12,13 @@ static inline u32 msm8994_l2_enter(void) { return 0; }
+ static inline void msm8994_l2_exit(void) { }
+ #endif
+ 
++/* Of the clock driver, for the L2 driver. Cluster 0: A53, 1: A57 */
++#ifdef CONFIG_QCOM_CLK_CPU_MSM8994
++int clk_cpu_8994_idle_enter(unsigned int n);
++void clk_cpu_8994_idle_exit(unsigned int n);
++#else
++static inline int clk_cpu_8994_idle_enter(unsigned int n) { return 0; }
++static inline void clk_cpu_8994_idle_exit(unsigned int n) { }
++#endif
++
+ #endif

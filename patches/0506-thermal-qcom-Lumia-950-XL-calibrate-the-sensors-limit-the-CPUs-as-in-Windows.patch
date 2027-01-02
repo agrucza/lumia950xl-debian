@@ -1,0 +1,408 @@
+From 3724fd9fb7000fb63fbbe61b88395de89026213d Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Sat, 2 Jan 2027 09:38:23 +0000
+Subject: [PATCH] thermal: qcom: Lumia 950 XL: calibrate the sensors, limit the
+ CPUs as in Windows
+
+The temperature sensors of the MSM8994 ran with default values. Read the
+calibration from the raw fuse window, as Microsoft's driver for the Lumia 950
+and 950 XL (QCpep8994.sys) does.
+
+With the full CPU clocks the limit of 95 C comes too late. Take those of the
+ACPI tables of the phone: the A57 cluster slows down from 74 C, to 960 MHz at
+most, the A53 cluster from 77 C, to 864 MHz at most. Above 95 C and 82 C they
+go down to the lowest clock. Slow down step by step instead of at once.
+---
+ arch/arm64/boot/dts/qcom/msm8994.dtsi | 144 ++++++++++++++++++++------
+ drivers/thermal/qcom/tsens-v1.c       |  72 +++++++++++--
+ 2 files changed, 177 insertions(+), 39 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994.dtsi b/arch/arm64/boot/dts/qcom/msm8994.dtsi
+index ca955d6ec..998bd98d5 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994.dtsi
++++ b/arch/arm64/boot/dts/qcom/msm8994.dtsi
+@@ -11,6 +11,7 @@
+ #include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/interconnect/qcom,msm8994.h>
+ #include <dt-bindings/power/qcom-rpmpd.h>
++#include <dt-bindings/thermal/thermal.h>
+ 
+ / {
+ 	interrupt-parent = <&intc>;
+@@ -597,7 +598,9 @@ apcc: clock-controller@f9015000 {
+ 		tsens: thermal-sensor@fc4a9000 {
+ 			compatible = "qcom,msm8994-tsens", "qcom,tsens-v1";
+ 			reg = <0xfc4a9000 0x1000>,
+-			      <0xfc4a8000 0x1000>;
++			      <0xfc4a8000 0x1000>,
++			      <0xfc4b80d0 0x3a0>;
++			reg-names = "tm", "srot", "calib";
+ 			#qcom,sensors = <16>;
+ 			interrupts = <GIC_SPI 184 IRQ_TYPE_LEVEL_HIGH>;
+ 			interrupt-names = "uplow";
+@@ -2199,12 +2202,17 @@ tsens5_crit: tsens5-crit {
+ 		};
+ 
+ 		cpu7_thermal: cpu7-thermal {
+-			polling-delay-passive = <250>;
++			polling-delay-passive = <100>;
+ 			thermal-sensors = <&tsens 6>;
+ 			trips {
+ 				cpu7_mitigate: cpu7-mitigate {
++					temperature = <74000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				cpu7_limit: cpu7-limit {
+ 					temperature = <95000>;
+-					hysteresis = <10000>;
++					hysteresis = <2000>;
+ 					type = "passive";
+ 				};
+ 				cpu7_crit: cpu7-crit {
+@@ -2216,18 +2224,28 @@ cpu7_crit: cpu7-crit {
+ 			cooling-maps {
+ 				map0 {
+ 					trip = <&cpu7_mitigate>;
+-					cooling-device = <&cpu4 8 8>;
++					/* 14 OPPs; state 8 is 960 MHz. */
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT 8>;
++				};
++				map1 {
++					trip = <&cpu7_limit>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
+ 			};
+ 		};
+ 
+ 		cpu0_thermal: cpu0-thermal {
+-			polling-delay-passive = <250>;
++			polling-delay-passive = <100>;
+ 			thermal-sensors = <&tsens 7>;
+ 			trips {
+ 				cpu0_mitigate: cpu0-mitigate {
+-					temperature = <95000>;
+-					hysteresis = <10000>;
++					temperature = <77000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				cpu0_limit: cpu0-limit {
++					temperature = <82000>;
++					hysteresis = <2000>;
+ 					type = "passive";
+ 				};
+ 				cpu0_crit: cpu0-crit {
+@@ -2239,19 +2257,28 @@ cpu0_crit: cpu0-crit {
+ 			cooling-maps {
+ 				map0 {
+ 					trip = <&cpu0_mitigate>;
+-					/* 11 OPPs; state 4 is 960 MHz. */
+-					cooling-device = <&cpu0 4 4>;
++					/* 11 OPPs; state 5 is 864 MHz. */
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT 5>;
++				};
++				map1 {
++					trip = <&cpu0_limit>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
+ 			};
+ 		};
+ 
+ 		cpu1_thermal: cpu1-thermal {
+-			polling-delay-passive = <250>;
++			polling-delay-passive = <100>;
+ 			thermal-sensors = <&tsens 8>;
+ 			trips {
+ 				cpu1_mitigate: cpu1-mitigate {
+-					temperature = <95000>;
+-					hysteresis = <10000>;
++					temperature = <77000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				cpu1_limit: cpu1-limit {
++					temperature = <82000>;
++					hysteresis = <2000>;
+ 					type = "passive";
+ 				};
+ 				cpu1_crit: cpu1-crit {
+@@ -2263,18 +2290,28 @@ cpu1_crit: cpu1-crit {
+ 			cooling-maps {
+ 				map0 {
+ 					trip = <&cpu1_mitigate>;
+-					cooling-device = <&cpu0 4 4>;
++					/* 11 OPPs; state 5 is 864 MHz. */
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT 5>;
++				};
++				map1 {
++					trip = <&cpu1_limit>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
+ 			};
+ 		};
+ 
+ 		cpu2_thermal: cpu2-thermal {
+-			polling-delay-passive = <250>;
++			polling-delay-passive = <100>;
+ 			thermal-sensors = <&tsens 9>;
+ 			trips {
+ 				cpu2_mitigate: cpu2-mitigate {
+-					temperature = <95000>;
+-					hysteresis = <10000>;
++					temperature = <77000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				cpu2_limit: cpu2-limit {
++					temperature = <82000>;
++					hysteresis = <2000>;
+ 					type = "passive";
+ 				};
+ 				cpu2_crit: cpu2-crit {
+@@ -2286,18 +2323,28 @@ cpu2_crit: cpu2-crit {
+ 			cooling-maps {
+ 				map0 {
+ 					trip = <&cpu2_mitigate>;
+-					cooling-device = <&cpu0 4 4>;
++					/* 11 OPPs; state 5 is 864 MHz. */
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT 5>;
++				};
++				map1 {
++					trip = <&cpu2_limit>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
+ 			};
+ 		};
+ 
+ 		cpu3_thermal: cpu3-thermal {
+-			polling-delay-passive = <250>;
++			polling-delay-passive = <100>;
+ 			thermal-sensors = <&tsens 10>;
+ 			trips {
+ 				cpu3_mitigate: cpu3-mitigate {
+-					temperature = <95000>;
+-					hysteresis = <10000>;
++					temperature = <77000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				cpu3_limit: cpu3-limit {
++					temperature = <82000>;
++					hysteresis = <2000>;
+ 					type = "passive";
+ 				};
+ 				cpu3_crit: cpu3-crit {
+@@ -2309,7 +2356,12 @@ cpu3_crit: cpu3-crit {
+ 			cooling-maps {
+ 				map0 {
+ 					trip = <&cpu3_mitigate>;
+-					cooling-device = <&cpu0 4 4>;
++					/* 11 OPPs; state 5 is 864 MHz. */
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT 5>;
++				};
++				map1 {
++					trip = <&cpu3_limit>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
+ 			};
+ 		};
+@@ -2339,12 +2391,17 @@ gpu_crit: gpu-crit {
+ 		};
+ 
+ 		cpu4_thermal: cpu4-thermal {
+-			polling-delay-passive = <250>;
++			polling-delay-passive = <100>;
+ 			thermal-sensors = <&tsens 13>;
+ 			trips {
+ 				cpu4_mitigate: cpu4-mitigate {
++					temperature = <74000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				cpu4_limit: cpu4-limit {
+ 					temperature = <95000>;
+-					hysteresis = <10000>;
++					hysteresis = <2000>;
+ 					type = "passive";
+ 				};
+ 				cpu4_crit: cpu4-crit {
+@@ -2356,19 +2413,28 @@ cpu4_crit: cpu4-crit {
+ 			cooling-maps {
+ 				map0 {
+ 					trip = <&cpu4_mitigate>;
+-					/* 15 OPPs; state 8 is 960 MHz. */
+-					cooling-device = <&cpu4 8 8>;
++					/* 14 OPPs; state 8 is 960 MHz. */
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT 8>;
++				};
++				map1 {
++					trip = <&cpu4_limit>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
+ 			};
+ 		};
+ 
+ 		cpu5_thermal: cpu5-thermal {
+-			polling-delay-passive = <250>;
++			polling-delay-passive = <100>;
+ 			thermal-sensors = <&tsens 14>;
+ 			trips {
+ 				cpu5_mitigate: cpu5-mitigate {
++					temperature = <74000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				cpu5_limit: cpu5-limit {
+ 					temperature = <95000>;
+-					hysteresis = <10000>;
++					hysteresis = <2000>;
+ 					type = "passive";
+ 				};
+ 				cpu5_crit: cpu5-crit {
+@@ -2380,18 +2446,28 @@ cpu5_crit: cpu5-crit {
+ 			cooling-maps {
+ 				map0 {
+ 					trip = <&cpu5_mitigate>;
+-					cooling-device = <&cpu4 8 8>;
++					/* 14 OPPs; state 8 is 960 MHz. */
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT 8>;
++				};
++				map1 {
++					trip = <&cpu5_limit>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
+ 			};
+ 		};
+ 
+ 		cpu6_thermal: cpu6-thermal {
+-			polling-delay-passive = <250>;
++			polling-delay-passive = <100>;
+ 			thermal-sensors = <&tsens 15>;
+ 			trips {
+ 				cpu6_mitigate: cpu6-mitigate {
++					temperature = <74000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++				cpu6_limit: cpu6-limit {
+ 					temperature = <95000>;
+-					hysteresis = <10000>;
++					hysteresis = <2000>;
+ 					type = "passive";
+ 				};
+ 				cpu6_crit: cpu6-crit {
+@@ -2403,9 +2479,15 @@ cpu6_crit: cpu6-crit {
+ 			cooling-maps {
+ 				map0 {
+ 					trip = <&cpu6_mitigate>;
+-					cooling-device = <&cpu4 8 8>;
++					/* 14 OPPs; state 8 is 960 MHz. */
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT 8>;
++				};
++				map1 {
++					trip = <&cpu6_limit>;
++					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+ 				};
+ 			};
+ 		};
++
+ 	};
+ };
+diff --git a/drivers/thermal/qcom/tsens-v1.c b/drivers/thermal/qcom/tsens-v1.c
+index d4d880772..2d1abcfe9 100644
+--- a/drivers/thermal/qcom/tsens-v1.c
++++ b/drivers/thermal/qcom/tsens-v1.c
+@@ -4,6 +4,8 @@
+  */
+ 
+ #include <linux/bitops.h>
++#include <linux/io.h>
++#include <linux/platform_device.h>
+ #include <linux/regmap.h>
+ #include <linux/delay.h>
+ #include <linux/slab.h>
+@@ -263,21 +265,75 @@ const struct tsens_plat_data data_ipq5018 = {
+  * at TM+0x44, and never waited on TRDY. The 11-sensor v1 table
+  * stops at cpu3 and drops gpu + A57.
+  *
+- * Two-point fuses are in QFPROM (3.10 tsens_calib_8994_sensors).
+- * The old eeprom window at 0xfc4bc000 is not a safe qfprom node
+- * on this SoC, so use the 3.10 calibrationless constants.
+- * MSM8992 has a different 13-sensor packing — do not bind this
++ * The calibration is in the raw fuse window at 0xfc4b80d0, where Microsoft's
++ * driver reads it, too. The corrected window at 0xfc4bc0d0 that 3.10 uses
++ * is not safe to read on this SoC.
++ * MSM8992 has a different 13-sensor packing - do not bind this
+  * plat data there.
+  */
++#define FUSE_8994(addr)		((addr) - 0xd0)
++#define CAL_8994_BACKUP		3
++#define CAL_8994_TWO_POINT	3
++
+ static int calibrate_8994(struct tsens_priv *priv)
+ {
+-	u32 p1[16];
++	struct platform_device *pdev = to_platform_device(priv->dev);
++	u32 p1[16], p2[16], base1, base2, mode, a, b, c;
++	void __iomem *fuse;
+ 	int i;
+ 
+-	for (i = 0; i < priv->num_sensors; i++)
+-		p1[i] = 532;
++	fuse = devm_platform_ioremap_resource_byname(pdev, "calib");
++	if (IS_ERR(fuse))
++		return PTR_ERR(fuse);
++
++	if (readl(fuse + FUSE_8994(0x464)) >> 29 == CAL_8994_BACKUP) {
++		a = readl(fuse + FUSE_8994(0x1c0));
++		b = readl(fuse + FUSE_8994(0x1c4));
++		c = readl(fuse + FUSE_8994(0x1cc));
++		mode = readl(fuse + FUSE_8994(0x444)) & 0x7;
++		base1 = (a >> 21) & 0x3ff;
++		base2 = (b & 0x1ff) << 1 | a >> 31;
++		for (i = 0; i < 5; i++)
++			p1[i] = (b >> (9 + 4 * i)) & 0xf;
++		p1[5] = b >> 29 | ((c >> 23) & 1) << 3;
++		p1[6] = (c >> 24) & 0xf;
++		p1[7] = c >> 28;
++		a = readl(fuse + FUSE_8994(0x440));
++		for (i = 8; i < 16; i++)
++			p1[i] = (a >> (4 * (i - 8))) & 0xf;
++	} else {
++		a = readl(fuse + FUSE_8994(0xd0));
++		b = readl(fuse + FUSE_8994(0xd4));
++		c = readl(fuse + FUSE_8994(0xd8));
++		mode = (c >> 20) & 0x7;
++		base1 = a & 0x3ff;
++		base2 = (a >> 10) & 0x3ff;
++		for (i = 0; i < 3; i++)
++			p1[i] = (a >> (20 + 4 * i)) & 0xf;
++		for (i = 3; i < 11; i++)
++			p1[i] = (b >> (4 * (i - 3))) & 0xf;
++		for (i = 11; i < 16; i++)
++			p1[i] = (c >> (4 * (i - 11))) & 0xf;
++	}
++
++	if (mode != CAL_8994_TWO_POINT || base2 <= base1) {
++		dev_warn(priv->dev, "no calibration in the fuses, mode %u\n",
++			 mode);
++		for (i = 0; i < priv->num_sensors; i++)
++			p1[i] = 532;
++		compute_intercept_slope(priv, p1, NULL, NO_PT_CALIB);
++		return 0;
++	}
++
++	for (i = 0; i < priv->num_sensors; i++) {
++		p1[i] += base1;
++		p2[i] = p1[i] + base2 - base1;
++	}
++	compute_intercept_slope(priv, p1, p2, TWO_PT_CALIB);
++
++	dev_info(priv->dev, "calibrated: %u at 30 C, %u at 120 C\n",
++		 base1, base2);
+ 
+-	compute_intercept_slope(priv, p1, NULL, NO_PT_CALIB);
+ 	return 0;
+ }
+ 

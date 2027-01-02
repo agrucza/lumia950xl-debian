@@ -1,0 +1,526 @@
+From eeca77e65e7be61fee3e23957392337f56a3e29e Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Sat, 2 Jan 2027 08:39:04 +0000
+Subject: [PATCH] cpuidle, soc: qcom: Lumia 950 XL: idle cores and L2 caches as
+ in Windows
+
+The A57 cores only had retention, because they did not wake up from a PSCI
+power down, and the A53 cores used 0x10004 for it. The L2 caches never went
+down.
+
+On firmware with PSCI Microsoft's driver (QCpep8994.sys) uses 0x10003 for a
+core that goes idle; 4 is the value for a core that stays off. The last core
+of a cluster arms the power manager (SPM) of the L2 cache and adds 0x100, so
+that the firmware lets the L2 cache go, too. For the A57 cluster the SPM also
+switches VDD_APC1 off and on.
+
+ - msm8994-l2-spm: set the SPMs of the L2 caches up with the values of
+   Microsoft's driver, arm them for the last core. Keep a cluster up while
+   cpufreq changes its clock, as the vendor kernel does for the A53 cluster.
+ - cpuidle-psci: idle state for it
+ - cityman: use 0x10003 and the new state, with the latencies and minimum
+   residencies of the ACPI table of the phone (PEP0, MICROPEP_IDLE)
+
+The CCI and the crystal stay on for now.
+---
+ .../msm8994-msft-lumia-octagon-cityman.dts    |  97 ++++++
+ drivers/cpuidle/cpuidle-psci.c                |  26 ++
+ drivers/soc/qcom/Kconfig                      |   8 +
+ drivers/soc/qcom/Makefile                     |   1 +
+ drivers/soc/qcom/msm8994-l2-spm.c             | 283 ++++++++++++++++++
+ include/soc/qcom/msm8994-l2-spm.h             |  15 +
+ 6 files changed, 430 insertions(+)
+ create mode 100644 drivers/soc/qcom/msm8994-l2-spm.c
+ create mode 100644 include/soc/qcom/msm8994-l2-spm.h
+
+diff --git a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+index 06ef1e08c..4766186ee 100644
+--- a/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
++++ b/arch/arm64/boot/dts/qcom/msm8994-msft-lumia-octagon-cityman.dts
+@@ -972,3 +972,100 @@ &pm8994_resin {
+ &{/gpio-keys/camfocus-key} {
+ 	linux,code = <KEY_CAMERA_FOCUS>;
+ };
++
++/*
++ * Microsoft's firmware implements PSCI (ACPI FADT: PSCI compliant, HVC), and
++ * QCpep8994.sys then uses CPU_SUSPEND with these values for every core: 0x2 for
++ * retention, 0x10003 for a power down with the L2 cache on.
++ */
++&little_cpu_sleep_1 {
++	arm,psci-suspend-param = <0x00010003>;
++};
++
++/ {
++	cpus {
++		idle-states {
++			big_cpu_sleep_1: cpu-sleep-1-1 {
++				compatible = "arm,idle-state";
++				idle-state-name = "big-spc";
++				arm,psci-suspend-param = <0x00010003>;
++				entry-latency-us = <400>;
++				exit-latency-us = <400>;
++				min-residency-us = <7000>;
++				local-timer-stop;
++			};
++
++			/*
++			 * The same, and the last core of the cluster powers the
++			 * L2 cache down. Times: PEP0, A53L2 and A57L2 mode D3.
++			 */
++			little_cluster_sleep: cluster-sleep-0 {
++				compatible = "qcom,msm8994-idle-state-l2";
++				idle-state-name = "little-l2";
++				arm,psci-suspend-param = <0x00010003>;
++				entry-latency-us = <400>;
++				exit-latency-us = <900>;
++				min-residency-us = <6400>;
++				local-timer-stop;
++			};
++
++			big_cluster_sleep: cluster-sleep-1 {
++				compatible = "qcom,msm8994-idle-state-l2";
++				idle-state-name = "big-l2";
++				arm,psci-suspend-param = <0x00010003>;
++				entry-latency-us = <400>;
++				exit-latency-us = <1200>;
++				min-residency-us = <7000>;
++				local-timer-stop;
++			};
++		};
++	};
++};
++
++&cpu0 {
++	cpu-idle-states = <&little_cpu_sleep_0 &little_cpu_sleep_1 &little_cluster_sleep>;
++};
++
++&cpu1 {
++	cpu-idle-states = <&little_cpu_sleep_0 &little_cpu_sleep_1 &little_cluster_sleep>;
++};
++
++&cpu2 {
++	cpu-idle-states = <&little_cpu_sleep_0 &little_cpu_sleep_1 &little_cluster_sleep>;
++};
++
++&cpu3 {
++	cpu-idle-states = <&little_cpu_sleep_0 &little_cpu_sleep_1 &little_cluster_sleep>;
++};
++
++&cpu4 {
++	cpu-idle-states = <&big_cpu_sleep_0 &big_cpu_sleep_1 &big_cluster_sleep>;
++};
++
++&cpu5 {
++	cpu-idle-states = <&big_cpu_sleep_0 &big_cpu_sleep_1 &big_cluster_sleep>;
++};
++
++&cpu6 {
++	cpu-idle-states = <&big_cpu_sleep_0 &big_cpu_sleep_1 &big_cluster_sleep>;
++};
++
++&cpu7 {
++	cpu-idle-states = <&big_cpu_sleep_0 &big_cpu_sleep_1 &big_cluster_sleep>;
++};
++
++&soc {
++	power-manager@f9012000 {
++		compatible = "qcom,msm8994-a53-l2-spm";
++		reg = <0xf9012000 0x1000>,
++		      <0xf900d210 0x4>;
++		cpus = <&cpu0 &cpu1 &cpu2 &cpu3>;
++	};
++
++	power-manager@f9013000 {
++		compatible = "qcom,msm8994-a57-l2-spm";
++		reg = <0xf9013000 0x1000>,
++		      <0xf900f210 0x4>;
++		cpus = <&cpu4 &cpu5 &cpu6 &cpu7>;
++	};
++};
+diff --git a/drivers/cpuidle/cpuidle-psci.c b/drivers/cpuidle/cpuidle-psci.c
+index dcf20ea5e..73a499ba0 100644
+--- a/drivers/cpuidle/cpuidle-psci.c
++++ b/drivers/cpuidle/cpuidle-psci.c
+@@ -27,6 +27,8 @@
+ #include <asm/cpuidle.h>
+ #include <trace/events/power.h>
+ 
++#include <soc/qcom/msm8994-l2-spm.h>
++
+ #include "cpuidle-psci.h"
+ #include "dt_idle_states.h"
+ #include "dt_idle_genpd.h"
+@@ -223,7 +225,31 @@ static __cpuidle int psci_enter_idle_state(struct cpuidle_device *dev,
+ 	return CPU_PM_CPU_IDLE_ENTER_PARAM_RCU(psci_cpu_suspend_enter, idx, state[idx]);
+ }
+ 
++/* The last core of a cluster that goes down takes the L2 cache with it */
++static __cpuidle int psci_msm8994_l2_suspend_enter(u32 state)
++{
++	int ret;
++
++	state |= msm8994_l2_enter();
++	ret = psci_cpu_suspend_enter(state);
++	msm8994_l2_exit();
++
++	return ret;
++}
++
++static __cpuidle int psci_enter_msm8994_l2_state(struct cpuidle_device *dev,
++						 struct cpuidle_driver *drv,
++						 int idx)
++{
++	u32 *state = __this_cpu_read(psci_cpuidle_data.psci_states);
++
++	return CPU_PM_CPU_IDLE_ENTER_PARAM_RCU(psci_msm8994_l2_suspend_enter,
++					       idx, state[idx]);
++}
++
+ static const struct of_device_id psci_idle_state_match[] = {
++	{ .compatible = "qcom,msm8994-idle-state-l2",
++	  .data = psci_enter_msm8994_l2_state },
+ 	{ .compatible = "arm,idle-state",
+ 	  .data = psci_enter_idle_state },
+ 	{ },
+diff --git a/drivers/soc/qcom/Kconfig b/drivers/soc/qcom/Kconfig
+index 2b524154d..7d0ef78fd 100644
+--- a/drivers/soc/qcom/Kconfig
++++ b/drivers/soc/qcom/Kconfig
+@@ -231,6 +231,14 @@ config QCOM_SPM
+ 	  to manage cores, L2 low power modes and to configure the internal
+ 	  Adaptive Voltage Scaler parameters, where supported.
+ 
++config QCOM_MSM8994_L2_SPM
++	bool "L2 cache power collapse on MSM8994"
++	depends on ARCH_QCOM && ARM64 && ARM_PSCI_CPUIDLE && CPU_FREQ
++	help
++	  Power the L2 cache of a CPU cluster of the MSM8994 down when all
++	  cores of the cluster are idle. Needs the l2-spm nodes and the
++	  matching idle states in the device tree.
++
+ config QCOM_STATS
+ 	tristate "Qualcomm Sleep stats driver"
+ 	depends on DEBUG_FS || COMPILE_TEST
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+index 798643be3..e4c0ac708 100644
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -31,6 +31,7 @@ obj-$(CONFIG_QCOM_SMP2P)	+= smp2p.o
+ obj-$(CONFIG_QCOM_SMSM)	+= smsm.o
+ obj-$(CONFIG_QCOM_SOCINFO)	+= socinfo.o
+ obj-$(CONFIG_QCOM_SPM)		+= spm.o
++obj-$(CONFIG_QCOM_MSM8994_L2_SPM) += msm8994-l2-spm.o
+ obj-$(CONFIG_QCOM_STATS)	+= qcom_stats.o
+ obj-$(CONFIG_QCOM_WCNSS_CTRL) += wcnss_ctrl.o
+ obj-$(CONFIG_QCOM_APR) += apr.o
+diff --git a/drivers/soc/qcom/msm8994-l2-spm.c b/drivers/soc/qcom/msm8994-l2-spm.c
+new file mode 100644
+index 000000000..7b906a524
+--- /dev/null
++++ b/drivers/soc/qcom/msm8994-l2-spm.c
+@@ -0,0 +1,283 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * L2 cache power collapse of the MSM8994
++ *
++ * The firmware takes care of the power managers (SPM) of the cores, but the one
++ * of the L2 cache of each cluster belongs to the operating system. The last
++ * core of a cluster that powers down arms it and tells the firmware in the PSCI
++ * power state that the L2 cache may go, too.
++ *
++ * Register values and order as in Microsoft's driver for the Lumia 950 and
++ * 950 XL (QCpep8994.sys). For the A57 cluster the SPM also switches VDD_APC1 off
++ * and on again.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/cpufreq.h>
++#include <linux/cpumask.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/percpu.h>
++#include <linux/platform_device.h>
++#include <linux/smp.h>
++#include <linux/spinlock.h>
++#include <linux/sysfs.h>
++
++#include <soc/qcom/msm8994-l2-spm.h>
++
++#define SAW_CFG			0x08
++#define SAW_RST			0x18
++#define SAW_SPM_CTL		0x30
++#define  SPM_CTL_EN		BIT(0)
++#define  SPM_CTL_WAKEUP		GENMASK(3, 1)
++#define  SPM_CTL_START		GENMASK(10, 4)
++#define SAW_SPM_DLY		0x34
++#define SAW_PMIC_DATA(n)	(0x40 + 4 * (n))
++#define SAW_SEQ			0x400
++
++#define Q2S_IGNORE_QCHANNEL	BIT(1)
++#define Q2S_LEGACY_MODE		BIT(2)
++
++/* In the PSCI power state: the L2 cache may be powered down */
++#define PSCI_STATE_L2_OFF	BIT(8)
++
++#define NUM_PMIC_DATA		5
++
++struct msm8994_l2_data {
++	u32 ctl;
++	u32 dly;
++	u32 pmic_data[NUM_PMIC_DATA];
++	u8 seq[48];
++};
++
++struct msm8994_l2 {
++	const struct msm8994_l2_data *data;
++	void __iomem *saw;
++	void __iomem *q2s;
++	struct cpumask cpus;
++	struct notifier_block cpufreq_nb;
++
++	raw_spinlock_t lock;
++	unsigned int down;	/* cores on their way down or powered down */
++	bool armed;
++	bool blocked;		/* the clock of the cluster is changing */
++	unsigned long usage;
++};
++
++static DEFINE_PER_CPU_READ_MOSTLY(struct msm8994_l2 *, cpu_l2);
++/* Set while this core is counted in ->down */
++static DEFINE_PER_CPU(struct msm8994_l2 *, cpu_l2_down);
++
++static const struct msm8994_l2_data a53_l2 = {
++	.ctl = 0x0,
++	.dly = 0x3c100c1c,
++	.seq = { 0x08, 0x00, 0x30, 0x50, 0x18, 0x7b, 0x48, 0x26, 0x6b, 0x16,
++		 0x6b, 0xc0, 0xe2, 0xd2, 0x5b, 0x18, 0x03, 0x2f, 0x1b, 0x18,
++		 0x7b, 0xd2, 0x2b, 0xe2, 0x3b, 0xc0, 0x16, 0x6b, 0x26, 0x6b,
++		 0x48, 0x18, 0x00, 0x30, 0x50, 0x08, 0x0f },
++};
++
++static const struct msm8994_l2_data a57_l2 = {
++	.ctl = 0x2,
++	.dly = 0x3c100c30,
++	/* 2: VDD_APC1 off, 3: VDD_APC1 on */
++	.pmic_data = { 0x0, 0x54, 0x00030000, 0x04030080, 0xb8 },
++	.seq = { 0x08, 0x00, 0x30, 0x50, 0x18, 0x7b, 0x48, 0x26, 0x6b, 0x16,
++		 0x6b, 0xc0, 0xe2, 0xd2, 0x5b, 0x18, 0xb0, 0x21, 0x03, 0x2f,
++		 0x1b, 0x31, 0xb0, 0x3f, 0x3f, 0x3f, 0x3f, 0x18, 0x7b, 0xd2,
++		 0x2b, 0xe2, 0x3b, 0xc0, 0x16, 0x6b, 0x26, 0x6b, 0x48, 0x18,
++		 0x00, 0x30, 0x50, 0x08, 0x0f },
++};
++
++static void msm8994_l2_set_enable(struct msm8994_l2 *l2, bool enable)
++{
++	u32 ctl = readl_relaxed(l2->saw + SAW_SPM_CTL) & ~SPM_CTL_EN;
++
++	if (enable)
++		ctl |= SPM_CTL_EN;
++	writel_relaxed(ctl, l2->saw + SAW_SPM_CTL);
++	/* The SPM sees the new value before the core goes down */
++	readl(l2->saw + SAW_SPM_CTL);
++
++	if (!enable)
++		writel(Q2S_IGNORE_QCHANNEL | Q2S_LEGACY_MODE, l2->q2s);
++}
++
++/**
++ * msm8994_l2_enter() - this core is about to power down
++ *
++ * Return: what to add to the PSCI power state.
++ */
++u32 msm8994_l2_enter(void)
++{
++	struct msm8994_l2 *l2 = this_cpu_read(cpu_l2);
++	u32 state = 0;
++
++	this_cpu_write(cpu_l2_down, l2);
++	if (!l2)
++		return 0;
++
++	raw_spin_lock(&l2->lock);
++	l2->down++;
++	if (l2->down == cpumask_weight(&l2->cpus) && !l2->blocked) {
++		msm8994_l2_set_enable(l2, true);
++		l2->armed = true;
++		l2->usage++;
++		state = PSCI_STATE_L2_OFF;
++	}
++	raw_spin_unlock(&l2->lock);
++
++	return state;
++}
++
++/**
++ * msm8994_l2_exit() - this core is up again, or did not go down
++ */
++void msm8994_l2_exit(void)
++{
++	struct msm8994_l2 *l2 = this_cpu_read(cpu_l2_down);
++
++	if (!l2)
++		return;
++
++	raw_spin_lock(&l2->lock);
++	l2->down--;
++	if (l2->armed) {
++		msm8994_l2_set_enable(l2, false);
++		l2->armed = false;
++	}
++	raw_spin_unlock(&l2->lock);
++}
++
++static void msm8994_l2_wake(void *unused)
++{
++}
++
++/*
++ * The hardware controls the clock of a cluster that is powered down. Keep the
++ * cluster up while cpufreq changes the clock.
++ */
++static int msm8994_l2_cpufreq(struct notifier_block *nb, unsigned long event,
++			      void *ptr)
++{
++	struct msm8994_l2 *l2 = container_of(nb, struct msm8994_l2, cpufreq_nb);
++	struct cpufreq_freqs *freqs = ptr;
++	unsigned long flags;
++
++	if (!cpumask_intersects(&l2->cpus, freqs->policy->cpus))
++		return NOTIFY_DONE;
++
++	if (event != CPUFREQ_PRECHANGE && event != CPUFREQ_POSTCHANGE)
++		return NOTIFY_DONE;
++
++	raw_spin_lock_irqsave(&l2->lock, flags);
++	l2->blocked = event == CPUFREQ_PRECHANGE;
++	raw_spin_unlock_irqrestore(&l2->lock, flags);
++
++	if (event == CPUFREQ_PRECHANGE)
++		smp_call_function_any(&l2->cpus, msm8994_l2_wake, NULL, 1);
++
++	return NOTIFY_OK;
++}
++
++static ssize_t usage_show(struct device *dev, struct device_attribute *attr,
++			  char *buf)
++{
++	struct msm8994_l2 *l2 = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%lu\n", READ_ONCE(l2->usage));
++}
++static DEVICE_ATTR_RO(usage);
++
++static struct attribute *msm8994_l2_attrs[] = {
++	&dev_attr_usage.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(msm8994_l2);
++
++static int msm8994_l2_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *cpu_node;
++	struct resource *res;
++	struct msm8994_l2 *l2;
++	u32 val;
++	int i, cpu, ret;
++
++	l2 = devm_kzalloc(dev, sizeof(*l2), GFP_KERNEL);
++	if (!l2)
++		return -ENOMEM;
++
++	l2->data = of_device_get_match_data(dev);
++	raw_spin_lock_init(&l2->lock);
++
++	l2->saw = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(l2->saw))
++		return PTR_ERR(l2->saw);
++
++	/* One register in the middle of the block that the clock driver uses */
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++	if (!res)
++		return -EINVAL;
++	l2->q2s = devm_ioremap(dev, res->start, resource_size(res));
++	if (!l2->q2s)
++		return -ENOMEM;
++
++	for (i = 0; (cpu_node = of_parse_phandle(dev->of_node, "cpus", i)); i++) {
++		cpu = of_cpu_node_to_id(cpu_node);
++		of_node_put(cpu_node);
++		if (cpu < 0)
++			return dev_err_probe(dev, cpu, "cpus: no CPU %d\n", i);
++		cpumask_set_cpu(cpu, &l2->cpus);
++	}
++	if (cpumask_empty(&l2->cpus))
++		return dev_err_probe(dev, -EINVAL, "no CPUs\n");
++
++	platform_set_drvdata(pdev, l2);
++
++	writel(1, l2->saw + SAW_RST);
++	msm8994_l2_set_enable(l2, false);
++
++	__iowrite32_copy(l2->saw + SAW_SEQ, l2->data->seq,
++			 sizeof(l2->data->seq) / 4);
++
++	val = readl(l2->saw + SAW_CFG) & BIT(8);
++	writel(val | 1, l2->saw + SAW_CFG);
++
++	val = readl(l2->saw + SAW_SPM_CTL);
++	val &= ~(SPM_CTL_WAKEUP | SPM_CTL_START);
++	writel(val | l2->data->ctl, l2->saw + SAW_SPM_CTL);
++
++	writel(l2->data->dly, l2->saw + SAW_SPM_DLY);
++	for (i = 0; i < NUM_PMIC_DATA; i++)
++		writel(l2->data->pmic_data[i], l2->saw + SAW_PMIC_DATA(i));
++
++	l2->cpufreq_nb.notifier_call = msm8994_l2_cpufreq;
++	ret = cpufreq_register_notifier(&l2->cpufreq_nb,
++					CPUFREQ_TRANSITION_NOTIFIER);
++	if (ret)
++		return dev_err_probe(dev, ret, "no cpufreq notifier\n");
++
++	for_each_cpu(cpu, &l2->cpus)
++		per_cpu(cpu_l2, cpu) = l2;
++
++	return 0;
++}
++
++static const struct of_device_id msm8994_l2_of_match[] = {
++	{ .compatible = "qcom,msm8994-a53-l2-spm", .data = &a53_l2 },
++	{ .compatible = "qcom,msm8994-a57-l2-spm", .data = &a57_l2 },
++	{ }
++};
++
++static struct platform_driver msm8994_l2_driver = {
++	.probe = msm8994_l2_probe,
++	.driver = {
++		.name = "msm8994-l2-spm",
++		.of_match_table = msm8994_l2_of_match,
++		.dev_groups = msm8994_l2_groups,
++		.suppress_bind_attrs = true,
++	},
++};
++builtin_platform_driver(msm8994_l2_driver);
+diff --git a/include/soc/qcom/msm8994-l2-spm.h b/include/soc/qcom/msm8994-l2-spm.h
+new file mode 100644
+index 000000000..9641368b8
+--- /dev/null
++++ b/include/soc/qcom/msm8994-l2-spm.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __QCOM_MSM8994_L2_SPM_H__
++#define __QCOM_MSM8994_L2_SPM_H__
++
++#include <linux/types.h>
++
++#ifdef CONFIG_QCOM_MSM8994_L2_SPM
++u32 msm8994_l2_enter(void);
++void msm8994_l2_exit(void);
++#else
++static inline u32 msm8994_l2_enter(void) { return 0; }
++static inline void msm8994_l2_exit(void) { }
++#endif
++
++#endif
