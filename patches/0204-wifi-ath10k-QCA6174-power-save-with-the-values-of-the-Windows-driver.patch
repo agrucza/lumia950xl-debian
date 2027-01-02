@@ -1,0 +1,144 @@
+From 3b70d459f07c06b9ea93624c70ab8cb841df4957 Mon Sep 17 00:00:00 2001
+From: agrucza <a.grucza@gmx.net>
+Date: Sat, 2 Jan 2027 11:10:23 +0000
+Subject: [PATCH] wifi: ath10k: QCA6174: power save with the values of the
+ Windows driver
+
+Set the firmware of the QCA6174 up for power save as the Windows driver of the
+Lumia 950 XL (qcwlan8994.sys) does: "QPower" on, fetch frames with PS-Poll
+instead of waking up, one PS-Poll before waking up, sleep after 400 ms without
+traffic, and a listen interval of 500 ms (or the DTIM period, if longer), which
+is the level that Windows selects after connecting.
+
+The first packet to a sleeping phone therefore takes up to about 600 ms, as the
+access point holds it back until then. In standby this saves about 400 mW.
+---
+ drivers/net/wireless/ath/ath10k/mac.c | 83 +++++++++++++++++++++++++++
+ drivers/net/wireless/ath/ath10k/wmi.h |  6 ++
+ 2 files changed, 89 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+index 8e604697d..7348ff70a 100644
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -1944,6 +1944,72 @@ static int ath10k_mac_num_vifs_started(struct ath10k *ar)
+ 	return num;
+ }
+ 
++/*
++ * Power save of the QCA6174 as in the Windows driver (qcwlan8994.sys), with the
++ * level that it selects after connecting: sleep for up to 500 ms, and stay
++ * awake for 400 ms after the last traffic.
++ */
++#define ATH10K_QCA6174_PS_SLEEP_MS		500
++#define ATH10K_QCA6174_PS_INACTIVITY_MS		400
++#define ATH10K_QCA6174_PS_MAX_DTIM		10
++
++static bool ath10k_mac_has_qca6174_ps(struct ath10k *ar)
++{
++	return QCA_REV_6174(ar) &&
++	       ar->running_fw->fw_file.wmi_op_version ==
++	       ATH10K_FW_WMI_OP_VERSION_TLV;
++}
++
++/* In beacons. The Windows driver sets it after the power save mode. */
++static int ath10k_mac_vif_set_listen_intval(struct ath10k_vif *arvif,
++					    bool enable_ps)
++{
++	struct ieee80211_bss_conf *bss = &arvif->vif->bss_conf;
++	struct ath10k *ar = arvif->ar;
++	u32 intval = 1;
++
++	if (enable_ps) {
++		u32 beacon_int = bss->beacon_int ?: 100;
++
++		intval = clamp_t(u32, bss->dtim_period, 1,
++				 ATH10K_QCA6174_PS_MAX_DTIM);
++		intval = max(intval, ATH10K_QCA6174_PS_SLEEP_MS / beacon_int);
++	}
++
++	return ath10k_wmi_vdev_set_param(ar, arvif->vdev_id,
++					 ar->wmi.vdev_param->listen_interval,
++					 intval);
++}
++
++static int ath10k_mac_vif_setup_ps_qca6174(struct ath10k_vif *arvif)
++{
++	static const struct {
++		enum wmi_sta_powersave_param param;
++		u32 value;
++	} params[] = {
++		{ WMI_STA_PS_PARAM_ENABLE_QPOWER, 1 },
++		{ WMI_STA_PS_PARAM_RX_WAKE_POLICY,
++		  WMI_STA_PS_RX_WAKE_POLICY_POLL_UAPSD },
++		{ WMI_STA_PS_PARAM_TX_WAKE_THRESHOLD,
++		  WMI_STA_PS_TX_WAKE_THRESHOLD_ALWAYS },
++		{ WMI_STA_PS_PARAM_PSPOLL_COUNT, 1 },
++		{ WMI_STA_PS_PARAM_INACTIVITY_TIME,
++		  ATH10K_QCA6174_PS_INACTIVITY_MS },
++	};
++	struct ath10k *ar = arvif->ar;
++	int i, ret;
++
++	for (i = 0; i < ARRAY_SIZE(params); i++) {
++		ret = ath10k_wmi_set_sta_ps_param(ar, arvif->vdev_id,
++						  params[i].param,
++						  params[i].value);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
+ static int ath10k_mac_vif_setup_ps(struct ath10k_vif *arvif)
+ {
+ 	struct ath10k *ar = arvif->ar;
+@@ -1977,6 +2043,14 @@ static int ath10k_mac_vif_setup_ps(struct ath10k_vif *arvif)
+ 		 * force-enable PS for non-running vdevs.
+ 		 */
+ 		psmode = WMI_STA_PS_MODE_ENABLED;
++	} else if (enable_ps && ath10k_mac_has_qca6174_ps(ar)) {
++		psmode = WMI_STA_PS_MODE_ENABLED;
++		ret = ath10k_mac_vif_setup_ps_qca6174(arvif);
++		if (ret) {
++			ath10k_warn(ar, "failed to set up ps for vdev %d: %i\n",
++				    arvif->vdev_id, ret);
++			return ret;
++		}
+ 	} else if (enable_ps) {
+ 		psmode = WMI_STA_PS_MODE_ENABLED;
+ 		param = WMI_STA_PS_PARAM_INACTIVITY_TIME;
+@@ -2009,6 +2083,15 @@ static int ath10k_mac_vif_setup_ps(struct ath10k_vif *arvif)
+ 		return ret;
+ 	}
+ 
++	if (arvif->is_started && ath10k_mac_has_qca6174_ps(ar)) {
++		ret = ath10k_mac_vif_set_listen_intval(arvif, enable_ps);
++		if (ret) {
++			ath10k_warn(ar, "failed to set listen interval for vdev %d: %i\n",
++				    arvif->vdev_id, ret);
++			return ret;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/net/wireless/ath/ath10k/wmi.h b/drivers/net/wireless/ath/ath10k/wmi.h
+index 7f50a1de6..83c34232a 100644
+--- a/drivers/net/wireless/ath/ath10k/wmi.h
++++ b/drivers/net/wireless/ath/ath10k/wmi.h
+@@ -6005,6 +6005,12 @@ enum wmi_sta_powersave_param {
+ 	 * (see enum wmi_sta_ps_param_uapsd)
+ 	 */
+ 	WMI_STA_PS_PARAM_UAPSD = 4,
++
++	/*
++	 * QCA6174: the firmware fetches frames from the AP itself while the
++	 * chip stays in power save.
++	 */
++	WMI_STA_PS_PARAM_ENABLE_QPOWER = 6,
+ };
+ 
+ struct wmi_sta_powersave_param_cmd {

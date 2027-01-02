@@ -429,6 +429,7 @@ The patches are numbered by area: the first two digits are the area (01 USB, 02 
 | 0201 | linux-talkman (author line: Claude) | Keep the root port awake while the controller starts a second time, wait up to 10 s for the slow QCA6174 link |
 | 0202 | this repo | Keep the PCIe power domains on through suspend. Without it the phone resets at resume |
 | 0203 | this repo | Name of the phone's own Wi-Fi board data ([12.5](#125-wi-fi)) |
+| 0204 | this repo | Wi-Fi power saving with the values of the Windows driver ([12.5](#125-wi-fi)) |
 | **03xx** | | **Display, GPU** |
 | 0301 | this repo | SMMUs of display and GPU: restore the secure configuration at every power-up as Windows does, start the one of the GPU only with its supplies, export what `msm` needs as a module |
 | 0302 | this repo | Start the display from scratch, leave it alone while it is off, no interrupt storm at the start, clean picture after suspend |
@@ -1064,14 +1065,14 @@ Expected: `P` is `platform-fc528000.pcie-pci-0001:01:00.0`, `M` starts with `5c:
 ```
 sudo mkdir -p /etc/NetworkManager/conf.d
 printf '[keyfile]\nunmanaged-devices=interface-name:usb0\n' | sudo tee /etc/NetworkManager/conf.d/10-usb0-unmanaged.conf
-printf '[connection]\nwifi.powersave = 2\n' | sudo tee /etc/NetworkManager/conf.d/20-wifi-powersave-off.conf
+printf '[connection]\nwifi.powersave = 3\n' | sudo tee /etc/NetworkManager/conf.d/20-wifi-powersave.conf
 sudo apt install network-manager iw
 nmcli dev status
 ```
 
 Expected: `usb0` as `unmanaged`, `wlP1p1s0` as `wifi`, `disconnected`.
 
-`wifi.powersave = 2` turns Wi-Fi power saving off. With power saving on, the firmware fetches frames buffered at the access point only about once a second, so pings to the phone take 150-800 ms (average about 350-400 ms) and SSH over Wi-Fi becomes sluggish. Power saving does save energy: about 100 mA at idle with the display on (-532 mA off, -436 mA on, measured with `current_now`). Setting the listen interval or turning QPower off explicitly in ath10k did not change the wake-up pattern; the cause is open. Earlier kernel versions also lost broadcast frames (ARP) with power saving on; that does not happen any more with the current setup.
+`wifi.powersave = 3` turns Wi-Fi power saving on. Patch 0204 sets the firmware up for it as the Windows driver (`qcwlan8994.sys`) does after connecting: the chip sleeps for up to 500 ms and stays awake for 400 ms after the last traffic. Meanwhile the access point holds back what arrives for the phone, so the first packet after a pause takes up to about 600 ms; this is how it works under Windows, not a fault. Measured with `ping`: one per second (the chip falls asleep in between) 11-571 ms, 376 ms on average; five per second 11 ms on average, as without power saving. It saves about 400 mW with the display off (1416 mW without, 1020 mW with). The Windows driver also has levels with shorter and longer sleep; when Windows switches between them is not known.
 
 **Join a network.** `--ask` asks for the password, so it does not end up in the shell history. NetworkManager saves the network and reconnects after every reboot.
 
@@ -1088,7 +1089,7 @@ ip route
 sudo iw dev wlP1p1s0 get power_save
 ```
 
-Expected: an address from your network, a default route via `wlP1p1s0` with metric 600 (before `usb0` with 1024), `Power save: off`. `iw` is in `/usr/sbin`, so as a normal user it needs `sudo`.
+Expected: an address from your network, a default route via `wlP1p1s0` with metric 600 (before `usb0` with 1024), `Power save: on`. `iw` is in `/usr/sbin`, so as a normal user it needs `sudo`.
 
 **SSH over Wi-Fi** from the PC, with the address from above:
 
@@ -1290,7 +1291,7 @@ sudo reboot
 
 Expected: the display goes off after a minute (`consoleblank=60`, [11](#11-grub-linux-boot-entries)). A short press of the power key turns it on again and the phone keeps running; holding the key for 5 seconds shuts it down. Tested.
 
-With the display off, Wi-Fi connected and the modem running, the phone still draws about 1.35 W. Most of that is not the CPUs; what it is has not been measured yet.
+With the display off, Wi-Fi connected and the modem running, the phone draws about 1.0 W. Most of that is neither the CPUs nor Wi-Fi; what it is has not been measured yet.
 
 ### 12.11 Sensors
 
@@ -1712,7 +1713,7 @@ Both are back to normal after a reboot.
 | USB: controller does not start at boot | ⚠️ Workaround. After the gadget is bound at boot, the UDC stays `not attached` (`DCTL.RUN_STOP = 0`), although runtime PM is off for the controller. `echo disconnect`, then `echo connect` to `/sys/class/udc/f9200000.usb/soft_connect` starts it; the gadget script does this. Cause unknown. |
 | USB: SSH extremely slow (fixed) | ✅ Fixed by patch 0102. Symptom: an SSH login took 50 s to 3 min, while `ping` was fast. A capture (`tcpdump`) showed that packets written by programs (sshd) stuck on the phone until the PC sent something again, often a TCP retransmission seconds later. Cause: the phone advertised USB2 LPM (Link Power Management), the PC put the idle link to sleep, and the phone did not wake it up. Proof: `echo n \| sudo tee /sys/bus/usb/devices/<port>/power/usb2_hardware_lpm` on the PC made the login take seconds. Patch 0102 stops the phone from advertising LPM, so no setting on the PC is needed. |
 | Flash mode via Volume Up | Phone shows up as `QUALCOMM MSM DEVICE` (`USB\VID_045E&PID_062A`) without a matching driver on Windows 11, WPinternals does not detect it. Keep Windows 10 Mobile as the default boot entry and use WPinternals from there. |
-| Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. **Power saving is off** (`wifi.powersave = 2`): with it on, the firmware fetches buffered frames only about once a second (pings 150-800 ms); it would save about 100 mA. Cause open, see [12.5](#125-wi-fi). Notes: it uses the phone's own board data (patch 0203 and `board-2.bin`, see [12.5](#125-wi-fi)); the phone's own MAC address comes from the DPP partition (see [12.5](#125-wi-fi)). |
+| Wi-Fi (QCA6174) | ✅ Works with NetworkManager, see [12.5](#125-wi-fi) (tested: WPA2, 5 GHz, SSH over Wi-Fi, ~10-20 ms). PCIe trains the link on the second pass (`PCIe Gen.1 x1 link up`), `ath10k_pci` loads the firmware from `firmware-atheros`. Power saving is on, with the values of the Windows driver (patch 0204): the first packet after a pause takes up to about 600 ms, see [12.5](#125-wi-fi). Notes: it uses the phone's own board data (patch 0203 and `board-2.bin`, see [12.5](#125-wi-fi)); the phone's own MAC address comes from the DPP partition (see [12.5](#125-wi-fi)). |
 | USB: cable unplug | ✅ Noticed with patches 0102 and 0502: the charger reports the cable as an extcon device (`/sys/class/extcon/extcon0/state`: `USB=1`/`USB=0`) and the USB driver then switches its forced "VBUS valid" off and on. After unplugging, `/sys/class/net/usb0/carrier` is `0`; after plugging in again it is `1` and USB networking works. Before, the forced "VBUS valid" stayed on, so `usb0` stayed up. ⚠️ If the phone boots **without** a cable, "VBUS valid" is still switched on at boot and only switched off at the first unplug (start-up logic of the USB driver). |
 | Standby | ✅ The phone keeps running with the display off, as under Windows; the power key turns the display on, a long press shuts down ([12.10](#1210-standby)). Draws about 1.35 W, too much for a long standby. Not yet: switching the interconnect between the CPU clusters (CCI) and the main clock off while idle. The suspend of Linux (`s2idle`) works with the USB cable unplugged (tested up to 30 minutes), but is turned off: it stops the whole system. |
 | IOMMU (`qcom_iommu`) | ✅ Probes at boot (no `initcall_blacklist` any more). The display SMMU translates once TrustZone has restored its secure configuration (patch 0301). The GPU SMMU starts only once the GPU is first used (patch 0301); before that it logged `oxili_gfx3d_clk status stuck at 'off'` warnings at every boot. |
